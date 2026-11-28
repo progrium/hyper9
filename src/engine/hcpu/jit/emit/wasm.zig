@@ -656,8 +656,8 @@ const Label = union(enum) {
 };
 
 /// Fixed locals after the parameters, by wasm type.
-const fixed32 = enum(u32) { code, cell, cpu, tlb, ent, blk, sv, s0, s1, s2, poff, va32 };
-const fixed64 = enum(u32) { va, sv, s0, s1, s2, pa, pb, pc, pcode, rp };
+const fixed32 = enum(u32) { code, cell, cpu, tlb, ent, blk, sv, s0, s1, s2, poff, va32, s3, fx };
+const fixed64 = enum(u32) { va, sv, s0, s1, s2, pa, pb, pc, pcode, rp, s3 };
 const fixed128 = enum(u32) { v };
 
 fn flushRetiredW(w: *W, rp: u32) !void {
@@ -1395,12 +1395,333 @@ const E = struct {
                 try e.leaveCode(.indirect);
             },
             .br, .brcond => unreachable, // the control flow's
-            else => if (try e.vecInline(i)) {} else if (i.op.isPure() and wt(t) != null)
+            else => if (try e.vecInline(i)) {} else if (try e.fpInline(i)) {} else if (i.op.isPure() and wt(t) != null)
                 try e.fallback(i)
             else if (i.op.isExt())
                 try e.extOp(i)
             else
                 return error.Unsupported,
+        }
+    }
+
+    /// Scalar binary32 and binary64 FP ops in the host's FP, when the
+    /// guest's environment is the default one (Arm's rules, nearest-even,
+    /// no FZ) and, at run time, the result is one that raised nothing but
+    /// perhaps inexact, which the fast path then ORs into the exceptions
+    /// word itself (FPSR.IXC). Anything else at run time (NaNs, infinities,
+    /// tiny results, and the few cases the exactness tests can't decide)
+    /// goes through `ext`. False for the ops and environments this
+    /// doesn't cover.
+    fn fpInline(e: *E, i: ir.Inst) !bool {
+        if (!i.op.isFp()) return false;
+        const x: ir.ExtAux = @bitCast(i.aux);
+        const ta = e.ty(i.a);
+        const t = i.ty;
+        if (!x.arm or x.daz or x.ftz) return false;
+        const fty = switch (i.op) {
+            .@"fp.fromsint", .@"fp.fromuint" => t,
+            else => ta,
+        };
+        if (fty != .i32 and fty != .i64) return false;
+        switch (i.op) {
+            .@"fp.add", .@"fp.sub", .@"fp.mul", .@"fp.div", .@"fp.sqrt", .@"fp.cmp", .@"fp.min", .@"fp.max", .@"fp.minnm", .@"fp.maxnm" => if (x.rounding != 0) return false,
+            .@"fp.cvt" => if (x.rounding != 0 or (t != .i32 and t != .i64)) return false,
+            .@"fp.fromsint", .@"fp.fromuint" => if (x.rounding != 0 or x.imm != 0 or (ta != .i32 and ta != .i64)) return false,
+            .@"fp.tosint", .@"fp.touint" => if (x.rounding != 3 or x.imm != 0) return false,
+            else => return false,
+        }
+        const w = &e.w;
+        const wa = wt(ta).?;
+        const wr = wt(t).?;
+        const A = e.scratch(wa, 0);
+        const B = e.scratch(wa, 1);
+        const R = e.scratch(wr, 2);
+        const X = e.l32(.fx); // exact
+        const two = i.b != ir.none;
+        // Operands to locals, both on the stack first.
+        try e.val(i.a);
+        if (two) {
+            try e.val(i.b);
+            try w.set(B);
+        }
+        try w.set(A);
+        const fw = fty == .i64; // the FP side is binary64
+        const fd: u8 = if (fw) 0 else 0x0E; // f64 op - f32 op
+        const cd: u8 = if (fw) 0 else 6; // f64 compare - f32 compare
+        var raises = true; // whether the op can be inexact
+        // R = the result and X = whether it's exact; then the condition
+        // for keeping it on the stack.
+        switch (i.op) {
+            .@"fp.add", .@"fp.sub", .@"fp.mul", .@"fp.div", .@"fp.min", .@"fp.max", .@"fp.minnm", .@"fp.maxnm", .@"fp.sqrt" => {
+                try fget(w, A, fw);
+                if (two) try fget(w, B, fw);
+                try w.byte(@as(u8, switch (i.op) {
+                    .@"fp.add" => 0xA0,
+                    .@"fp.sub" => 0xA1,
+                    .@"fp.mul" => 0xA2,
+                    .@"fp.div" => 0xA3,
+                    .@"fp.sqrt" => 0x9F,
+                    .@"fp.min", .@"fp.minnm" => 0xA4,
+                    else => 0xA5,
+                }) - fd);
+                try w.byte(if (fw) @as(u8, 0xBD) else 0xBC);
+                try w.set(R);
+                switch (i.op) {
+                    .@"fp.add", .@"fp.sub" => {
+                        try e.sumExact(i.op == .@"fp.sub", A, B, R, fw);
+                        try w.set(X);
+                        // A zero sum of finite values is exact.
+                        try e.fpNormal(R, fw);
+                        try fzero(w, R, fw);
+                        try w.byte(0x72);
+                    },
+                    .@"fp.mul", .@"fp.div", .@"fp.sqrt" => if (!fw) {
+                        // binary32: the check in binary64 is exact, as
+                        // a product of two 24-bit significands fits.
+                        // mul: a * b == r; div: r * b == a; sqrt: r * r == a.
+                        const l: [3]u32 = switch (i.op) {
+                            .@"fp.mul" => .{ A, B, R },
+                            .@"fp.div" => .{ R, B, A },
+                            else => .{ R, R, A },
+                        };
+                        try fget(w, l[0], false);
+                        try w.byte(0xBB);
+                        try fget(w, l[1], false);
+                        try w.byte(0xBB);
+                        try w.byte(0xA2);
+                        try fget(w, l[2], false);
+                        try w.byte(0xBB);
+                        try w.byte(0x61);
+                        try w.set(X);
+                        try e.fpNormal(R, false);
+                    } else {
+                        // binary64, by significand widths: x * y fits
+                        // when ctz sums to 53 or more and certainly
+                        // doesn't below 52 (in normal numbers); 52 goes
+                        // the slow way. mul: a * b; div: r * b, then
+                        // == a; sqrt: r * r, then == a.
+                        const l: [2]u32 = switch (i.op) {
+                            .@"fp.mul" => .{ A, B },
+                            .@"fp.div" => .{ R, B },
+                            else => .{ R, R },
+                        };
+                        const C = e.l64(.s3);
+                        try e.ctzSum(l[0], l[1]);
+                        try w.tee(C);
+                        try w.i64c(53);
+                        try w.byte(0x5A); // i64.ge_u
+                        if (i.op != .@"fp.mul") {
+                            try fget(w, l[0], true);
+                            try fget(w, l[1], true);
+                            try w.byte(0xA2);
+                            try fget(w, A, true);
+                            try w.byte(0x61);
+                            try w.byte(0x71);
+                        }
+                        try w.set(X);
+                        try e.fpNormal(R, true);
+                        try w.get(C);
+                        try w.i64c(52);
+                        try w.byte(0x52); // i64.ne
+                        try w.byte(0x71);
+                        // Normal inputs: their widths are as counted, and
+                        // for div and sqrt r * b (r * r), near a, doesn't
+                        // underflow.
+                        if (i.op == .@"fp.mul") {
+                            try fexpnz(w, A);
+                            try fexpnz(w, B);
+                            try w.byte(0x71);
+                        } else {
+                            try e.fpNormal(A, true);
+                            if (i.op == .@"fp.div") {
+                                try fexpnz(w, B);
+                                try w.byte(0x71);
+                            }
+                        }
+                        try w.byte(0x71);
+                    },
+                    else => {
+                        // No NaN: no exceptions.
+                        raises = false;
+                        try fordered(w, A, B, fw);
+                    },
+                }
+            },
+            .@"fp.cmp" => {
+                // Ordered: (a > b) * 2 + (a == b).
+                raises = false;
+                try fget(w, A, fw);
+                try fget(w, B, fw);
+                try w.byte(0x64 - cd); // gt
+                try w.i32c(1);
+                try w.byte(0x74);
+                try fget(w, A, fw);
+                try fget(w, B, fw);
+                try w.byte(0x61 - cd); // eq
+                try w.byte(0x72);
+                try w.set(R);
+                try fordered(w, A, B, fw);
+            },
+            .@"fp.cvt" => {
+                try fget(w, A, fw);
+                if (fw) {
+                    // Narrowing: exact when it widens back to a.
+                    try w.byte(0xB6); // f32.demote_f64
+                    try w.byte(0xBC);
+                    try w.set(R);
+                    try fget(w, R, false);
+                    try w.byte(0xBB); // f64.promote_f32
+                    try fget(w, A, true);
+                    try w.byte(0x61);
+                    try w.set(X);
+                    try e.fpNormal(R, false);
+                } else {
+                    // Widening is exact but for NaNs.
+                    raises = false;
+                    try w.byte(0xBB);
+                    try w.byte(0xBD);
+                    try w.set(R);
+                    try fordered(w, A, A, false);
+                }
+            },
+            .@"fp.fromsint", .@"fp.fromuint" => {
+                const s = i.op == .@"fp.fromsint";
+                const a64 = wa == I64;
+                try w.get(A);
+                try w.byte(@as(u8, if (fw) 0xB7 else 0xB2) + (if (a64) @as(u8, 2) else 0) + (if (s) @as(u8, 0) else 1));
+                try w.byte(if (fw) @as(u8, 0xBD) else 0xBC);
+                try w.set(R);
+                if (fw and !a64) {
+                    raises = false; // an i32 fits binary64
+                } else {
+                    // Exact when it converts back: r below 2^n (which an
+                    // inexact round up to it isn't), and trunc r == a.
+                    const n: i32 = if (a64) 64 else 32;
+                    try fget(w, R, fw);
+                    try fconst(w, std.math.ldexp(@as(f64, 1), if (s) n - 1 else n), fw);
+                    try w.byte(0x63 - cd); // lt
+                    try fget(w, R, fw);
+                    try w.byte(0xFC);
+                    try w.uleb(@as(u32, if (a64) 4 else 0) + (if (fw) @as(u32, 2) else 0) + (if (s) @as(u32, 0) else 1));
+                    try w.get(A);
+                    try w.byte(if (a64) @as(u8, 0x51) else 0x46); // eq
+                    try w.byte(0x71);
+                    try w.set(X);
+                }
+                try w.i32c(1);
+            },
+            .@"fp.tosint", .@"fp.touint" => {
+                const s = i.op == .@"fp.tosint";
+                const r64 = wr == I64;
+                try fget(w, A, fw);
+                try w.byte(0xFC); // trunc_sat: Arm's saturating results
+                try w.uleb(@as(u32, if (r64) 4 else 0) + (if (fw) @as(u32, 2) else 0) + (if (s) @as(u32, 0) else 1));
+                try w.set(R);
+                // Exact when trunc a == a.
+                try fget(w, A, fw);
+                try w.byte(@as(u8, 0x9D) - fd); // trunc
+                try fget(w, A, fw);
+                try w.byte(0x61 - cd);
+                try w.set(X);
+                // In range: lo < a < hi, which also rules out NaN.
+                const n: i32 = if (r64) 64 else 32;
+                const hi: f64 = std.math.ldexp(@as(f64, 1), if (s) n - 1 else n);
+                const lo: f64 = if (s) -hi - 1 else -1;
+                try fget(w, A, fw);
+                try fconst(w, hi, fw);
+                try w.byte(0x63 - cd); // lt
+                try fget(w, A, fw);
+                try fconst(w, lo, fw);
+                try w.byte(0x64 - cd); // gt
+                try w.byte(0x71);
+            },
+            else => unreachable,
+        }
+        try w.bytes(&[_]u8{ 0x04, wr });
+        try e.push(.other);
+        if (raises and i.aux2 != 0) {
+            // word |= !exact << 4 (FPSR.IXC)
+            const off: u32 = @intCast(i.aux2 - 1);
+            try w.get(e.l32(.cpu));
+            try w.get(e.l32(.cpu));
+            try w.memop(0x28, off);
+            try w.get(X);
+            try w.byte(0x45); // i32.eqz
+            try w.i32c(4);
+            try w.byte(0x74);
+            try w.byte(0x72);
+            try w.memop(0x36, off);
+        }
+        try w.get(R);
+        try w.byte(0x05);
+        try e.extFrom(i, &.{ A, B, ir.none });
+        try e.end();
+        return true;
+    }
+
+    /// Pushes whether r = a + b (a - b for sub) was exact, by TwoSum:
+    /// t = r - a; (a - (r - t)) + (b - t) is the rounding error, in
+    /// round-to-nearest without overflow.
+    fn sumExact(e: *E, sub: bool, a: u32, b: u32, r: u32, wide: bool) !void {
+        const w = &e.w;
+        const fd: u8 = if (wide) 0 else 0x0E;
+        const t = if (wide) e.l64(.s3) else e.l32(.s3);
+        try fget(w, r, wide);
+        try fget(w, a, wide);
+        try w.byte(@as(u8, 0xA1) - fd);
+        try w.byte(if (wide) @as(u8, 0xBD) else 0xBC);
+        try w.set(t);
+        try fget(w, a, wide);
+        try fget(w, r, wide);
+        try fget(w, t, wide);
+        try w.byte(@as(u8, 0xA1) - fd);
+        try w.byte(@as(u8, 0xA1) - fd);
+        // add: b - t; sub (a + (-b)): -b - t, so subtract b + t.
+        try fget(w, b, wide);
+        try fget(w, t, wide);
+        try w.byte(@as(u8, if (sub) 0xA0 else 0xA1) - fd);
+        try w.byte(@as(u8, if (sub) 0xA1 else 0xA0) - fd);
+        try fconst(w, 0, wide);
+        try w.byte(if (wide) @as(u8, 0x61) else 0x5B);
+    }
+
+    /// Pushes (i64) the sum of the trailing zeros of the binary64
+    /// significands in locals x and y, with the implicit bit: 53 minus
+    /// each one's width to its lowest set bit.
+    fn ctzSum(e: *E, x: u32, y: u32) !void {
+        const w = &e.w;
+        for ([_]u32{ x, y }) |l| {
+            try w.get(l);
+            try w.i64c(1 << 52);
+            try w.byte(0x84);
+            try w.byte(0x7A); // i64.ctz
+        }
+        try w.byte(0x7C);
+    }
+
+    /// Pushes whether the FP bits in l are a normal number at least twice
+    /// the smallest, so neither overflow nor (before rounding) underflow.
+    fn fpNormal(e: *E, l: u32, wide: bool) !void {
+        const w = &e.w;
+        try w.get(l);
+        if (wide) {
+            try w.i64c(52);
+            try w.byte(0x88);
+            try w.i64c(0x7ff);
+            try w.byte(0x83);
+            try w.i64c(2);
+            try w.byte(0x7D);
+            try w.i64c(0x7ff - 2);
+            try w.byte(0x54); // i64.lt_u
+        } else {
+            try w.i32c(23);
+            try w.byte(0x76);
+            try w.i32c(0xff);
+            try w.byte(0x71);
+            try w.i32c(2);
+            try w.byte(0x6B);
+            try w.i32c(0xff - 2);
+            try w.byte(0x49); // i32.lt_u
         }
     }
 
@@ -1459,6 +1780,12 @@ const E = struct {
     /// An FP or vector op through `ext` (ir_eval.evalExtC): its operands
     /// staged at Options.ext_io, 16 bytes each, and its result read back.
     fn extOp(e: *E, i: ir.Inst) !void {
+        return e.extFrom(i, null);
+    }
+
+    /// extOp, with the scalar operands from locals (in operand order)
+    /// when `from` is given.
+    fn extFrom(e: *E, i: ir.Inst, from: ?[]const u32) !void {
         const io = e.opts.ext_io;
         if (io == 0) return error.Unsupported;
         const w = &e.w;
@@ -1471,7 +1798,10 @@ const E = struct {
                 try w.simd(0x0B);
                 try w.bytes(&.{ 0, 0 });
             } else {
-                try e.val64(o);
+                if (from) |ls| {
+                    try w.get(ls[k]);
+                    if (!is64(e.ty(o))) try w.byte(0xAD);
+                } else try e.val64(o);
                 try w.memop(0x37, 0);
                 try w.i32c(at + 8);
                 try w.i64c(0);
@@ -2766,6 +3096,59 @@ fn storeOp(t: Type) u8 {
         .i32 => 0x36,
         else => 0x37,
     };
+}
+
+/// Pushes the FP value whose bits are in local l.
+fn fget(w: *W, l: u32, wide: bool) !void {
+    try w.get(l);
+    try w.byte(if (wide) @as(u8, 0xBF) else 0xBE);
+}
+
+fn fconst(w: *W, v: f64, wide: bool) !void {
+    if (wide) {
+        try w.byte(0x44);
+        try w.bytes(std.mem.asBytes(&v));
+    } else {
+        const f: f32 = @floatCast(v);
+        try w.byte(0x43);
+        try w.bytes(std.mem.asBytes(&f));
+    }
+}
+
+/// Pushes whether the binary64 bits in l have a nonzero exponent: not a
+/// zero or subnormal.
+fn fexpnz(w: *W, l: u32) !void {
+    try w.get(l);
+    try w.i64c(0x7ff0_0000_0000_0000);
+    try w.byte(0x83);
+    try w.byte(0x50);
+    try w.byte(0x45);
+}
+
+/// Pushes whether the FP bits in l are a zero of either sign.
+fn fzero(w: *W, l: u32, wide: bool) !void {
+    try w.get(l);
+    if (wide) {
+        try w.i64c(1);
+        try w.byte(0x86);
+        try w.byte(0x50);
+    } else {
+        try w.i32c(1);
+        try w.byte(0x74);
+        try w.byte(0x45);
+    }
+}
+
+/// Pushes whether neither FP value in locals a and b is a NaN.
+fn fordered(w: *W, a: u32, b: u32, wide: bool) !void {
+    const eq: u8 = if (wide) 0x61 else 0x5B;
+    try fget(w, a, wide);
+    try fget(w, a, wide);
+    try w.byte(eq);
+    try fget(w, b, wide);
+    try fget(w, b, wide);
+    try w.byte(eq);
+    try w.byte(0x71);
 }
 
 fn memLoadOp(vw: u8, size: u3, signed: bool) u8 {

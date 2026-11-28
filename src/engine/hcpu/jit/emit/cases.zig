@@ -499,16 +499,25 @@ pub fn generateExt(gpa: std.mem.Allocator) ![]Case {
         .{ .rounding = 2, .daz = true, .ftz = true }, // x86, up, DAZ and FZ
         .{ .rounding = 3, .arm = true, .nans = 1 }, // Arm, toward zero
     };
+    // The exception word starts clear, and for Arm's default environment
+    // also with inexact (FPSR.IXC) already set, as most programs run.
+    const words = [_]u64{ 0, 0x10 };
+    const preset = struct {
+        fn f(x: Aux) bool {
+            return x.arm and !x.daz and !x.ftz;
+        }
+    }.f;
     // Interesting binary32 and binary64 values, by kind.
-    const f32s = [_]u64{ 0x3fc0_0000, 0xc010_0000, 0x7fc0_0001, 0x7f80_0001, 0x7f80_0000, 0x8000_0000, 0x0000_0001, 0x3eaa_aaab, 0x7f7f_ffff, 0x0080_0000, 0xff80_0000, 0x4f80_0000 };
-    const f64s = [_]u64{ 0x3ff8_0000_0000_0000, 0xc002_0000_0000_0000, 0x7ff8_0000_0000_0001, 0x7ff0_0000_0000_0001, 0x7ff0_0000_0000_0000, 0x8000_0000_0000_0000, 0x0000_0000_0000_0001, 0x3fd5_5555_5555_5555, 0x7fef_ffff_ffff_ffff, 0x0010_0000_0000_0000, 0xfff0_0000_0000_0000, 0x43f0_0000_0000_0000 };
-    const pairs = [_][2]u8{ .{ 0, 1 }, .{ 2, 0 }, .{ 0, 3 }, .{ 4, 4 }, .{ 4, 10 }, .{ 5, 9 }, .{ 6, 9 }, .{ 7, 1 }, .{ 8, 8 }, .{ 9, 6 } };
+    const f32s = [_]u64{ 0x3fc0_0000, 0xc010_0000, 0x7fc0_0001, 0x7f80_0001, 0x7f80_0000, 0x8000_0000, 0x0000_0001, 0x3eaa_aaab, 0x7f7f_ffff, 0x0080_0000, 0xff80_0000, 0x4f80_0000, 0x40c0_0000, 0x4040_0000, 0x4b00_0001, 0x3f40_0000 };
+    const f64s = [_]u64{ 0x3ff8_0000_0000_0000, 0xc002_0000_0000_0000, 0x7ff8_0000_0000_0001, 0x7ff0_0000_0000_0001, 0x7ff0_0000_0000_0000, 0x8000_0000_0000_0000, 0x0000_0000_0000_0001, 0x3fd5_5555_5555_5555, 0x7fef_ffff_ffff_ffff, 0x0010_0000_0000_0000, 0xfff0_0000_0000_0000, 0x43f0_0000_0000_0000, 0x4018_0000_0000_0000, 0x4008_0000_0000_0000, 0x4330_0000_0000_0001, 0x3fe8_0000_0000_0000 };
+    const pairs = [_][2]u8{ .{ 0, 1 }, .{ 2, 0 }, .{ 0, 3 }, .{ 4, 4 }, .{ 4, 10 }, .{ 5, 9 }, .{ 6, 9 }, .{ 7, 1 }, .{ 8, 8 }, .{ 9, 6 }, .{ 12, 13 }, .{ 13, 12 }, .{ 12, 14 }, .{ 14, 0 }, .{ 9, 15 }, .{ 15, 9 } };
     const bin = [_][]const u8{ "fp.add", "fp.sub", "fp.mul", "fp.div", "fp.min", "fp.max", "fp.minnm", "fp.maxnm", "fp.cmp" };
-    for ([_][]const u8{ "i32", "i64" }, [_][]const u64{ &f32s, &f64s }) |ty, vals| for (bin) |op| for (envs) |env| for (pairs) |pr| {
+    for ([_][]const u8{ "i32", "i64" }, [_][]const u64{ &f32s, &f64s }) |ty, vals| for (bin) |op| for (envs) |env| for (pairs) |pr| for (words) |word| {
+        if (word != 0 and !preset(env)) continue;
         var x = env;
         x.exact = std.mem.eql(u8, op, "fp.cmp") and env.rounding == 3;
         const rty = if (std.mem.eql(u8, op, "fp.cmp")) "i8" else ty;
-        try list.append(gpa, .{ .regs = .{ vals[pr[0]], vals[pr[1]], 0, 0, 0, 0, 0, 0 }, .text = try std.fmt.allocPrint(gpa,
+        try list.append(gpa, .{ .regs = .{ vals[pr[0]], vals[pr[1]], 0, 0, 0, word, 0, 0 }, .text = try std.fmt.allocPrint(gpa,
             \\b0:
             \\  %0 = getreg:{0s} #0x0
             \\  %1 = getreg:{0s} #0x8
@@ -518,8 +527,62 @@ pub fn generateExt(gpa: std.mem.Allocator) ![]Case {
             \\  exit.chain #0x0
         , .{ ty, op, rty, @as(u64, @bitCast(x)) }) });
     };
+    // Values whose exactness is close: integers, short and full
+    // significands, and squares, for the emitters' inexact tests.
+    {
+        var rng = std.Random.DefaultPrng.init(0x9e37);
+        const r = rng.random();
+        const ops = [_][]const u8{ "fp.add", "fp.sub", "fp.mul", "fp.div", "fp.sqrt" };
+        for (0..240) |n| for ([_]bool{ false, true }) |wide| {
+            var v: [2]u64 = undefined;
+            for (&v) |*o| {
+                const bits: u6 = if (wide) 53 else 24;
+                const width = r.intRangeAtMost(u6, 1, bits);
+                const sig = (r.int(u64) | 1) & ((@as(u64, 1) << width) - 1) | (@as(u64, 1) << (width - 1));
+                const scale = r.intRangeAtMost(i32, -40, 40);
+                const f = std.math.ldexp(@as(f64, @floatFromInt(sig)), scale);
+                const neg = r.boolean();
+                o.* = if (wide) @bitCast(if (neg) -f else f) else @as(u32, @bitCast(@as(f32, @floatCast(if (neg) -f else f))));
+            }
+            const op = ops[n % ops.len];
+            if (std.mem.eql(u8, op, "fp.sqrt")) {
+                // A square, often: v0 = v1 * v1 when that's exact-ish.
+                if (n % 2 == 0) v[0] = if (wide) @bitCast(@abs(@as(f64, @bitCast(v[1])) * @as(f64, @bitCast(v[1])))) else @as(u32, @bitCast(@abs(@as(f32, @bitCast(@as(u32, @truncate(v[1])))) * @as(f32, @bitCast(@as(u32, @truncate(v[1])))))));
+            } else if (std.mem.eql(u8, op, "fp.div") and n % 2 == 0) {
+                // An exact quotient, often: v0 = q * v1.
+                v[0] = if (wide) @bitCast(@as(f64, @bitCast(v[0])) * @as(f64, @bitCast(v[1]))) else @as(u32, @bitCast(@as(f32, @bitCast(@as(u32, @truncate(v[0])))) * @as(f32, @bitCast(@as(u32, @truncate(v[1]))))));
+            }
+            const ty = if (wide) "i64" else "i32";
+            const env: Aux = .{ .arm = true, .nans = 1 };
+            const operands = if (std.mem.eql(u8, op, "fp.sqrt")) "%0" else "%0, %1";
+            try list.append(gpa, .{ .regs = .{ v[0], v[1], 0, 0, 0, 0, 0, 0 }, .text = try std.fmt.allocPrint(gpa,
+                \\b0:
+                \\  %0 = getreg:{0s} #0x0
+                \\  %1 = getreg:{0s} #0x8
+                \\  %2 = {1s}:{0s} {2s} #0x{3x} @0x29
+                \\  %3 = zext:i64 %2
+                \\  setreg %3 #0x10
+                \\  exit.chain #0x0
+            , .{ ty, op, operands, @as(u64, @bitCast(env)) }) });
+        };
+    }
+    // binary64 products whose significands are 54 bits together, exact or
+    // not: 3 * (2^52 - 1) isn't, (2^27 - 1) * (2^27 + 1) isn't, and
+    // 3 * 0x15555555555555 / 4 is.
+    for ([_][2]f64{ .{ 3, 0xf_ffff_ffff_ffff }, .{ 0x7ff_ffff, 0x800_0001 }, .{ 3, 0x15_5555_5555_5555 }, .{ 0x3f_ffff_ffff_fffc, 3 } }) |pr| for ([_][]const u8{ "fp.mul", "fp.div" }) |op| {
+        const env: Aux = .{ .arm = true, .nans = 1 };
+        try list.append(gpa, .{ .regs = .{ @bitCast(pr[0]), @bitCast(pr[1]), 0, 0, 0, 0, 0, 0 }, .text = try std.fmt.allocPrint(gpa,
+            \\b0:
+            \\  %0 = getreg:i64 #0x0
+            \\  %1 = getreg:i64 #0x8
+            \\  %2 = {0s}:i64 %0, %1 #0x{1x} @0x29
+            \\  setreg %2 #0x10
+            \\  exit.chain #0x0
+        , .{ op, @as(u64, @bitCast(env)) }) });
+    };
     // One operand: sqrt, round, and conversions.
-    for ([_][]const u8{ "i32", "i64" }, [_][]const u64{ &f32s, &f64s }) |ty, vals| for (envs) |env| for (vals) |v| {
+    for ([_][]const u8{ "i32", "i64" }, [_][]const u64{ &f32s, &f64s }) |ty, vals| for (envs) |env| for (vals) |v| for (words) |word| {
+        if (word != 0 and !preset(env)) continue;
         const other = if (ty[1] == '3') "i64" else "i32";
         var exact = env;
         exact.exact = true;
@@ -537,7 +600,7 @@ pub fn generateExt(gpa: std.mem.Allocator) ![]Case {
             .{ "fp.touint", "i32", fixed },
             .{ "fp.touint", "i64", env },
         };
-        for (ops) |o| try list.append(gpa, .{ .regs = .{ v, 0, 0, 0, 0, 0, 0, 0 }, .text = try std.fmt.allocPrint(gpa,
+        for (ops) |o| try list.append(gpa, .{ .regs = .{ v, 0, 0, 0, 0, word, 0, 0 }, .text = try std.fmt.allocPrint(gpa,
             \\b0:
             \\  %0 = getreg:{0s} #0x0
             \\  %1 = {1s}:{2s} %0 #0x{3x} @0x29
@@ -566,10 +629,11 @@ pub fn generateExt(gpa: std.mem.Allocator) ![]Case {
     };
     // Integers to FP.
     const ints = [_]u64{ 0, 1, 3, 0xffff_ffff_ffff_ffff, 0x7fff_ffff, 0x8000_0000, 0x1234_5678_9abc_def1, 0x8000_0000_0000_0001 };
-    for ([_][]const u8{ "fp.fromsint", "fp.fromuint" }) |op| for ([_][]const u8{ "i32", "i64" }) |from| for ([_][]const u8{ "i16", "i32", "i64" }) |to| for (envs[0..4]) |env| for (ints) |v| for ([_]u16{ 0, 5 }) |fb| {
+    for ([_][]const u8{ "fp.fromsint", "fp.fromuint" }) |op| for ([_][]const u8{ "i32", "i64" }) |from| for ([_][]const u8{ "i16", "i32", "i64" }) |to| for (envs[0..5]) |env| for (ints) |v| for ([_]u16{ 0, 5 }) |fb| for (words) |word| {
+        if (word != 0 and !preset(env)) continue;
         var x = env;
         x.imm = fb;
-        try list.append(gpa, .{ .regs = .{ v, 0, 0, 0, 0, 0, 0, 0 }, .text = try std.fmt.allocPrint(gpa,
+        try list.append(gpa, .{ .regs = .{ v, 0, 0, 0, 0, word, 0, 0 }, .text = try std.fmt.allocPrint(gpa,
             \\b0:
             \\  %0 = getreg:{0s} #0x0
             \\  %1 = {1s}:{2s} %0 #0x{3x} @0x29
