@@ -294,13 +294,6 @@ pub const Mm = struct {
     /// references `settle` drops with no shootdown of its own. Guarded
     /// by `lock`.
     cow_done: std.ArrayList(*Pages) = .empty,
-    /// Bumped when pages a VA mapped stop being its pages (a chunk
-    /// dropped, a copy-on-write file page replaced), whose stale TLB
-    /// entries other vCPUs may hold until a shootdown. Guarded by `lock`.
-    drops: u64 = 0,
-    /// The `drops` that the last shootdown covered: if it's behind,
-    /// `flushDrops` shoots down before new pages are mapped.
-    flushed: std.atomic.Value(u64) = .init(0),
 
     /// Holds off other threads' layout changes (`op`).
     pub fn opLock(m: *Mm, io: std.Io) void {
@@ -425,7 +418,6 @@ pub const Mm = struct {
     }
 
     fn dropChunk(m: *Mm, c: *Chunk) void {
-        m.drops +%= 1;
         _ = m.allocated.fetchSub(c.mem.len, .acq_rel);
         const p = c.pages;
         const cow = c.cow;
@@ -496,7 +488,6 @@ pub const Mm = struct {
     /// their vCPUs; then frees the pages.
     fn settle(m: *Mm, narrowed: bool) void {
         m.lockSpin();
-        const drops = m.drops;
         var list = m.doomed;
         m.doomed = .empty;
         var files = m.unmapped_files;
@@ -508,11 +499,7 @@ pub const Mm = struct {
         var done = m.cow_done;
         m.cow_done = .empty;
         m.lock.unlock();
-        const shared = m.refs.load(.acquire) > 1;
-        if ((narrowed or list.items.len > 0 or files.items.len > 0 or old.items.len > 0) and shared) m.shootdownAll();
-        // With no other thread, no other vCPU runs the Mm: this one's
-        // flushes as it enters again.
-        if (!shared or list.items.len > 0 or files.items.len > 0 or old.items.len > 0) m.noteFlushed(drops);
+        if ((narrowed or list.items.len > 0 or files.items.len > 0 or old.items.len > 0) and m.refs.load(.acquire) > 1) m.shootdownAll();
         for (old.items) |p| m.dropCowOld(p);
         old.deinit(m.gpa);
         for (done.items) |p| m.dropCowOld(p);
@@ -523,27 +510,6 @@ pub const Mm = struct {
         files.deinit(m.gpa);
         for (srcs.items) |s| s.put();
         srcs.deinit(m.gpa);
-    }
-
-    /// Records that a shootdown started after `drops` reached `g` is done.
-    fn noteFlushed(m: *Mm, g: u64) void {
-        var f = m.flushed.load(.acquire);
-        while (f -% g > std.math.maxInt(u64) / 2) {
-            f = m.flushed.cmpxchgWeak(f, g, .acq_rel, .acquire) orelse return;
-        }
-    }
-
-    /// Break before make: before new pages are mapped at VAs that other
-    /// pages left (a dropped chunk's, populated again), shoots down the
-    /// vCPUs that may still hold TLB entries for the old ones, if
-    /// `settle` hasn't yet. Otherwise a thread could load through such
-    /// an entry what another thread had overwritten in the new pages.
-    /// Under `lock`.
-    fn flushDrops(m: *Mm) void {
-        const g = m.drops;
-        if (m.flushed.load(.acquire) == g or m.refs.load(.acquire) <= 1) return;
-        m.shootdownAll();
-        m.noteFlushed(g);
     }
 
     /// A hold on the pages behind a guest buffer, taken by `pin` and
@@ -714,7 +680,6 @@ pub const Mm = struct {
             return error.OutOfMemory;
         };
         _ = m.allocated.fetchAdd(c.mem.len, .acq_rel);
-        m.flushDrops();
         m.remap(ci, c) catch |e| {
             for (c.runs[0..c.nruns]) |r| m.unmapAll(r.va);
             _ = m.chunks.remove(ci);
@@ -1114,10 +1079,7 @@ pub const Mm = struct {
                     m.dropRef(o.pages);
                 }
             }
-            if (!changed) return;
-            // The range's file pages leave it (`flushDrops`).
-            m.drops +%= 1;
-            m.dropRuns(ci, c, lo, hi);
+            if (changed) m.dropRuns(ci, c, lo, hi);
         }
     }
 
@@ -1134,7 +1096,6 @@ pub const Mm = struct {
         const o = overlayAt(c, off) orelse return;
         @memcpy(c.mem[@intCast(off)..][0..page], o.pages.mem[@intCast(o.poff + (off - o.lo))..][0..page]);
         try m.trimChunk(ci, c, off, off + page);
-        m.flushDrops();
         try m.remap(ci, c);
     }
 
@@ -1646,7 +1607,6 @@ pub const Mm = struct {
         // what it had just written. On KVM pnpm's spawn found its PATH
         // torn, and a memcpy's head came back stale.
         if (m.refs.load(.acquire) > 1) m.shootdownAll();
-        m.noteFlushed(m.drops);
         // Then the other Mm may have them for its own (`settle`).
         m.cow_done.appendAssumeCapacity(old);
         try m.remap(ci, c);
@@ -1970,10 +1930,7 @@ pub const Mm = struct {
         // second still writes the old pages, and those writes would be
         // lost: a program whose threads write shared pages while one
         // forks read back older values.
-        if (made_cow and m.refs.load(.acquire) > 1) {
-            m.shootdownAll();
-            m.noteFlushed(m.drops);
-        }
+        if (made_cow and m.refs.load(.acquire) > 1) m.shootdownAll();
         return n;
     }
 
