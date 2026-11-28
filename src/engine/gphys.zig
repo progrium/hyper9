@@ -33,6 +33,11 @@ pub const Ram = struct {
     mem: []align(std.heap.page_size_min) u8,
     /// Pages past `next` aren't handed out.
     next: usize = 0,
+    /// On Windows, where the region is only reserved at first: the
+    /// committed prefix of it, grown as `next` passes it, so the commit
+    /// charge follows what the guest has used, not the memory cap, as
+    /// touched pages do on POSIX hosts. All of it elsewhere.
+    committed: usize = 0,
     /// The span at or past `next` that may be dirty: pages freed from the
     /// end without being released. Past it they're zero.
     tail: Span = .{},
@@ -131,20 +136,50 @@ pub const Ram = struct {
         const len = std.mem.alignForward(usize, @intCast(size), engine.page_size);
         if (len < 16 * engine.page_size) return error.OutOfGuestMemory;
         // Zeroed either way: fresh anonymous pages, or VirtualAlloc's.
-        const mem = if (is_windows)
-            // rawAlloc, not alignedAlloc, which fills the region with
-            // undefined (0xaa) in safe builds and so dirties every page.
-            @as([*]align(std.heap.page_size_min) u8, @alignCast(std.heap.page_allocator.rawAlloc(len, .fromByteUnits(std.heap.page_size_min), @returnAddress()) orelse
-                return error.OutOfGuestMemory))[0..len]
-        else
-            std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch
+        // Windows charges committed memory against the system's commit
+        // limit whether it's touched or not, so the region is reserved
+        // and committed a chunk at a time (`commitTo`): a machine capped
+        // at 5 GB that uses 500 MB holds 500 MB of commit, and several
+        // such machines fit (#377).
+        if (is_windows) {
+            const w = std.os.windows;
+            var p: ?*anyopaque = null;
+            var n: w.SIZE_T = len;
+            if (w.ntdll.NtAllocateVirtualMemory(w.GetCurrentProcess(), @ptrCast(&p), 0, &n, .{ .RESERVE = true }, .{ .READWRITE = true }) != .SUCCESS)
                 return error.OutOfGuestMemory;
-        return .{ .gpa = gpa, .io = io, .base = base, .mem = mem };
+            const mem = @as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(p)))[0..len];
+            return .{ .gpa = gpa, .io = io, .base = base, .mem = mem };
+        }
+        const mem = std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch
+            return error.OutOfGuestMemory;
+        return .{ .gpa = gpa, .io = io, .base = base, .mem = mem, .committed = len };
+    }
+
+    /// How much more of the region is committed at once on Windows.
+    pub const commit_chunk: usize = 16 << 20;
+
+    /// Commits the region up to at least `want` bytes (Windows; elsewhere
+    /// it's all committed already). Under the lock, or before the region
+    /// is shared.
+    pub fn commitTo(r: *Ram, want: usize) engine.Error!void {
+        if (want <= r.committed) return;
+        if (comptime !is_windows) return;
+        const w = std.os.windows;
+        const to = @min(r.mem.len, std.mem.alignForward(usize, want, commit_chunk));
+        var p: ?*anyopaque = r.mem.ptr + r.committed;
+        var n: w.SIZE_T = to - r.committed;
+        if (w.ntdll.NtAllocateVirtualMemory(w.GetCurrentProcess(), @ptrCast(&p), 0, &n, .{ .COMMIT = true }, .{ .READWRITE = true }) != .SUCCESS)
+            return error.OutOfGuestMemory;
+        r.committed = to;
     }
 
     pub fn deinit(r: *Ram) void {
-        // rawFree, as free would fill every page with undefined first.
-        if (is_windows) std.heap.page_allocator.rawFree(r.mem, .fromByteUnits(std.heap.page_size_min), @returnAddress()) else std.posix.munmap(r.mem);
+        if (is_windows) {
+            const w = std.os.windows;
+            var p: ?*anyopaque = r.mem.ptr;
+            var n: w.SIZE_T = 0;
+            _ = w.ntdll.NtFreeVirtualMemory(w.GetCurrentProcess(), @ptrCast(&p), &n, .{ .RELEASE = true });
+        } else std.posix.munmap(r.mem);
         r.free.deinit(r.gpa);
         r.spare_roots.deinit(r.gpa);
     }
@@ -168,6 +203,7 @@ pub const Ram = struct {
                 break :blk off;
             };
             if (r.next + len > (r.end orelse r.mem.len)) return error.OutOfGuestMemory;
+            try r.commitTo(r.next + len);
             const off = r.next;
             r.next += len;
             z = r.tail.within(off, r.next);
@@ -756,4 +792,24 @@ test "Ram: handing out released pages leaves them unbacked, beside a small dirty
     try std.testing.expect(resident <= 1);
     try std.testing.expectEqual(0, again[0]);
     try std.testing.expectEqual(0, again[again.len - 1]);
+}
+
+test "Ram: on Windows the region is committed as it's handed out, a chunk at a time" {
+    var r: Ram = try .init(std.testing.allocator, std.testing.io, 0, 64 << 20);
+    defer r.deinit();
+    if (!is_windows) return std.testing.expectEqual(r.mem.len, r.committed);
+    try std.testing.expectEqual(0, r.committed);
+    const a = try r.allocPages(1);
+    try std.testing.expectEqual(Ram.commit_chunk, r.committed);
+    for (a) |x| try std.testing.expectEqual(0, x);
+    @memset(a, 0xaa);
+    // Past the first chunk: the next is committed, and only that.
+    const big = try r.allocPages(Ram.commit_chunk / engine.page_size);
+    try std.testing.expectEqual(2 * Ram.commit_chunk, r.committed);
+    @memset(big, 0xbb);
+    r.freePages(big);
+    r.freePages(a);
+    // What's committed stays so: a later allocation reuses it.
+    _ = try r.allocPages(1);
+    try std.testing.expectEqual(2 * Ram.commit_chunk, r.committed);
 }

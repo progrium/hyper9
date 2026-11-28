@@ -88,7 +88,13 @@ pub const Engine = struct {
 
         var ram: gphys.Ram = try .init(gpa, io, ram_gpa, opts.memory);
         errdefer ram.deinit();
-        try check(api.WHvMapGpaRange(p, ram.mem.ptr, ram_gpa, ram.mem.len, .{ .read = true, .write = true, .execute = true }));
+        // The region is only reserved (gphys.Ram.commitTo), and the guest
+        // touches only pages handed out, which are committed by then. A
+        // host that won't map reserved memory gets it all committed.
+        if (!abi.succeeded(api.WHvMapGpaRange(p, ram.mem.ptr, ram_gpa, ram.mem.len, .{ .read = true, .write = true, .execute = true }))) {
+            try ram.commitTo(ram.mem.len);
+            try check(api.WHvMapGpaRange(p, ram.mem.ptr, ram_gpa, ram.mem.len, .{ .read = true, .write = true, .execute = true }));
+        }
 
         const b = try gpa.create(Engine);
         errdefer gpa.destroy(b);
