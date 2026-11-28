@@ -290,6 +290,10 @@ pub const Mm = struct {
     /// them any more: until then, the other Mm mustn't reuse them as its
     /// own and write them. Guarded by `lock`.
     cow_old: std.ArrayList(*Pages) = .empty,
+    /// The old pages of chunks `own` copied, already shot down, whose
+    /// references `settle` drops with no shootdown of its own. Guarded
+    /// by `lock`.
+    cow_done: std.ArrayList(*Pages) = .empty,
 
     /// Holds off other threads' layout changes (`op`).
     pub fn opLock(m: *Mm, io: std.Io) void {
@@ -406,6 +410,8 @@ pub const Mm = struct {
         m.dead_srcs.deinit(m.gpa);
         for (m.cow_old.items) |p| m.dropCowOld(p);
         m.cow_old.deinit(m.gpa);
+        for (m.cow_done.items) |p| m.dropCowOld(p);
+        m.cow_done.deinit(m.gpa);
         if (m.owns_as) m.as.destroy();
         m.spaces.deinit(m.gpa);
         m.gpa.destroy(m);
@@ -490,10 +496,14 @@ pub const Mm = struct {
         m.dead_srcs = .empty;
         var old = m.cow_old;
         m.cow_old = .empty;
+        var done = m.cow_done;
+        m.cow_done = .empty;
         m.lock.unlock();
         if ((narrowed or list.items.len > 0 or files.items.len > 0 or old.items.len > 0) and m.refs.load(.acquire) > 1) m.shootdownAll();
         for (old.items) |p| m.dropCowOld(p);
         old.deinit(m.gpa);
+        for (done.items) |p| m.dropCowOld(p);
+        done.deinit(m.gpa);
         for (list.items) |p| m.freeP(p);
         list.deinit(m.gpa);
         for (files.items) |p| p.release.?(p);
@@ -564,7 +574,7 @@ pub const Mm = struct {
         defer if (copied) m.settle(false);
         m.lockSpin();
         defer {
-            copied = m.cow_old.items.len > 0;
+            copied = m.cow_old.items.len + m.cow_done.items.len > 0;
             m.lock.unlock();
         }
         if (m.pinOneChunk(va, len, write)) |pn| return pn;
@@ -1580,17 +1590,25 @@ pub const Mm = struct {
             c.cow = false;
             return m.remap(ci, c);
         }
-        try m.cow_old.ensureUnusedCapacity(m.gpa, 1);
+        try m.cow_done.ensureUnusedCapacity(m.gpa, 1);
         const p = try m.newPages();
         copySparse(p.mem, old.mem);
         p.refs.store(1, .release);
         c.pages = p;
         c.mem = p.mem;
         c.cow = false;
-        // The old pages stay readable until `settle` has shot them down
-        // on the other vCPUs; then the other Mm may have them for its own.
-        m.cow_old.appendAssumeCapacity(old);
         m.dropRuns(ci, c, 0, chunk_size);
+        // Break before make: no other thread's vCPU may still reach the
+        // old pages once the new ones are mapped. A vCPU's TLB keeps
+        // entries for pages the page tables no longer map until it's
+        // shot down, so a thread whose vCPU held a read-only entry for an
+        // old page could store to the new page, through a fresh walk,
+        // and still load from the old one, reading back older values of
+        // what it had just written. On KVM pnpm's spawn found its PATH
+        // torn, and a memcpy's head came back stale.
+        if (m.refs.load(.acquire) > 1) m.shootdownAll();
+        // Then the other Mm may have them for its own (`settle`).
+        m.cow_done.appendAssumeCapacity(old);
         try m.remap(ci, c);
     }
 
@@ -1652,7 +1670,7 @@ pub const Mm = struct {
         defer if (copied) m.settle(false);
         m.lockSpin();
         defer {
-            copied = m.cow_old.items.len > 0;
+            copied = m.cow_old.items.len + m.cow_done.items.len > 0;
             m.lock.unlock();
         }
         const v = m.find(va) orelse return null;
@@ -1679,7 +1697,7 @@ pub const Mm = struct {
         defer if (copied) m.settle(false);
         m.lockSpin();
         defer {
-            copied = m.cow_old.items.len > 0;
+            copied = m.cow_old.items.len + m.cow_done.items.len > 0;
             m.lock.unlock();
         }
         try m.touchLocked(va, len, write);
@@ -1724,7 +1742,7 @@ pub const Mm = struct {
         defer if (copied) m.settle(false);
         m.lockSpin();
         defer {
-            copied = m.cow_old.items.len > 0;
+            copied = m.cow_old.items.len + m.cow_done.items.len > 0;
             m.lock.unlock();
         }
         try m.touchLocked(va, len, write);
@@ -1746,7 +1764,7 @@ pub const Mm = struct {
         defer if (copied) m.settle(false);
         m.lockSpin();
         defer {
-            copied = m.cow_old.items.len > 0;
+            copied = m.cow_old.items.len + m.cow_done.items.len > 0;
             m.lock.unlock();
         }
         try m.touchLocked(va, buf.len, to_guest);
@@ -1777,7 +1795,7 @@ pub const Mm = struct {
         defer if (copied) m.settle(false);
         m.lockSpin();
         defer {
-            copied = m.cow_old.items.len > 0;
+            copied = m.cow_old.items.len + m.cow_done.items.len > 0;
             m.lock.unlock();
         }
         while (at < end) {
@@ -2006,7 +2024,7 @@ pub const Mm = struct {
         defer if (copied) m.settle(false);
         m.lockSpin();
         defer {
-            copied = m.cow_old.items.len > 0;
+            copied = m.cow_old.items.len + m.cow_done.items.len > 0;
             m.lock.unlock();
         }
         const lazy = if (m.find(dst)) |v| v.src != null else false;

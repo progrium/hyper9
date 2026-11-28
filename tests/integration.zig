@@ -7245,6 +7245,10 @@ test "threads writing shared pages while another thread forks lose none of their
     try cowFork(@src(), &.{ "/mnt/term/cwd/cowfork", "racewrite" }, "ok racewrite\n");
 }
 
+test "threads reading back their writes to shared chunks while another thread forks never read an older value [cow-fork]" {
+    try cowFork(@src(), &.{ "/mnt/term/cwd/cowfork", "readback" }, "ok readback\n");
+}
+
 test "after fork, a read() into a buffer, a write from another thread, and a futex word change stay in the process that made them [cow-fork]" {
     try cowFork(@src(), &.{ "/mnt/term/cwd/cowfork", "isolate" }, "ok isolate\n");
 }

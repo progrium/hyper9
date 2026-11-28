@@ -30,6 +30,11 @@
  *             another thread forks keep every write: none comes back
  *             older, as when a thread's fault copied a chunk while
  *             another still wrote the old pages through a stale TLB
+ *   readback  threads writing their own pages of shared chunks while
+ *             another thread forks read each write straight back: none
+ *             reads an older value, as when another thread's fault
+ *             copied the chunk and this one's vCPU still loaded from the
+ *             old pages, through a TLB entry not yet shot down
  *   hold      (for txtbsy) says "r" on stdout and waits for stdin's end
  */
 #define _GNU_SOURCE
@@ -584,6 +589,50 @@ static void racewrite(void) {
 	printf("ok racewrite\n");
 }
 
+/* readback: page p of `rb_buf` belongs to thread p % RB_THREADS, which
+ * writes a new value to it and reads it straight back; the main thread
+ * forks meanwhile, so each chunk's first write after a fork copies it
+ * while the other threads' vCPUs may still hold its old pages. */
+enum { RB_THREADS = 6, RB_PAGES = MB / 4096 };
+static uint64_t *rb_buf;
+static atomic_int rb_stop;
+static atomic_long rb_stale, rb_rounds;
+
+static void *rb_thread(void *arg) {
+	long t = (long)arg;
+	for (uint64_t gen = 1; !atomic_load(&rb_stop); gen++) {
+		for (long p = t; p < RB_PAGES; p += RB_THREADS) {
+			volatile uint64_t *w = &rb_buf[p * 512 + (gen % 64) * 8];
+			*w = gen;
+			if (*w != gen)
+				atomic_fetch_add(&rb_stale, 1);
+		}
+		atomic_fetch_add(&rb_rounds, 1);
+	}
+	return NULL;
+}
+
+static void readback(void) {
+	rb_buf = mmap(NULL, MB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK("readback", rb_buf != MAP_FAILED);
+	memset(rb_buf, 0, MB);
+	pthread_t th[RB_THREADS];
+	for (long i = 0; i < RB_THREADS; i++)
+		CHECK("readback", pthread_create(&th[i], NULL, rb_thread, (void *)i) == 0);
+	for (int i = 0; i < 1500; i++) {
+		pid_t c = fork();
+		if (c == 0)
+			_exit(0);
+		CHECK("readback", c > 0 && waitpid(c, NULL, 0) == c);
+	}
+	atomic_store(&rb_stop, 1);
+	for (int i = 0; i < RB_THREADS; i++)
+		pthread_join(th[i], NULL);
+	CHECK("readback", atomic_load(&rb_rounds) > 0);
+	CHECK("readback", atomic_load(&rb_stale) == 0);
+	printf("ok readback\n");
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	for (int i = 1; i < argc; i++) {
@@ -612,6 +661,8 @@ int main(int argc, char **argv) {
 			privwrite();
 		else if (!strcmp(a, "racewrite"))
 			racewrite();
+		else if (!strcmp(a, "readback"))
+			readback();
 		else {
 			printf("FAIL %s: no such case\n", a);
 			failed = 1;
