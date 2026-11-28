@@ -656,8 +656,8 @@ const Label = union(enum) {
 };
 
 /// Fixed locals after the parameters, by wasm type.
-const fixed32 = enum(u32) { code, cell, cpu, tlb, ent, blk, sv, s0, s1, s2, poff, va32, s3, fx };
-const fixed64 = enum(u32) { va, sv, s0, s1, s2, pa, pb, pc, pcode, rp, s3 };
+const fixed32 = enum(u32) { code, cell, cpu, tlb, ent, blk, sv, s0, s1, s2, poff, va32, s3, fx, s4, s5 };
+const fixed64 = enum(u32) { va, sv, s0, s1, s2, pa, pb, pc, pcode, rp, s3, s4, s5 };
 const fixed128 = enum(u32) { v };
 
 fn flushRetiredW(w: *W, rp: u32) !void {
@@ -1424,7 +1424,7 @@ const E = struct {
         };
         if (fty != .i32 and fty != .i64) return false;
         switch (i.op) {
-            .@"fp.add", .@"fp.sub", .@"fp.mul", .@"fp.div", .@"fp.sqrt", .@"fp.cmp", .@"fp.min", .@"fp.max", .@"fp.minnm", .@"fp.maxnm" => if (x.rounding != 0) return false,
+            .@"fp.add", .@"fp.sub", .@"fp.mul", .@"fp.div", .@"fp.sqrt", .@"fp.cmp", .@"fp.min", .@"fp.max", .@"fp.minnm", .@"fp.maxnm", .@"fp.fma" => if (x.rounding != 0) return false,
             .@"fp.cvt" => if (x.rounding != 0 or (t != .i32 and t != .i64)) return false,
             .@"fp.fromsint", .@"fp.fromuint" => if (x.rounding != 0 or x.imm != 0 or (ta != .i32 and ta != .i64)) return false,
             .@"fp.tosint", .@"fp.touint" => if (x.rounding != 3 or x.imm != 0) return false,
@@ -1438,12 +1438,15 @@ const E = struct {
         const R = e.scratch(wr, 2);
         const X = e.l32(.fx); // exact
         const two = i.b != ir.none;
-        // Operands to locals, both on the stack first.
+        const Cl = if (wa == I64) e.l64(.s4) else e.l32(.s4); // fma's c
+        // Operands to locals, all on the stack first.
         try e.val(i.a);
-        if (two) {
-            try e.val(i.b);
-            try w.set(B);
+        if (two) try e.val(i.b);
+        if (i.c != ir.none) {
+            try e.val(i.c);
+            try w.set(Cl);
         }
+        if (two) try w.set(B);
         try w.set(A);
         const fw = fty == .i64; // the FP side is binary64
         const fd: u8 = if (fw) 0 else 0x0E; // f64 op - f32 op
@@ -1546,6 +1549,31 @@ const E = struct {
                         try fordered(w, A, B, fw);
                     },
                 }
+            },
+            .@"fp.fma" => {
+                // a * b + c, when a * b is exact (by significand widths)
+                // and normal, is p + c rounded once: an add, with the
+                // add's exactness test.
+                const P = if (fw) e.l64(.s5) else e.l32(.s5);
+                try fget(w, A, fw);
+                try fget(w, B, fw);
+                try w.byte(@as(u8, 0xA2) - fd);
+                try w.byte(if (fw) @as(u8, 0xBD) else 0xBC);
+                try w.set(P);
+                try fget(w, P, fw);
+                try fget(w, Cl, fw);
+                try w.byte(@as(u8, 0xA0) - fd);
+                try w.byte(if (fw) @as(u8, 0xBD) else 0xBC);
+                try w.set(R);
+                try e.sumExact(false, P, Cl, R, fw);
+                try w.set(X);
+                try e.prodExact(A, B, fw);
+                try e.fpNormal(P, fw);
+                try w.byte(0x71);
+                try e.fpNormal(R, fw);
+                try fzero(w, R, fw);
+                try w.byte(0x72);
+                try w.byte(0x71);
             },
             .@"fp.cmp" => {
                 // Ordered: (a > b) * 2 + (a == b).
@@ -1654,7 +1682,7 @@ const E = struct {
         }
         try w.get(R);
         try w.byte(0x05);
-        try e.extFrom(i, &.{ A, B, ir.none });
+        try e.extFrom(i, &.{ A, B, Cl });
         try e.end();
         return true;
     }
@@ -1683,6 +1711,28 @@ const E = struct {
         try w.byte(@as(u8, if (sub) 0xA1 else 0xA0) - fd);
         try fconst(w, 0, wide);
         try w.byte(if (wide) @as(u8, 0x61) else 0x5B);
+    }
+
+    /// Pushes whether x * y is exact for the FP bits in locals x and y,
+    /// a sufficient test: their significands' widths (to the lowest set
+    /// bit, counting the implicit one) sum to at most the format's.
+    fn prodExact(e: *E, x: u32, y: u32, wide: bool) !void {
+        const w = &e.w;
+        if (wide) {
+            try e.ctzSum(x, y);
+            try w.i64c(53);
+            try w.byte(0x5A); // i64.ge_u
+            return;
+        }
+        for ([_]u32{ x, y }) |l| {
+            try w.get(l);
+            try w.i32c(1 << 23);
+            try w.byte(0x72);
+            try w.byte(0x68); // i32.ctz
+        }
+        try w.byte(0x6A);
+        try w.i32c(24);
+        try w.byte(0x4F); // i32.ge_u
     }
 
     /// Pushes (i64) the sum of the trailing zeros of the binary64

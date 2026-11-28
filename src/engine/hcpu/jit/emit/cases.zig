@@ -566,6 +566,39 @@ pub fn generateExt(gpa: std.mem.Allocator) ![]Case {
             , .{ ty, op, operands, @as(u64, @bitCast(env)) }) });
         };
     }
+    // Fused multiply-adds of short significands, whose products are exact,
+    // and full ones, as in i - q * 7.
+    {
+        var rng = std.Random.DefaultPrng.init(0xf3a);
+        const r = rng.random();
+        for (0..160) |n| for ([_]bool{ false, true }) |wide| {
+            var v: [3]u64 = undefined;
+            for (&v, 0..) |*o, k| {
+                const bits: u6 = if (wide) 53 else 24;
+                const width = if (k < 2 and n % 3 != 0) r.intRangeAtMost(u6, 1, bits / 2) else r.intRangeAtMost(u6, 1, bits);
+                const sig = (r.int(u64) | 1) & ((@as(u64, 1) << width) - 1) | (@as(u64, 1) << (width - 1));
+                const f = std.math.ldexp(@as(f64, @floatFromInt(sig)), r.intRangeAtMost(i32, -30, 30));
+                const neg = r.boolean();
+                o.* = if (wide) @bitCast(if (neg) -f else f) else @as(u32, @bitCast(@as(f32, @floatCast(if (neg) -f else f))));
+            }
+            if (n % 5 == 0) {
+                // c = -(a * b) rounded: a near-cancelling sum.
+                v[2] = if (wide) @bitCast(-(@as(f64, @bitCast(v[0])) * @as(f64, @bitCast(v[1])))) else @as(u32, @bitCast(-(@as(f32, @bitCast(@as(u32, @truncate(v[0])))) * @as(f32, @bitCast(@as(u32, @truncate(v[1])))))));
+            }
+            const ty = if (wide) "i64" else "i32";
+            const env: Aux = .{ .arm = true, .nans = 1 };
+            try list.append(gpa, .{ .regs = .{ v[0], v[1], v[2], 0, 0, 0, 0, 0 }, .text = try std.fmt.allocPrint(gpa,
+                \\b0:
+                \\  %0 = getreg:{0s} #0x0
+                \\  %1 = getreg:{0s} #0x8
+                \\  %2 = getreg:{0s} #0x10
+                \\  %3 = fp.fma:{0s} %0, %1, %2 #0x{1x} @0x29
+                \\  %4 = zext:i64 %3
+                \\  setreg %4 #0x18
+                \\  exit.chain #0x0
+            , .{ ty, @as(u64, @bitCast(env)) }) });
+        };
+    }
     // binary64 products whose significands are 54 bits together, exact or
     // not: 3 * (2^52 - 1) isn't, (2^27 - 1) * (2^27 + 1) isn't, and
     // 3 * 0x15555555555555 / 4 is.
