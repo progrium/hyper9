@@ -492,10 +492,7 @@ pub const Mm = struct {
         m.cow_old = .empty;
         m.lock.unlock();
         if ((narrowed or list.items.len > 0 or files.items.len > 0 or old.items.len > 0) and m.refs.load(.acquire) > 1) m.shootdownAll();
-        for (old.items) |p| {
-            cowCheck(m, p);
-            m.dropCowOld(p);
-        }
+        for (old.items) |p| m.dropCowOld(p);
         old.deinit(m.gpa);
         for (list.items) |p| m.freeP(p);
         list.deinit(m.gpa);
@@ -1586,7 +1583,7 @@ pub const Mm = struct {
         try m.cow_old.ensureUnusedCapacity(m.gpa, 1);
         const p = try m.newPages();
         copySparse(p.mem, old.mem);
-        cowSnap(m, ci, old);
+        cowCheck(ci, old.mem, p.mem);
         p.refs.store(1, .release);
         c.pages = p;
         c.mem = p.mem;
@@ -2090,44 +2087,26 @@ pub const Mm = struct {
     }
 };
 
-/// DEBUG (not for main): `own` keeps a copy of the old pages it copied
-/// from, and `settle`, after its shootdown, reports any byte of them that
-/// changed since: nothing may write them then (every vCPU of this Mm sees
-/// them read-only, and the other side copies before it writes), so a
-/// change is a write through a stale TLB entry, or by the other side.
-const Snap = struct { p: *Pages, ci: u64, copy: []u8 };
-var snaps_lock: std.atomic.Mutex = .unlocked;
-var snaps: std.ArrayList(Snap) = .empty;
-
-fn cowSnap(m: *Mm, ci: u64, old: *Pages) void {
-    const copy = m.gpa.dupe(u8, old.mem) catch return;
-    while (!snaps_lock.tryLock()) std.atomic.spinLoopHint();
-    defer snaps_lock.unlock();
-    snaps.append(m.gpa, .{ .p = old, .ci = ci, .copy = copy }) catch m.gpa.free(copy);
-}
-
-fn cowCheck(m: *Mm, p: *Pages) void {
-    while (!snaps_lock.tryLock()) std.atomic.spinLoopHint();
-    var i: usize = 0;
-    while (i < snaps.items.len) {
-        const sn = snaps.items[i];
-        if (sn.p != p) {
-            i += 1;
-            continue;
-        }
-        _ = snaps.swapRemove(i);
-        snaps_lock.unlock();
-        if (std.mem.indexOfDiff(u8, sn.copy, p.mem)) |d| {
+/// DEBUG (not for main): after `own` copies a chunk, nothing may write
+/// the old pages, which every vCPU of this Mm sees read-only and the other
+/// side copies before it writes. Waits a little, then reports any byte of
+/// them that changed: a write through a stale TLB entry.
+fn cowCheck(ci: u64, old: []const u8, new: []const u8) void {
+    var spin: u32 = 0;
+    while (spin < 20000) : (spin += 1) std.atomic.spinLoopHint();
+    var off: usize = 0;
+    while (off < old.len) : (off += page) {
+        const o = old[off..][0..page];
+        const n = new[off..][0..page];
+        if (std.mem.allEqual(u8, n, 0)) continue;
+        if (std.mem.indexOfDiff(u8, o, n)) |d| {
             var last = d;
-            for (d..sn.copy.len) |k| if (sn.copy[k] != p.mem[k]) {
-                last = k;
+            for (d..page) |i| if (o[i] != n[i]) {
+                last = i;
             };
-            std.debug.print("h9 cowcheck: chunk 0x{x}: old pages changed between the copy and the end of the shootdown at 0x{x}..0x{x} (va 0x{x}), refs {d}\n", .{ sn.ci, d, last + 1, sn.ci * chunk_size + d, p.refs.load(.acquire) });
+            std.debug.print("h9 cowcheck: chunk 0x{x} page {d}: old pages changed after the copy at 0x{x}..0x{x} (va 0x{x})\n", .{ ci, off / page, d, last + 1, ci * chunk_size + off + d });
         }
-        m.gpa.free(sn.copy);
-        return;
     }
-    snaps_lock.unlock();
 }
 
 /// As segment.zig's: copies the non-zero pages of `src` into fresh `dst`.
