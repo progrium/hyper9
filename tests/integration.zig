@@ -7249,6 +7249,10 @@ test "threads reading back their writes to shared chunks while another thread fo
     try cowFork(@src(), &.{ "/mnt/term/cwd/cowfork", "readback" }, "ok readback\n");
 }
 
+test "threads reading back their writes while another thread drops whole chunks with MADV_DONTNEED read them or zero, never an older value [cow-fork]" {
+    try cowFork(@src(), &.{ "/mnt/term/cwd/cowfork", "dropback" }, "ok dropback\n");
+}
+
 test "after fork, a read() into a buffer, a write from another thread, and a futex word change stay in the process that made them [cow-fork]" {
     try cowFork(@src(), &.{ "/mnt/term/cwd/cowfork", "isolate" }, "ok isolate\n");
 }

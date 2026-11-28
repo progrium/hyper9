@@ -35,6 +35,11 @@
  *             reads an older value, as when another thread's fault
  *             copied the chunk and this one's vCPU still loaded from the
  *             old pages, through a TLB entry not yet shot down
+ *   dropback  the same while another thread drops whole chunks with
+ *             MADV_DONTNEED: a write reads back as itself or, if the
+ *             drop came between, zero, never an older value, as when a
+ *             chunk was allocated again while a vCPU still held the
+ *             dropped one's pages
  *   hold      (for txtbsy) says "r" on stdout and waits for stdin's end
  */
 #define _GNU_SOURCE
@@ -633,6 +638,47 @@ static void readback(void) {
 	printf("ok readback\n");
 }
 
+/* dropback: rb_thread's loop over pages that the main thread drops a
+ * whole 64 KiB chunk of at a time, aligned, so the next write allocates
+ * it again. */
+static atomic_long db_bad, db_rounds;
+static atomic_int db_stop;
+static uint64_t *db_buf;
+
+static void *db_thread(void *arg) {
+	long t = (long)arg;
+	for (uint64_t gen = 1; !atomic_load(&db_stop); gen++) {
+		for (long p = t; p < RB_PAGES; p += RB_THREADS) {
+			volatile uint64_t *w = &db_buf[p * 512 + (gen % 64) * 8];
+			*w = gen;
+			uint64_t v = *w;
+			if (v != gen && v != 0)
+				atomic_fetch_add(&db_bad, 1);
+		}
+		atomic_fetch_add(&db_rounds, 1);
+	}
+	return NULL;
+}
+
+static void dropback(void) {
+	const size_t chunk = 64 * 1024;
+	char *raw = mmap(NULL, MB + chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK("dropback", raw != MAP_FAILED);
+	db_buf = (uint64_t *)(((uintptr_t)raw + chunk - 1) & ~(uintptr_t)(chunk - 1));
+	memset(db_buf, 0, MB);
+	pthread_t th[RB_THREADS];
+	for (long i = 0; i < RB_THREADS; i++)
+		CHECK("dropback", pthread_create(&th[i], NULL, db_thread, (void *)i) == 0);
+	for (int i = 0; i < 20000; i++)
+		CHECK("dropback", madvise((char *)db_buf + (size_t)(i * 7 % (MB / chunk)) * chunk, chunk, MADV_DONTNEED) == 0);
+	atomic_store(&db_stop, 1);
+	for (int i = 0; i < RB_THREADS; i++)
+		pthread_join(th[i], NULL);
+	CHECK("dropback", atomic_load(&db_rounds) > 0);
+	CHECK("dropback", atomic_load(&db_bad) == 0);
+	printf("ok dropback\n");
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	for (int i = 1; i < argc; i++) {
@@ -663,6 +709,8 @@ int main(int argc, char **argv) {
 			racewrite();
 		else if (!strcmp(a, "readback"))
 			readback();
+		else if (!strcmp(a, "dropback"))
+			dropback();
 		else {
 			printf("FAIL %s: no such case\n", a);
 			failed = 1;
