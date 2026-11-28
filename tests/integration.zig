@@ -9075,6 +9075,14 @@ test "more than 30 TCP connections at once [linux-net]" {
     try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "many" }, "ok many\n");
 }
 
+// #377: devip listened with drawterm's backlog of 5, so Windows refused
+// the rest of a burst, and Linux and macOS made them wait a retransmit.
+test "a burst of 32 connects to a listener that hasn't accepted yet all finish at once [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "backlog" }, "ok backlog\n");
+}
+
 test "TCP echo between a Linux client and a 9front server [linux-net]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
