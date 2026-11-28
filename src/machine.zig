@@ -2903,14 +2903,21 @@ pub const Machine = struct {
 
     /// The environment a Linux program starts with, from /env: rc lists
     /// joined with spaces, `user` also as USER and LOGNAME, and rc's
-    /// per-process variables left out. 9front's own (`path`, `home`) stay,
-    /// so a 9front program the Linux one runs gets them back. PATH and
-    /// HOME get Linux defaults when they aren't set.
+    /// per-process variables left out. PATH and HOME get Linux defaults
+    /// when they aren't set.
+    ///
+    /// 9front's own `path` and `home` are left out too (`nine_only`): a
+    /// program that reads its environment without regard to case, as
+    /// pnpm reads PATH and Windows ports do, would otherwise find two
+    /// PATHs, and take whichever its hash map gives first. pnpm then ran
+    /// lifecycle scripts with rc's `. /bin` for PATH and failed to spawn
+    /// them, in a varying share of runs. A 9front program the Linux one
+    /// runs gets them back from /env (`nineEnv`).
     fn linuxEnv(arena: std.mem.Allocator) error{OutOfMemory}![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         var have_path = false;
         var have_home = false;
-        const skip = [_][]const u8{ "prompt", "status", "pid", "apid", "timezone", "ifs", "rcname", "cflag", "0", "*" };
+        const skip = [_][]const u8{ "prompt", "status", "pid", "apid", "timezone", "ifs", "rcname", "cflag", "0", "*" } ++ nine_only;
         const fd = kern.open("/env", kern.OREAD) catch return out.items;
         defer kern.close(fd) catch {};
         var buf: [8192]u8 = undefined;
@@ -3238,11 +3245,28 @@ pub const Machine = struct {
         return m.execLinux(p, vcpu, arena, path, bytes, argv, envp);
     }
 
+    /// 9front's variables that a Linux program doesn't see (`linuxEnv`),
+    /// since they differ from Linux's only in case.
+    const nine_only = [_][]const u8{ "path", "home" };
+
     /// Writes a Linux process's environment into a new, clean Egrp for
-    /// the 9front program it execs. `path` is an rc list again.
+    /// the 9front program it execs. `path` is an rc list again. The
+    /// variables `linuxEnv` kept from the Linux program come back from
+    /// /env as it was, unless `envp` sets them.
     fn nineEnv(envp: []const []const u8) void {
+        var kept: [nine_only.len]?[]const u8 = @splat(null);
+        var kept_buf: [nine_only.len][4096]u8 = undefined;
+        for (nine_only, &kept, &kept_buf) |name, *k, *b| k.* = readEnv(name, b);
         kern.rfork(kern.RF.CENVG) catch return;
-        var have_path = false;
+        for (nine_only, kept) |name, k| {
+            const v = k orelse continue;
+            const set = for (envp) |e| {
+                if (e.len > name.len and e[name.len] == '=' and std.mem.startsWith(u8, e, name)) break true;
+            } else false;
+            if (!set) putEnv(name, v) catch {};
+        }
+        comptime std.debug.assert(std.mem.eql(u8, nine_only[0], "path"));
+        var have_path = kept[0] != null;
         for (envp) |e| {
             const eq = std.mem.indexOfScalar(u8, e, '=') orelse continue;
             const name = e[0..eq];
@@ -5478,6 +5502,18 @@ pub const Machine = struct {
             try putEnv("serve", list.items);
         }
         for (m.opts.env) |e| try putEnv(e.name, e.value);
+    }
+
+    /// /env/`name`'s value as it is, in `buf`: null if it isn't set or
+    /// doesn't fit.
+    fn readEnv(name: []const u8, buf: []u8) ?[]const u8 {
+        var pbuf: [kern.ERRMAX + 8]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&pbuf, "/env/{s}", .{name}, 0) catch return null;
+        const fd = kern.open(path, kern.OREAD) catch return null;
+        defer kern.close(fd) catch {};
+        const n = kern.pread(fd, buf, 0) catch return null;
+        if (n == buf.len) return null;
+        return buf[0..n];
     }
 
     fn putEnv(name: []const u8, value: []const u8) RunError!void {

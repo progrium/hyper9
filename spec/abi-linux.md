@@ -96,7 +96,7 @@ A process's dot is renamed when it changes views. drawterm's `namec` doesn't cro
 
 A Linux tree is whatever is mounted on `#L`; trees aren't told apart by their contents. With one, a bare program name is looked up on the Linux `PATH`; `--rc` still runs 9front's rc. A 9front process runs a Linux program by its `#L` path.
 
-The environment goes both ways: a Linux program gets `/env` as `NAME=value` (with `USER`, `LOGNAME`, `HOME` and a default `PATH`), and a 9front program exec'd from Linux gets `envp` written to `/env`.
+The environment goes both ways: a Linux program gets `/env` as `NAME=value` (with `USER`, `LOGNAME`, `HOME` and a default `PATH`), less rc's `path` and `home`, which differ from `PATH` and `HOME` only in case; a 9front program exec'd from Linux gets `envp` written to `/env`, and `path` and `home` back from the `/env` it came from unless `envp` sets them.
 
 `isatty` is true only when h9's own stdin and stdout are terminals. The console's termios is one per machine: `TCSETS` sets raw mode from `ICANON`, and, through the optional `echo` and `crnl` on `Machine.Stdio.raw`, the host's echo from `ECHO` and its CR-to-NL mapping from `ICRNL`; `TIOCGWINSZ` is the host terminal's size, through the hook's optional `size`, or 80x24. In non-canonical mode with `VMIN` 0, a console read waits at most `VTIME` tenths of a second and may return 0 bytes. consctl also takes `echooff` and `echoon`, which keep the line discipline.
 
