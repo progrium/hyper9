@@ -2101,7 +2101,7 @@ pub const Machine = struct {
                     };
                     // A 9front program named by its Linux path (/9/bin/ls)
                     // runs as it would from the 9front view.
-                    const head = readLinux(a, found) catch "";
+                    const head = if (readLinuxHead(a, found)) |h| h.bytes else |_| "";
                     const nine = head.len > 0 and !elf.isElf(head) and !std.mem.startsWith(u8, head, "#!");
                     if (nine and std.mem.startsWith(u8, found, "/9/")) break :blk try m.loadNine(p, a, found[2..], &argv, &text_path);
                     var name_buf: [kern.ERRMAX]u8 = undefined;
@@ -2121,7 +2121,7 @@ pub const Machine = struct {
                 .bytes => if (j.argv.len > 0) j.argv[0] else "a.out",
             };
             const envp = linuxEnv(arena.allocator()) catch return error.OutOfMemory;
-            m.execLinux(p, null, arena.allocator(), path, bytes, argv, envp) catch {
+            m.execLinux(p, null, arena.allocator(), path, .{ .bytes = bytes, .size = bytes.len }, argv, envp) catch {
                 m.err_msg = kern.errstr();
                 return error.NotExecutable;
             };
@@ -2961,20 +2961,22 @@ pub const Machine = struct {
     /// space and makes it the process's, as exec does for an a.out: the
     /// process is unchanged until the image is built. With `vcpu` null
     /// (the first process) the exit loop sets the address space.
-    fn execLinux(m: *Machine, p: *Proc, vcpu: ?*executor.Lease, arena: std.mem.Allocator, path: []const u8, bytes: []const u8, argv: []const []const u8, envp: []const []const u8) error{Failed}!void {
-        const exe = elf.check(bytes, m.arch) catch return failWith(ebadexec);
+    fn execLinux(m: *Machine, p: *Proc, vcpu: ?*executor.Lease, arena: std.mem.Allocator, path: []const u8, head: Head, argv: []const []const u8, envp: []const []const u8) error{Failed}!void {
+        // The program and its loader, from the heads read of them, and the
+        // files they came from, to fill their pages from as they're
+        // touched (elf.load). A file that can't be one is read whole, and
+        // its pages are copied in.
+        var exe_src: ?*lmm.Src = null;
+        defer if (exe_src) |s| s.put();
+        const exe = try loadImage(m, arena, path, head, false, &exe_src);
+        var interp_src: ?*lmm.Src = null;
+        defer if (interp_src) |s| s.put();
         var interp: ?elf.Image = null;
         if (exe.interp) |ip| {
             // The loader's path is in the Linux view.
-            const ib = readLinux(arena, ip) catch |err| return execError(err);
-            interp = elf.check(ib, m.arch) catch return failWith(ebadexec);
+            const ih = readLinuxHead(arena, ip) catch |err| return execError(err);
+            interp = try loadImage(m, arena, ip, ih, true, &interp_src);
         }
-        // The files they came from, to fill their pages from as they're
-        // touched (elf.load); without them, the pages are copied in.
-        const exe_src = imageSrc(m.gpa, path, bytes, false);
-        defer if (exe_src) |s| s.put();
-        const interp_src = if (interp) |ii| imageSrc(m.gpa, exe.interp.?, ii.bytes, true) else null;
-        defer if (interp_src) |s| s.put();
         var random: [16]u8 = undefined;
         m.entropy(&random);
         const prog = lexec.build(m.gpa, m.engine, .{
@@ -3069,6 +3071,35 @@ pub const Machine = struct {
         p.vforkRelease();
     }
 
+    /// The start of a file exec reads, and the file's size.
+    const Head = struct { bytes: []const u8, size: u64 };
+
+    /// How much of a program exec reads before it maps the file: its ELF
+    /// header, program headers, and PT_INTERP are in its first page.
+    const head_max = 4096;
+
+    /// Checks the image whose head exec read, and finds its file as an
+    /// mm.Src (in `src`). Without one, or when the head doesn't hold the
+    /// program headers, it reads the whole file, as elf.load then copies
+    /// the image in.
+    fn loadImage(m: *Machine, arena: std.mem.Allocator, path: []const u8, head: Head, linux_only: bool, src: *?*lmm.Src) error{Failed}!elf.Image {
+        if (head.bytes.len == head.size) {
+            const img = elf.check(head.bytes, m.arch) catch return failWith(ebadexec);
+            src.* = imageSrc(m.gpa, path, head, linux_only);
+            return img;
+        }
+        if (elf.checkHead(head.bytes, head.size, m.arch)) |img| {
+            if (imageSrc(m.gpa, path, head, linux_only)) |s| {
+                src.* = s;
+                return img;
+            }
+        } else |err| if (err != error.Short) return failWith(ebadexec);
+        const whole = readLinux(arena, path) catch |err| return execError(err);
+        const img = elf.check(whole, m.arch) catch return failWith(ebadexec);
+        src.* = imageSrc(m.gpa, path, .{ .bytes = whole, .size = whole.len }, linux_only);
+        return img;
+    }
+
     /// The file at `path` as an mm.Src, if it holds `bytes`, the image
     /// exec read from it: looked up where exec read it, in the current
     /// view and then the Linux view for a program (exec's callers read it
@@ -3078,7 +3109,7 @@ pub const Machine = struct {
     /// replaced since), and the image is copied in instead. While a
     /// process maps a program's file, the file is busy: a Linux open of it
     /// for writing fails with ETXTBSY (LazyFile.openExec).
-    fn imageSrc(gpa: std.mem.Allocator, path: []const u8, bytes: []const u8, linux_only: bool) ?*lmm.Src {
+    fn imageSrc(gpa: std.mem.Allocator, path: []const u8, head: Head, linux_only: bool) ?*lmm.Src {
         var zbuf: [4096]u8 = undefined;
         const zpath = std.fmt.bufPrintSentinel(&zbuf, "{s}", .{path}, 0) catch return null;
         const in_view = kc.inView();
@@ -3090,7 +3121,7 @@ pub const Machine = struct {
             defer if (swap) kc.setSlash(false) catch {};
             const fd = kern.open(zpath, kern.OREAD) catch continue;
             defer kern.close(fd) catch {};
-            const lf = lsys.LazyFile.openExec(gpa, fd, bytes, !linux_only) orelse continue;
+            const lf = lsys.LazyFile.openExec(gpa, fd, head.bytes, head.size, !linux_only) orelse continue;
             return &lf.src;
         }
         return null;
@@ -3105,6 +3136,14 @@ pub const Machine = struct {
         if (swap) kc.setSlash(true) catch return error.NotFound;
         defer if (swap) kc.setSlash(false) catch {};
         return readFile(arena, try arena.dupeSentinel(u8, path, 0));
+    }
+
+    /// readLinux's first head_max bytes, and the file's size.
+    fn readLinuxHead(arena: std.mem.Allocator, path: []const u8) RunError!Head {
+        const swap = !kc.inView();
+        if (swap) kc.setSlash(true) catch return error.NotFound;
+        defer if (swap) kc.setSlash(false) catch {};
+        return readFileHead(arena, try arena.dupeSentinel(u8, path, 0), head_max);
     }
 
     /// `path` in the Linux view made absolute with its symbolic links
@@ -3179,16 +3218,16 @@ pub const Machine = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var path: []const u8 = path0;
-        var bytes = readLinux(arena, path) catch |err| return execError(err);
+        var head = readLinuxHead(arena, path) catch |err| return execError(err);
         var argv: []const []const u8 = argv0;
         var depth: usize = 0;
         // Set when `#!/bin/rc` became 9front's rc (below).
         var nine_rc = false;
-        while (std.mem.startsWith(u8, bytes, "#!")) : (depth += 1) {
+        while (std.mem.startsWith(u8, head.bytes, "#!")) : (depth += 1) {
             if (depth >= 4) return failWith("too many levels of interpreters");
-            const head = bytes[0..@min(bytes.len, 256)];
-            const nl = std.mem.indexOfScalar(u8, head, '\n') orelse head.len;
-            const line = std.mem.trim(u8, head[2..nl], " \t\r");
+            const first = head.bytes[0..@min(head.bytes.len, 256)];
+            const nl = std.mem.indexOfScalar(u8, first, '\n') orelse first.len;
+            const line = std.mem.trim(u8, first[2..nl], " \t\r");
             if (line.len == 0) return failWith(ebadexec);
             const sp = std.mem.indexOfAny(u8, line, " \t") orelse line.len;
             var interp = line[0..sp];
@@ -3196,7 +3235,7 @@ pub const Machine = struct {
             // `#!/bin/rc` is a 9front script, such as h9's own wsmount: a
             // Linux root has no /bin/rc, so it's 9front's, in the Linux
             // view at /9/bin/rc. A root that has its own /bin/rc keeps it.
-            const rc_bytes: ?[]u8 = if (std.mem.eql(u8, interp, "/bin/rc")) readLinux(arena, interp) catch |err| switch (err) {
+            const rc_head: ?Head = if (std.mem.eql(u8, interp, "/bin/rc")) readLinuxHead(arena, interp) catch |err| switch (err) {
                 error.NotFound => blk: {
                     interp = "/9/bin/rc";
                     nine_rc = true;
@@ -3211,8 +3250,9 @@ pub const Machine = struct {
             if (argv.len > 1) next.appendSlice(arena, argv[1..]) catch return failWith("no memory");
             argv = next.items;
             path = interp;
-            bytes = rc_bytes orelse readLinux(arena, path) catch |err| return execError(err);
+            head = rc_head orelse readLinuxHead(arena, path) catch |err| return execError(err);
         }
+        const bytes = head.bytes;
         if (!elf.isElf(bytes)) {
             // A 9front program: exec it as a 9front process does, back in
             // the 9front view, with the environment written to a new
@@ -3235,7 +3275,7 @@ pub const Machine = struct {
             nineEnv(envp);
             return;
         }
-        return m.execLinux(p, vcpu, arena, path, bytes, argv, envp);
+        return m.execLinux(p, vcpu, arena, path, head, argv, envp);
     }
 
     /// Writes a Linux process's environment into a new, clean Egrp for
@@ -3939,7 +3979,7 @@ pub const Machine = struct {
         const bytes = prog.bytes;
         if (elf.isElf(bytes)) {
             const envp = linuxEnv(arena) catch return failWith("no memory");
-            return m.execLinux(p, vcpu, arena, e.path, bytes, prog.argv, envp);
+            return m.execLinux(p, vcpu, arena, e.path, .{ .bytes = bytes, .size = bytes.len }, prog.argv, envp);
         }
         const hdr = aout.parse(bytes) catch return failWith(ebadexec);
         if (hdr.arch != m.arch) return failWith(ebadexec);
@@ -5520,6 +5560,12 @@ pub const Machine = struct {
     }
 
     fn readFile(gpa: std.mem.Allocator, path: [:0]const u8) RunError![]u8 {
+        // Its own allocation, so writable.
+        return @constCast((try readFileHead(gpa, path, null)).bytes);
+    }
+
+    /// A file's first `max` bytes (all of it for null), and its size.
+    fn readFileHead(gpa: std.mem.Allocator, path: [:0]const u8, max: ?usize) RunError!Head {
         var dbuf: [512]u8 = undefined;
         const n = kern.stat(path, &dbuf) catch return error.NotFound;
         // Dir: size[2] type[2] dev[4] qid[13] mode[4] ... length[8] at 2+2+4+13+4+4+4 = 33.
@@ -5530,14 +5576,16 @@ pub const Machine = struct {
         if (len > 1 << 30) return error.NotExecutable;
         const fd = kern.open(path, kern.OREAD) catch return error.NotExecutable;
         defer kern.close(fd) catch {};
-        const bytes = try gpa.alloc(u8, @intCast(len));
+        const want: usize = @intCast(if (max) |cap| @min(len, cap) else len);
+        const bytes = try gpa.alloc(u8, want);
         var off: usize = 0;
-        while (off < len) {
+        while (off < want) {
             const got = kern.pread(fd, bytes[off..], @intCast(off)) catch return error.NotExecutable;
             if (got == 0) break;
             off += got;
         }
-        return bytes[0..off];
+        // A file shorter than its stat said is what was read.
+        return .{ .bytes = bytes[0..off], .size = if (off < want) off else len };
     }
 };
 

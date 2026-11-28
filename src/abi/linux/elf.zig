@@ -18,6 +18,8 @@ pub const Error = error{
     /// An ELF file h9 can't run: wrong class, endianness, architecture or
     /// type, or a bad header (ENOEXEC).
     BadElf,
+    /// checkHead: the headers run past the head it was given.
+    Short,
 } || mm.Error;
 
 const PT_LOAD = 1;
@@ -109,7 +111,11 @@ pub fn machineArch(bytes: []const u8) ?engine.Arch {
 
 /// A validated image: its header and program headers, copied out.
 pub const Image = struct {
+    /// The file, or its head (checkHead), with the rest from the Src
+    /// elf.load is given.
     bytes: []const u8,
+    /// The file's size.
+    size: u64,
     /// The header, widened to ELF64's for an ELF32 image.
     ehdr: Ehdr,
     /// The program headers, widened too; `phdrs` gives them.
@@ -161,6 +167,16 @@ fn readPhdr(b: []const u8, class64: bool) Phdr {
 /// Validates an executable or shared object for `arch`: ELF64 for arm64
 /// and amd64, ELF32 for i386.
 pub fn check(bytes: []const u8, arch: engine.Arch) Error!Image {
+    return checkHead(bytes, bytes.len, arch) catch |err| switch (err) {
+        error.Short => error.BadElf,
+        else => err,
+    };
+}
+
+/// check, from the first bytes of a file of `size` bytes: Short when its
+/// program headers or PT_INTERP aren't in them. elf.load then needs the
+/// file as its Src for the rest.
+pub fn checkHead(bytes: []const u8, size: u64, arch: engine.Arch) Error!Image {
     if (!isElf(bytes)) return error.NotElf;
     const class64 = arch != .i386;
     if (bytes.len < 6 or bytes[4] != @as(u8, if (class64) 2 else 1) or bytes[5] != 1) return error.BadElf; // ELFCLASS64 or 32, little-endian
@@ -175,15 +191,16 @@ pub fn check(bytes: []const u8, arch: engine.Arch) Error!Image {
     const phent: u64 = if (class64) @sizeOf(Phdr) else @sizeOf(Phdr32);
     if (eh.phentsize != phent or eh.phnum == 0 or eh.phnum > max_phdrs) return error.BadElf;
     const ph_end = std.math.add(u64, eh.phoff, @as(u64, eh.phnum) * phent) catch return error.BadElf;
-    if (ph_end > bytes.len) return error.BadElf;
+    if (ph_end > size) return error.BadElf;
+    if (ph_end > bytes.len) return error.Short;
     const lay: mm.Layout = .of(arch);
-    var img: Image = .{ .bytes = bytes, .ehdr = eh, .lo = std.math.maxInt(u64), .hi = 0 };
+    var img: Image = .{ .bytes = bytes, .size = size, .ehdr = eh, .lo = std.math.maxInt(u64), .hi = 0 };
     for (img.phbuf[0..eh.phnum], 0..) |*ph, i| ph.* = readPhdr(bytes[@intCast(eh.phoff + i * phent)..], class64);
     for (img.phdrs()) |ph| switch (ph.type) {
         PT_LOAD => {
             if (ph.filesz > ph.memsz) return error.BadElf;
             const fend = std.math.add(u64, ph.offset, ph.filesz) catch return error.BadElf;
-            if (fend > bytes.len) return error.BadElf;
+            if (fend > size) return error.BadElf;
             if (ph.vaddr % page != ph.offset % page) return error.BadElf;
             const vend = std.math.add(u64, ph.vaddr, ph.memsz) catch return error.BadElf;
             if (vend > lay.user_top) return error.BadElf;
@@ -192,7 +209,8 @@ pub fn check(bytes: []const u8, arch: engine.Arch) Error!Image {
         },
         PT_INTERP => {
             const end = std.math.add(u64, ph.offset, ph.filesz) catch return error.BadElf;
-            if (end > bytes.len or ph.filesz < 2) return error.BadElf;
+            if (end > size or ph.filesz < 2) return error.BadElf;
+            if (end > bytes.len) return error.Short;
             const s = bytes[@intCast(ph.offset)..@intCast(end)];
             img.interp = std.mem.sliceTo(s, 0);
             if (img.interp.?.len == 0) return error.BadElf;
@@ -287,13 +305,12 @@ pub fn load(m: *mm.Mm, img: *const Image, base: ?u64, name: []const u8, src: ?*m
         // The file bytes outside the lazy part: before it (in a page the
         // previous segment shares) and after it.
         if (ph.filesz > 0) {
-            const bytes = img.bytes[@intCast(ph.offset)..][0..@intCast(ph.filesz)];
             const seg_va = bias + ph.vaddr;
             if (lazy_lo == lazy_hi) {
-                try m.hostWrite(seg_va, bytes);
+                try copyIn(m, img, src, seg_va, ph.offset, ph.filesz);
             } else {
-                if (seg_va < lazy_lo) try m.hostWrite(seg_va, bytes[0..@intCast(lazy_lo - seg_va)]);
-                if (lazy_hi < file_end) try m.hostWrite(lazy_hi, bytes[@intCast(lazy_hi - seg_va)..]);
+                if (seg_va < lazy_lo) try copyIn(m, img, src, seg_va, ph.offset, lazy_lo - seg_va);
+                if (lazy_hi < file_end) try copyIn(m, img, src, lazy_hi, ph.offset + (lazy_hi - seg_va), file_end - lazy_hi);
             }
         }
         // The file's tail of the last page (the start of the bss) may
@@ -303,6 +320,21 @@ pub fn load(m: *mm.Mm, img: *const Image, base: ?u64, name: []const u8, src: ?*m
         }
     }
     return .{ .bias = bias, .entry = bias + img.ehdr.entry, .phdr = phdr, .end = bias + img.hi };
+}
+
+/// Writes the file's `len` bytes at `off` to `va`: from img.bytes where
+/// they hold them, else read through `src` (an image from checkHead).
+fn copyIn(m: *mm.Mm, img: *const Image, src: ?*mm.Src, va: u64, off: u64, len: u64) Error!void {
+    if (off + len <= img.bytes.len) return m.hostWrite(va, img.bytes[@intCast(off)..][0..@intCast(len)]);
+    const s = src orelse return error.BadElf;
+    var buf: [page]u8 = undefined;
+    var done: u64 = 0;
+    while (done < len) {
+        const n: usize = @intCast(@min(len - done, buf.len));
+        if (s.fill(s, buf[0..n], off + done) != n) return error.BadElf;
+        try m.hostWrite(va + done, buf[0..n]);
+        done += n;
+    }
 }
 
 /// Whether the page at `va` holds part of a PT_LOAD segment other than

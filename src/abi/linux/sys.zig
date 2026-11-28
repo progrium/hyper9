@@ -4623,9 +4623,9 @@ pub const LazyFile = struct {
     /// pages are read from the file, so a rewrite in place would change
     /// the program under it. Linux lets the interpreter go after exec, and
     /// so does h9.
-    pub fn openExec(gpa: std.mem.Allocator, fd: i32, bytes: []const u8, deny_write: bool) ?*LazyFile {
+    pub fn openExec(gpa: std.mem.Allocator, fd: i32, head: []const u8, size: u64, deny_write: bool) ?*LazyFile {
         const lf = open(gpa, fd) orelse return null;
-        if (!lf.holds(bytes)) {
+        if (!lf.holds(head, size)) {
             lf.src.put();
             return null;
         }
@@ -4635,25 +4635,32 @@ pub const LazyFile = struct {
         return lf;
     }
 
-    /// Whether the file holds exactly `bytes`, by its length and its
-    /// first and last pages: exec opens the file it read again, and a
-    /// file replaced in between mustn't fill the image's pages.
-    pub fn holds(lf: *LazyFile, bytes: []const u8) bool {
+    /// Whether the file is `size` bytes long and starts with `head`
+    /// (and, when head is the whole file, ends with its last page): exec
+    /// opens the file it read again, and a file replaced in between
+    /// mustn't fill the image's pages.
+    pub fn holds(lf: *LazyFile, head: []const u8, size: u64) bool {
         var buf: [4096]u8 = undefined;
         var one: [1]u8 = undefined;
-        const past = kc.chanPread(lf.ch, &one, bytes.len) catch return false;
+        if (head.len > size) return false;
+        const past = kc.chanPread(lf.ch, &one, size) catch return false;
         if (past != 0) return false;
-        const head = bytes[0..@min(bytes.len, buf.len)];
-        const tail_off = bytes.len - @min(bytes.len, buf.len);
+        if (size > 0) {
+            const last = kc.chanPread(lf.ch, &one, size - 1) catch return false;
+            if (last != 1) return false;
+        }
+        const n = @min(head.len, buf.len);
+        const tail_off = if (head.len == size) head.len - n else 0;
         for ([_]u64{ 0, tail_off }) |off| {
-            const want = bytes[@intCast(off)..][0..head.len];
+            const want = head[@intCast(off)..][0..n];
             var done: usize = 0;
             while (done < want.len) {
-                const n = kc.chanPread(lf.ch, buf[done..want.len], off + done) catch return false;
-                if (n == 0) return false;
-                done += n;
+                const got = kc.chanPread(lf.ch, buf[done..want.len], off + done) catch return false;
+                if (got == 0) return false;
+                done += got;
             }
             if (!std.mem.eql(u8, buf[0..want.len], want)) return false;
+            if (tail_off == 0) break;
         }
         return true;
     }
