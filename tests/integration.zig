@@ -8324,6 +8324,17 @@ test "a Linux program runs a #!/bin/rc script with 9front's rc [linux-personalit
     try std.testing.expect(std.mem.indexOf(u8, r.err, "usage: wsmount") != null);
 }
 
+test "a Linux program doesn't see rc's path and home beside PATH and HOME, and a 9front program it runs gets them back [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    // pnpm looks PATH up without regard to case, and with rc's `path`
+    // there too it ran scripts with `. /bin` for PATH in some runs.
+    const r = try runLinux(&le, true, &.{ "--rc", "home=/tmp/hh; path=(/bin /x); '#L/bin/sh' -c 'env | grep -ic ^path=; env | grep -ic ^home=; /9/bin/rc -c ''echo $path; echo $home'''" });
+    defer r.deinit();
+    errdefer std.debug.print("stderr: {s}\n", .{r.err});
+    try std.testing.expectEqualStrings("1\n1\n/bin /x\n/tmp/hh\n", r.out);
+}
+
 // What databases need of files (design/epoch-0/linux-personality.md),
 // through tests/fixtures/linux/files.c, which prints "ok NAME" per case.
 
