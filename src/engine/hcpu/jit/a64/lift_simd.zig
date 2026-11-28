@@ -109,7 +109,9 @@ pub fn lifts(o: dec.Op) bool {
         .ld_single, .st_single => o.a & 0xf == 1,
         .ld_rep => o.a & 0xf == 1,
         .vf_abs, .vf_neg => !scalar,
-        .vf_add, .vf_sub, .vf_mul, .vf_div, .vf_max, .vf_min, .vf_maxnm, .vf_minnm, .vf_mla, .vf_mls, .vf_sqrt, .vf_cmeq, .vf_cmge, .vf_cmgt, .vf_cmeq0, .vf_cmge0, .vf_cmgt0, .vf_cmle0, .vf_cmlt0, .vf_fromint, .vf_toint, .vf_rint => q and !scalar,
+        .vf_add, .vf_sub, .vf_mul, .vf_div, .vf_max, .vf_min, .vf_maxnm, .vf_minnm, .vf_mla, .vf_mls, .vf_sqrt, .vf_cmeq, .vf_cmge, .vf_cmgt, .vf_cmeq0, .vf_cmge0, .vf_cmgt0, .vf_cmle0, .vf_cmlt0, .vf_rint => q and !scalar,
+        // The scalar forms too (FCVTZS Dd, Dn; SCVTF Dd, Dn): awk's int().
+        .vf_fromint, .vf_toint => scalar or q,
         else => false,
     };
 }
@@ -626,11 +628,19 @@ fn one(l: *L, in: Insn) !void {
             const rhs = if (zero_rhs) try vk(l, 0, 0) else try vget(l, o.m);
             try vset(l, o.d, try fop(l, .@"fp.cmp", .v128, try vget(l, o.n), rhs, ir.none, envR(esize, set, 0, signaling)));
         },
-        .vf_fromint => {
+        .vf_fromint => if (o.sh & sd.SCALAR != 0) {
+            const op: ir.Op = if (o.a == 1) .@"fp.fromuint" else .@"fp.fromsint";
+            const ty: Type = if (esize == 3) .i64 else .i32;
+            try fput(l, o.d, try fop(l, op, ty, try fget(l, o.n, ty), ir.none, ir.none, env(esize, @intCast(o.imm))), ty);
+        } else {
             const op: ir.Op = if (o.a == 1) .@"fp.fromuint" else .@"fp.fromsint";
             try vset(l, o.d, try fop(l, op, .v128, try vget(l, o.n), ir.none, ir.none, env(esize, @intCast(o.imm))));
         },
-        .vf_toint => {
+        .vf_toint => if (o.sh & sd.SCALAR != 0) {
+            const op: ir.Op = if (o.a == 1) .@"fp.touint" else .@"fp.tosint";
+            const ty: Type = if (esize == 3) .i64 else .i32;
+            try fput(l, o.d, try fop(l, op, ty, try fget(l, o.n, ty), ir.none, ir.none, envR(esize, @intCast(o.imm >> 8), @intCast(o.imm & 7), false)), ty);
+        } else {
             const op: ir.Op = if (o.a == 1) .@"fp.touint" else .@"fp.tosint";
             try vset(l, o.d, try fop(l, op, .v128, try vget(l, o.n), ir.none, ir.none, envR(esize, @intCast(o.imm >> 8), @intCast(o.imm & 7), false)));
         },
