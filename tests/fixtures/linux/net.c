@@ -1096,6 +1096,53 @@ static void many(void) {
 	printf("ok many\n");
 }
 
+/* A burst of connects to a listener that hasn't accepted yet all finish
+ * at once, queued in the host's backlog (#377). With a short backlog,
+ * Linux drops the SYNs that don't fit, so their connects wait out a 1 s
+ * retransmit, and Windows refuses them. */
+static void backlog(void) {
+	int port;
+	int l = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+	CHECK("backlog", l >= 0 && bind(l, (void *)&a, sizeof a) == 0 && listen(l, 128) == 0);
+	socklen_t al = sizeof a;
+	getsockname(l, (void *)&a, &al);
+	port = ntohs(a.sin_port);
+	enum { N = 32 };
+	int c[N];
+	struct pollfd f[N];
+	for (int i = 0; i < N; i++) {
+		c[i] = dial(port, SOCK_NONBLOCK);
+		CHECK("backlog", c[i] >= 0);
+		f[i] = (struct pollfd){c[i], POLLOUT, 0};
+	}
+	struct timespec t0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	int done = 0;
+	while (done < N && ms_since(&t0) < 800) {
+		poll(f, N, 50);
+		done = 0;
+		for (int i = 0; i < N; i++) {
+			if (f[i].revents & (POLLOUT | POLLERR | POLLHUP)) f[i].events = 0;
+			if (f[i].events == 0) done++;
+		}
+	}
+	CHECK("backlog", done == N);
+	for (int i = 0; i < N; i++) {
+		int err = -1;
+		socklen_t el = sizeof err;
+		CHECK("backlog", getsockopt(c[i], SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0);
+	}
+	for (int i = 0; i < N; i++) {
+		int s = accept(l, 0, 0);
+		CHECK("backlog", s >= 0);
+		close(s);
+	}
+	for (int i = 0; i < N; i++) close(c[i]);
+	close(l);
+	printf("ok backlog\n");
+}
+
 static void disabled(void) {
 	int s = socket(AF_INET, SOCK_STREAM, 0);
 	CHECK("disabled", s < 0 && errno == EACCES);
@@ -1366,6 +1413,7 @@ int main(int argc, char **argv) {
 		if (!strcmp(n, "udp_mmsg") || !strcmp(n, "net")) udp_mmsg();
 		if (!strcmp(n, "udp_fionread") || !strcmp(n, "net")) udp_fionread();
 		if (!strcmp(n, "many") || !strcmp(n, "net")) many();
+		if (!strcmp(n, "backlog")) backlog();
 		if (!strcmp(n, "disabled")) disabled();
 		if (!strcmp(n, "ifaddrs")) ifaddrs();
 		if (!strcmp(n, "netlink_peek")) netlink_peek();

@@ -137,10 +137,17 @@ so_getsockname(int fd, unsigned char *laddr, unsigned short *lport)
 	}
 }
 
+/*
+ * h9: the host's largest backlog, not drawterm's 5. A guest server takes
+ * each call only once its accept runs, so a burst of clients queues here.
+ * Windows answers a connection that finds the queue full with a reset, so
+ * the client sees "actively refused" (#377); Linux and macOS drop the SYN
+ * and the client retries.
+ */
 void
 so_listen(int fd)
 {
-	if(listen(fd, 5) < 0)
+	if(listen(fd, SOMAXCONN) < 0)
 		oserror();
 }
 
