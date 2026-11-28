@@ -2245,8 +2245,10 @@ namespace's and the sandbox's, as in a rootless container. The `set*id`
 calls work, so `su` and programs that won't run as root (such as
 PostgreSQL's `initdb`) behave as on Linux, and `chown` succeeds without
 changing anything. A Linux program's environment is the machine's `/env`,
-as `NAME=value`, plus `USER`, `LOGNAME`, `HOME`, and a default `PATH`;
-`--env` sets more, and the host's environment still isn't imported.
+as `NAME=value`, plus `USER`, `LOGNAME`, `HOME`, and a default `PATH`,
+less rc's `path` and `home`, which a program that ignores case would take
+for `PATH` and `HOME` (a 9front program it runs gets them back); `--env`
+sets more, and the host's environment still isn't imported.
 
 **Network.** A socket is a `/net` connection underneath, so `--net`,
 `--net-allow`, and listening only under `--net=enable` apply to Linux
