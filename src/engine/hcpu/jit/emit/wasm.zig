@@ -657,7 +657,7 @@ const Label = union(enum) {
 
 /// Fixed locals after the parameters, by wasm type.
 const fixed32 = enum(u32) { code, cell, cpu, tlb, ent, blk, sv, s0, s1, s2, poff, va32, s3, fx, s4, s5 };
-const fixed64 = enum(u32) { va, sv, s0, s1, s2, pa, pb, pc, pcode, rp, s3, s4, s5 };
+const fixed64 = enum(u32) { va, sv, s0, s1, s2, pa, pb, pc, pcode, rp, s3, s4, s5, t0, d0, t1, d1 };
 const fixed128 = enum(u32) { v };
 
 fn flushRetiredW(w: *W, rp: u32) !void {
@@ -704,6 +704,8 @@ fn extraOps(r: *const ir.Region, i: ir.Inst) [3]Ref {
     return .{ f.a, f.b, f.c };
 }
 
+const Xlat = struct { root: Ref = ir.none, write: bool = false };
+
 const E = struct {
     gpa: Allocator,
     w: W,
@@ -736,6 +738,11 @@ const E = struct {
     cfg: *const Cfg = undefined,
     /// The block's `pending.flags`, not yet written (pendingFlags).
     pend: ?Pend = null,
+    /// Page translations a block reuses (memOp): for an address that's
+    /// root + a constant, the page of the last access off root that hit
+    /// the TLB, in t0/t1, and its delta, in d0/d1.
+    xl: [2]Xlat = .{ .{}, .{} },
+    xl_next: u1 = 0,
     /// Per block of the region: the flags pending on entry, left by
     /// every predecessor, and whether its own end leaves them so
     /// (flowPend).
@@ -1306,6 +1313,7 @@ const E = struct {
             .cas => try e.casOp(i),
             .fence => {}, // one thread per memory in the browser
             .@"call.interp" => {
+                e.xl = .{ .{}, .{} };
                 try e.flushDirty();
                 try w.get(0);
                 try w.i64c(e.r.handles.items[@intCast(i.aux)]);
@@ -1325,6 +1333,7 @@ const E = struct {
                 }
             },
             .copy => {
+                e.xl = .{ .{}, .{} };
                 // As call.interp on the guest word, at PC 0; it can't leave
                 // (ir.zig, Op.copy).
                 try e.flushDirty();
@@ -1885,6 +1894,7 @@ const E = struct {
     /// through the slow path (as x64.zig does).
     fn vmemOp(e: *E, i: ir.Inst) !void {
         const w = &e.w;
+        if (i.op == .@"v.store") e.xl = .{ .{}, .{} };
         const f: ir.MemFlags = @bitCast(i.aux);
         const store = i.op == .@"v.store";
         const va = e.l64(.va);
@@ -2437,6 +2447,7 @@ const E = struct {
     /// else the runtime's slow_cas, which faults on misalignment.
     fn casOp(e: *E, i: ir.Inst) !void {
         const w = &e.w;
+        e.xl = .{ .{}, .{} };
         const f: ir.MemFlags = @bitCast(i.aux);
         const n: u32 = f.bytes();
         const va = e.l64(.va);
@@ -2520,6 +2531,26 @@ const E = struct {
         if (wt(i.ty).? == I32) try w.byte(0xA7);
     }
 
+    /// The root of an address that's root + constants (adds of consts),
+    /// or none for a constant address.
+    fn addrRoot(e: *const E, ref: Ref) Ref {
+        var r = ref;
+        var guard: u32 = 0;
+        while (guard < 8) : (guard += 1) {
+            const i = e.r.insts.items[r];
+            if (i.op != .add or i.ty != .i64) break;
+            if (e.r.insts.items[i.b].op == .@"const") r = i.a else if (e.r.insts.items[i.a].op == .@"const") r = i.b else break;
+        }
+        if (e.r.insts.items[r].op == .@"const") return ir.none;
+        return r;
+    }
+    fn xlTag(e: *const E, k: u1) u32 {
+        return e.l64(if (k == 0) .t0 else .t1);
+    }
+    fn xlDelta(e: *const E, k: u1) u32 {
+        return e.l64(if (k == 0) .d0 else .d1);
+    }
+
     fn memOp(e: *E, i: ir.Inst) !void {
         const w = &e.w;
         const f: ir.MemFlags = @bitCast(i.aux);
@@ -2550,6 +2581,52 @@ const E = struct {
             try w.byte(0xAD); // i64.extend_i32_u
         }
         try w.set(va);
+        // A translation this block made off the same root, reused when va
+        // is in its page: one compare instead of the TLB's lookup. A
+        // store's serves loads too, not the other way.
+        const root = e.addrRoot(i.a);
+        var slot: ?u1 = null;
+        var reuse = false;
+        if (!narrow and root != ir.none) {
+            for (e.xl, 0..) |x, k| if (x.root == root and (x.write or !store)) {
+                slot = @intCast(k);
+                reuse = true;
+            };
+            if (slot == null) {
+                slot = e.xl_next;
+                e.xl_next +%= 1;
+                e.xl[slot.?] = .{ .root = root, .write = store };
+                // No page until the lookup below hits.
+                try w.i64c(std.math.maxInt(u64));
+                try w.set(e.xlTag(slot.?));
+            }
+        }
+        if (reuse) {
+            const k = slot.?;
+            try w.get(va);
+            try w.i64c(mem.page_shift);
+            try w.byte(0x88);
+            try w.get(e.xlTag(k));
+            try w.byte(0x51);
+            try w.get(va);
+            try w.i64c(mem.page_size - 1);
+            try w.byte(0x83);
+            try w.i64c(mem.page_size - n);
+            try w.byte(0x58); // le_u
+            try w.byte(0x71);
+            try w.bytes(&[_]u8{ 0x04, if (store) VOID else vw });
+            try w.get(va);
+            try w.get(e.xlDelta(k));
+            try w.byte(0x7C);
+            try w.byte(0xA7);
+            if (store) {
+                try w.get(sv);
+                try w.memop(storeOpOf(vw, f.size), 0);
+            } else try w.memop(memLoadOp(vw, f.size, f.signed), 0);
+            try w.byte(0x05);
+            try e.push(.other);
+        }
+
         if (f.aligned and n > 1) {
             try w.get(va);
             try w.i64c(n - 1);
@@ -2620,20 +2697,23 @@ const E = struct {
             try w.memop(0x28, @as(u32, if (store) mem.tlb_write_off else 0) + 8);
             try w.byte(0x6A);
         } else {
+            if (slot != null and !reuse) {
+                // Note the page and delta for the block's next access.
+                try w.get(va);
+                try w.i64c(mem.page_shift);
+                try w.byte(0x88);
+                try w.set(e.xlTag(slot.?));
+            }
             try w.get(va);
             try w.get(ent);
             try w.memop(0x29, @as(u32, if (store) mem.tlb_write_off else 0) + 8);
+            if (slot != null and !reuse) try w.tee(e.xlDelta(slot.?));
             try w.byte(0x7C);
             try w.byte(0xA7);
         }
         if (store) {
             try w.get(sv);
-            try w.memop(switch (f.size) {
-                0 => if (vw == I32) @as(u8, 0x3A) else 0x3C,
-                1 => if (vw == I32) @as(u8, 0x3B) else 0x3D,
-                2 => if (vw == I32) @as(u8, 0x36) else 0x3E,
-                else => 0x37,
-            }, 0);
+            try w.memop(storeOpOf(vw, f.size), 0);
         } else {
             try w.memop(memLoadOp(vw, f.size, f.signed), 0);
         }
@@ -2677,6 +2757,12 @@ const E = struct {
             if (vw == I32) try w.byte(0xA7);
         }
         try e.end(); // a load leaves its value
+        if (reuse) try e.end();
+        // A store can copy a page on write (a forked process's), so a
+        // load's translation may be stale after one; a store's isn't.
+        if (store) for (&e.xl) |*x| if (!x.write) {
+            x.* = .{};
+        };
         if (!store and f.signed) {
             if (vw == I64) {
                 if (vt != .i64) return error.Unsupported;
@@ -2692,6 +2778,7 @@ const E = struct {
         e.pend = e.pin[b];
         // What came before is unknown here.
         @memset(e.dirty, true);
+        e.xl = .{ .{}, .{} };
         for (blk.start..blk.start + blk.len - 1) |idx| {
             if (e.plan.kind[idx] != .root) continue;
             const i = e.r.insts.items[idx];
@@ -3199,6 +3286,15 @@ fn fordered(w: *W, a: u32, b: u32, wide: bool) !void {
     try fget(w, b, wide);
     try w.byte(eq);
     try w.byte(0x71);
+}
+
+fn storeOpOf(vw: u8, size: u3) u8 {
+    return switch (size) {
+        0 => if (vw == I32) @as(u8, 0x3A) else 0x3C,
+        1 => if (vw == I32) @as(u8, 0x3B) else 0x3D,
+        2 => if (vw == I32) @as(u8, 0x36) else 0x3E,
+        else => 0x37,
+    };
 }
 
 fn memLoadOp(vw: u8, size: u3, signed: bool) u8 {
