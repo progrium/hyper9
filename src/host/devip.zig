@@ -205,13 +205,16 @@ fn protodir(ch: *Chan, s: usize, dp: *Dir) void {
     dev.devdir(ch, q, &proto[s].name, 0, cstr(network), 0o555, dp);
 }
 
-fn convdir(ch: *Chan, s: usize, dp: *Dir) void {
-    const cv = proto[PROTO(ch.qid)].conv[s].?;
+/// False if conversation `s` isn't there yet: `protoclone` on another
+/// thread may have counted it in `nc` before a walk read its slot.
+fn convdir(ch: *Chan, s: usize, dp: *Dir) bool {
+    const cv = @atomicLoad(?*Conv, &proto[PROTO(ch.qid)].conv[s], .acquire) orelse return false;
     const name = bprint(&port.up().genbuf, "{d}", .{s});
     var q: Qid = undefined;
     dev.mkqid(&q, QID(PROTO(ch.qid), s, Qconvdir), 0, c.QTDIR);
     dev.devdir(ch, q, name.ptr, 0, &cv.owner, 0o555, dp);
     dp.mtime = cv.ctime;
+    return true;
 }
 
 fn ipgen(ch_: [*c]Chan, name: [*c]u8, tab: [*c]Dirtab, ntab: c_int, s_: c_int, dp_: [*c]Dir) callconv(.c) c_int {
@@ -241,10 +244,11 @@ fn ipgen(ch_: [*c]Chan, name: [*c]u8, tab: [*c]Dirtab, ntab: c_int, s_: c_int, d
                 protodir(ch, PROTO(ch.qid), dp);
                 return 1;
             }
-            const nc = proto[PROTO(ch.qid)].nc;
+            // Read without the proto's lock, as other threads clone.
+            const nc = @atomicLoad(usize, &proto[PROTO(ch.qid)].nc, .acquire);
             if (s >= 0 and s < nc) {
-                convdir(ch, @intCast(s), dp);
-                return 1;
+                // A slot not filled yet is skipped, as devgen's 0 means.
+                return @intFromBool(convdir(ch, @intCast(s), dp));
             }
             return ip2gen(ch, s - @as(c_int, @intCast(nc)) + Qprotobase, dp);
         },
@@ -255,7 +259,8 @@ fn ipgen(ch_: [*c]Chan, name: [*c]u8, tab: [*c]Dirtab, ntab: c_int, s_: c_int, d
                 return 1;
             }
             if (s == DEVDOT) {
-                convdir(ch, CONV(ch.qid), dp);
+                // The channel's own conversation is there.
+                _ = convdir(ch, CONV(ch.qid), dp);
                 return 1;
             }
             return ip3gen(ch, s + Qconvbase, dp);
@@ -636,8 +641,10 @@ fn protoclone(p: *Proto, user: [*:0]const u8, nfd: c_int) Error!?*Conv {
             x.r.ref = 1;
             x.p = p;
             x.x = @intCast(i);
-            p.nc += 1;
-            p.conv[i] = x;
+            // The slot before the count: walks read both without the
+            // lock (ipgen), and one that sees the count must find it.
+            @atomicStore(?*Conv, &p.conv[i], x, .release);
+            @atomicStore(usize, &p.nc, p.nc + 1, .release);
             cv = x;
             break;
         }
