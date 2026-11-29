@@ -36,12 +36,6 @@ so_connect(int fd, unsigned char *raddr, unsigned short rport)
 }
 
 void
-so_disconnect(int fd)
-{
-	USED(fd);
-}
-
-void
 so_getsockname(int fd, unsigned char *laddr, unsigned short *lport)
 {
 	USED(fd, laddr, lport);

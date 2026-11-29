@@ -57,7 +57,6 @@ extern fn parseip(to: [*c]u8, from: [*c]u8) c_longlong; // libip
 extern fn osipinit() void;
 extern fn so_connect(fd: c_int, raddr: [*c]u8, rport: c_ushort) void;
 extern fn so_getsockname(fd: c_int, laddr: [*c]u8, lport: [*c]c_ushort) void;
-extern fn so_disconnect(fd: c_int) void;
 extern fn so_bind(fd: c_int, su: c_int, port: c_ushort, addr: [*c]u8) void;
 extern fn so_listen(fd: c_int) void;
 extern fn so_send(fd: c_int, a: ?*anyopaque, n: c_int, flags: c_int) c_int;
@@ -600,14 +599,20 @@ fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int 
                 return n;
             }
             // A UDP association dissolved (a Linux connect to AF_UNSPEC):
-            // the host socket's too, so its next connect picks its source
-            // address afresh.
+            // the host socket is closed, so the next connect makes a fresh
+            // one, whose source the host picks for the new peer. A host
+            // socket can't be dissolved in place on every host: macOS
+            // keeps the local address its first connect chose, and then
+            // refuses (EINVAL) an IPv6 socket bound to ::1 a connect to an
+            // IPv4-mapped peer. The Linux layer sends it only for a socket
+            // the program didn't bind.
             if (dev.streq(f0, "disconnect")) {
                 if (cv.p.stype != S_UDP) return port.kerror("not a datagram conversation");
-                if (cv.sfd != -1) {
-                    so_disconnect(cv.sfd);
-                    try setladdr(cv);
-                }
+                const old_fd = cv.sfd;
+                cv.sfd = -1;
+                if (old_fd >= 0) h9so_close(old_fd);
+                cv.laddr = @splat(0);
+                cv.lport = 0;
                 cv.raddr = @splat(0);
                 cv.rport = 0;
                 cv.state = "Announced";

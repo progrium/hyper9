@@ -146,22 +146,6 @@ so_connect(int fd, unsigned char *raddr, unsigned short rport)
 		oserror();
 }
 
-/*
- * h9: dissolves a UDP socket's association, as a Linux connect to
- * AF_UNSPEC does, so its next connect chooses its source afresh. glibc's
- * getaddrinfo does it between the probes it makes on one socket.
- */
-void
-so_disconnect(int fd)
-{
-	struct sockaddr sa;
-
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_family = AF_UNSPEC;
-	/* macOS dissolves it and then reports EAFNOSUPPORT. */
-	connect(fd, &sa, sizeof(sa));
-}
-
 void
 so_getsockname(int fd, unsigned char *laddr, unsigned short *lport)
 {

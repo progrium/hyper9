@@ -5920,8 +5920,9 @@ fn connectCall(p: *Process, fd: i32, va: u64, len: u64) Err!i64 {
         .unspec => {
             // Dissolving a UDP association, as glibc's getaddrinfo does
             // between the route probes it makes on one socket, so each
-            // probe's source address is its own.
-            if (so.s.stype == SOCK_DGRAM and so.s.connected) {
+            // probe's source address is its own. A socket the program
+            // bound keeps its host socket, and its address, as before.
+            if (so.s.stype == SOCK_DGRAM and so.s.connected and so.s.bound_len == 0) {
                 const r = ctlMsg(fd, "disconnect", .{});
                 if (r < 0) return r;
                 so.s.connected = false;

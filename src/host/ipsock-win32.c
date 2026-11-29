@@ -134,31 +134,6 @@ so_connect(int fd, unsigned char *raddr, unsigned short rport)
 		oserror();
 }
 
-/*
- * h9: dissolves a UDP socket's association, as a Linux connect to
- * AF_UNSPEC does: Winsock does it for a connect to the unspecified
- * address and port 0, in the socket's family.
- */
-void
-so_disconnect(int fd)
-{
-	struct sockaddr_storage ss;
-	int len = sizeof(ss);
-
-	memset(&ss, 0, sizeof(ss));
-	if(getsockname(fd, (struct sockaddr*)&ss, &len) != 0)
-		return;
-	if(ss.ss_family == AF_INET6){
-		memset(&ss, 0, sizeof(ss));
-		ss.ss_family = AF_INET6;
-		connect(fd, (struct sockaddr*)&ss, sizeof(struct sockaddr_in6));
-	}else{
-		memset(&ss, 0, sizeof(ss));
-		ss.ss_family = AF_INET;
-		connect(fd, (struct sockaddr*)&ss, sizeof(struct sockaddr_in));
-	}
-}
-
 void
 so_getsockname(int fd, unsigned char *laddr, unsigned short *lport)
 {
