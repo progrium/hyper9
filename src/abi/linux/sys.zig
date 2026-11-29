@@ -2361,33 +2361,56 @@ fn rwOne(p: *Process, fd: i32, buf: u64, len_in: u64, off: i64, comptime dir: Di
         if (file) |k| fileIo(fd, k, off, s[0..n], dir);
         return @intCast(n);
     }
-    // One kernel call, through a bounce buffer, as message boundaries on
-    // pipes and directory reads need.
-    const tmp = p.gpa.alloc(u8, len) catch return -E.NOMEM;
+    // Through a bounce buffer from the host heap, which --memory doesn't
+    // count, so it's at most `bounce_max` (#384). A read or write up to
+    // that is one kernel call, as message boundaries on pipes and
+    // directory reads need. A longer one goes in pieces: a file's until
+    // one comes up short, a pipe's or a device's as Linux would write
+    // it, and a read of anything but a file takes one piece, a short
+    // read. A message socket's write is one message, and one longer than
+    // the bounce is EMSGSIZE, as Linux's is past its send buffer.
+    const msg = if (unixOf(p, fd)) |u| u.stype != SOCK_STREAM else false;
+    if (dir == .write and msg and len > bounce_max) return -E.MSGSIZE;
+    const tmp = p.gpa.alloc(u8, @min(len, bounce_max)) catch return -E.NOMEM;
     defer p.gpa.free(tmp);
-    switch (dir) {
-        .read => {
-            if (pipe_nb) {
-                const r = pipeReadNow(p, fd, tmp);
-                if (r > 0) p.mm.copy(buf, tmp[0..@intCast(r)], true) catch return -E.FAULT;
-                return r;
-            }
-            var n = kern.pread(@intCast(fd), tmp, off) catch return kerr();
-            if (n == 0 and pty_master) return -E.IO;
-            if (is_pipe) n = pipeMore(p, fd, tmp, n);
-            if (file) |k| fileIo(fd, k, off, tmp[0..n], .read);
-            p.mm.copy(buf, tmp[0..n], true) catch return -E.FAULT;
-            return @intCast(n);
-        },
-        .write => {
-            p.mm.copy(buf, tmp, false) catch return -E.FAULT;
-            if (is_pipe or is_pty) return pipeWrite(p, fd, tmp);
-            const n = kern.pwrite(@intCast(fd), tmp, off) catch return kerr();
-            if (file) |k| fileIo(fd, k, off, tmp[0..n], .write);
-            return @intCast(n);
-        },
+    var done: u64 = 0;
+    while (done < len) {
+        const dst = buf + done;
+        const piece = tmp[0..@intCast(@min(len - done, tmp.len))];
+        const pos: i64 = if (off >= 0) off + @as(i64, @intCast(done)) else off;
+        const r: i64 = switch (dir) {
+            .read => r: {
+                if (pipe_nb) {
+                    const r = pipeReadNow(p, fd, piece);
+                    if (r > 0) p.mm.copy(dst, piece[0..@intCast(r)], true) catch return -E.FAULT;
+                    break :r r;
+                }
+                var n = kern.pread(@intCast(fd), piece, pos) catch break :r kerr();
+                if (n == 0 and pty_master and done == 0) return -E.IO;
+                if (is_pipe) n = pipeMore(p, fd, piece, n);
+                if (file) |k| fileIo(fd, k, pos, piece[0..n], .read);
+                p.mm.copy(dst, piece[0..n], true) catch return -E.FAULT;
+                break :r @intCast(n);
+            },
+            .write => r: {
+                p.mm.copy(dst, piece, false) catch return -E.FAULT;
+                if (is_pipe or is_pty) break :r pipeWrite(p, fd, piece);
+                const n = kern.pwrite(@intCast(fd), piece, pos) catch break :r kerr();
+                if (file) |k| fileIo(fd, k, pos, piece[0..n], .write);
+                break :r @intCast(n);
+            },
+        };
+        if (r < 0) return if (done > 0) @intCast(done) else r;
+        done += @intCast(r);
+        if (r < piece.len) break;
+        if (dir == .read and file == null) break;
     }
+    return @intCast(done);
 }
+
+/// The most a read or write takes through a host bounce buffer at a
+/// time, when its guest buffer can't be pinned (`rwOne`).
+const bounce_max = 1 << 20;
 
 /// A write to a pipe, as Linux counts it. A Plan 9 pipe queues a block
 /// of up to 64 KB and only then waits for room (qbwrite), so a note

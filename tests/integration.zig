@@ -7253,6 +7253,12 @@ test "after fork, a read() into a buffer, a write from another thread, and a fut
     try cowFork(@src(), &.{ "/mnt/term/cwd/cowfork", "isolate" }, "ok isolate\n");
 }
 
+// #384: a read or write whose buffer isn't one host slice goes through a
+// host buffer, outside --memory, so at most 1 MiB of it at a time.
+test "a 3 MB read and write through a buffer a fork split move every byte [cow-fork]" {
+    try cowFork(@src(), &.{ "--memory", "256m", "/mnt/term/cwd/cowfork", "bigio" }, "ok bigio\n");
+}
+
 test "a write after fork that finds no memory gets SIGKILL, and the machine and the other process go on [cow-fork]" {
     try cowFork(@src(), &.{ "--memory", "256m", "/mnt/term/cwd/cowfork", "oom" }, "ok oom\n");
 }
@@ -9096,6 +9102,14 @@ test "more than 30 TCP connections at once [linux-net]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
     try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "many" }, "ok many\n");
+}
+
+// #383: devip's conversations are the process's, so one machine is held
+// to a quarter of them, and others in the process still get theirs.
+test "a machine's sockets stop at its share of the process's conversations [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "conv_cap" }, "ok conv_cap\n");
 }
 
 // #377: devip listened with drawterm's backlog of 5, so Windows refused

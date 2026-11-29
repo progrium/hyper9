@@ -2875,6 +2875,11 @@ overlays. A page counts once it's touched, and pages a fork shares count
 once. `--memory 8m` is enough for `echo`; a Go program needs several hundred
 MB.
 
+Some limits have no flag. A machine holds at most 1024 TCP and 256 UDP
+conversations (sockets, to a Linux program) at once, a quarter of what the
+h9 process has for all its machines, so one machine can't use up another's;
+past that, opening another fails with `too many open files` (`EMFILE`).
+
 #### Child machines
 
 Under `--children`, a machine can start machines of its own with `h9`, the
