@@ -403,8 +403,12 @@ scripts/lima/vm test linux                  # engine and integration tests on th
 
 ## Releases
 
-Each GitHub release has these binaries, built by
-`scripts/release.sh [version]` into `dist/<version>/` from a clean checkout:
+Each GitHub release has these binaries, built by `make dist` (or
+`scripts/release.sh [version]`, which it runs) into `.local/dist/<version>/` from a
+clean checkout on a Mac. The version defaults to `0.1-<short commit>`; a
+release passes plain semver, `make dist VERSION=0.1.0`, which `h9
+--version` prints. Releases are cut on GitHub by hand, tagged with a "v"
+(`v0.1.0`), with these archives uploaded to them:
 
 | Asset | License | Contents |
 | --- | --- | --- |
@@ -456,5 +460,6 @@ development builds report `git describe` (`-Dversion=V` overrides it).
 | `tests/nskernel.zig`, `tests/ninep.zig` | the namespace kernel's native cases, and their 9P2000 client |
 | `tests/jit/` | the wasm emitter's checks: a runtime module standing in for h9.wasm, a random region generator, the suite (`suite.mjs`) and its Node and Chromium drivers, and `bench.mjs`, which times installs and tier-up in V8 |
 | `tools/mkroot.zig` | `zig build mkroot`: builds the 9front root tree from the pinned image |
-| `scripts/release.sh` | builds the release assets (`h9` and `h9-web`) into `dist/` |
+| `Makefile` | the common tasks, and `make dist`, which holds the version and runs `scripts/release.sh` |
+| `scripts/release.sh` | builds the release assets (`h9`, `h9-web`, `h9ns`, and `libh9`) into `.local/dist/` |
 | `.local/` | gitignored: tools, caches, upstream clones, 9front images, prebuilt Unicorn (the lockstep oracle), test VMs |

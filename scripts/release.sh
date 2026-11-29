@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds release assets into dist/<version>/ for a GitHub release:
+# Builds release assets into .local/dist/<version>/ for a GitHub release:
 #
 #   h9-<version>-<target>.tar.gz|zip      MIT: h9, with hcpu, h9's own CPUs,
 #                                         as the hcpu engine
@@ -22,7 +22,11 @@
 # hcpu, always built in, is the emulator and there is no h9-emu
 # (design/epoch-0/hcpu.md).
 #
-#   scripts/release.sh [version]    (default: git describe --tags --always)
+#   scripts/release.sh [version]    (default: git describe --tags --always;
+#                                    a leading "v" is dropped, so v0.1.0
+#                                    builds 0.1.0)
+#
+# H9_DIST overrides the .local/dist directory the version's folder goes in.
 #
 # Needs a clean checkout (tracked files). The web host's root archive
 # comes from the 386 root tree (scripts/mkroot.py --arch 386), when there
@@ -39,10 +43,11 @@ H9_TARGETS="aarch64-macos aarch64-linux-musl x86_64-linux-musl aarch64-windows-g
 die() { echo "release: $*" >&2; exit 1; }
 
 version=${1:-$(git describe --tags --always)}
+version=${version#v}
 [ -z "$(git status --porcelain --untracked-files=no)" ] ||
 	die "uncommitted changes; release from a clean checkout"
 
-out="$H9_ROOT/dist/$version"
+out="${H9_DIST:-$H9_LOCAL/dist}/$version"
 work="$out/.work"
 rm -rf "$out" && mkdir -p "$work"
 
@@ -57,7 +62,7 @@ build() {
 	(cd "$src" && zig build -p "$prefix" -Doptimize=ReleaseSafe -Dtarget="$target" -Dversion="$version" "$@")
 }
 
-# archive <dir> <name>: dist/<name>.zip for Windows, else .tar.gz.
+# archive <dir> <name>: <out>/<name>.zip for Windows, else .tar.gz.
 archive() {
 	local dir=$1 name=$2
 	case "$name" in
@@ -121,6 +126,6 @@ for t in x86_64-linux-gnu aarch64-linux-gnu aarch64-macos x86_64-windows-gnu; do
 done
 
 rm -rf "$work"
-(cd "$out" && shasum -a 256 h9-* libh9-* >SHA256SUMS)
+(cd "$out" && shasum -a 256 h9-* h9ns-* libh9-* >SHA256SUMS)
 echo "release: $out"
 ls -1 "$out"
