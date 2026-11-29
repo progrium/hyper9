@@ -741,7 +741,8 @@ pub const Mm = struct {
         if (i > 0 and m.vmas.items[i - 1].end > top) top = m.vmas.items[i - 1].start;
         while (true) {
             const below: u64 = if (i > 0) m.vmas.items[i - 1].end else lo;
-            if (top >= below + len and top - len >= lo) return top - len;
+            // Not below + len, which a guest's len could wrap.
+            if (top >= below and top - below >= len and top - len >= lo) return top - len;
             if (i == 0) return null;
             i -= 1;
             top = @min(top, m.vmas.items[i].start);

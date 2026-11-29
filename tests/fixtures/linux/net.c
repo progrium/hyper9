@@ -288,7 +288,25 @@ static void timerfd_case(void) {
 	CHECK("timerfd", timerfd_gettime(t, &old) == 0 && old.it_value.tv_sec == 0 && old.it_value.tv_nsec == 0);
 	CHECK("timerfd", read(t, &n, 4) < 0 && errno == EINVAL);
 	CHECK("timerfd", write(t, &n, 8) < 0 && errno == EINVAL);
+	/* A write of the device's own form with times past a timespec's
+	 * largest: refused, not a deadline that wraps (it once aborted h9). */
+	unsigned char big[24];
+	memset(big, 0xff, sizeof big);
+	CHECK("timerfd", write(t, big, sizeof big) < 0 && errno == EINVAL);
+	CHECK("timerfd", timerfd_gettime(t, &old) == 0 && old.it_value.tv_sec == 0 && old.it_value.tv_nsec == 0);
 	close(t);
+
+	/* A 1 ns interval still counts every expiration, though its alarm
+	 * rings less often. */
+	t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+	CHECK("timerfd", t >= 0);
+	its.it_value.tv_nsec = 1;
+	its.it_interval.tv_nsec = 1;
+	CHECK("timerfd", timerfd_settime(t, 0, &its, 0) == 0);
+	usleep(20000);
+	CHECK("timerfd", read(t, &n, 8) == 8 && n >= 1000000);
+	close(t);
+	its.it_interval.tv_nsec = 0;
 
 	t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
 	CHECK("timerfd", t >= 0);

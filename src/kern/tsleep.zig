@@ -52,16 +52,22 @@ pub const Alarm = struct {
     f: *const fn (*Alarm) void,
 
     /// Sets the alarm to go off `ns` from now and then every `interval`
-    /// ns, or with `ns` 0, clears it.
+    /// ns, or with `ns` 0, clears it. The old deadline comes out and the
+    /// new one goes in under one hold of the host lock: two sets at once
+    /// (two threads' timerfd_settime on one fd) must not both insert the
+    /// timer, which would link it into the list twice and leave it there
+    /// after `clear`, to be called once its timerfd was freed.
     pub fn set(a: *Alarm, ns: u64, interval: u64) void {
-        tdel(&a.t);
-        if (ns == 0) return;
         c.h9_tlock();
+        defer c.h9_tunlock();
+        tunlink(&a.t);
+        if (ns == 0) return;
         a.interval = interval;
         a.t.alarm = a;
-        a.t.when = c.h9_tnow() + ns;
-        c.h9_tunlock();
-        tadd(&a.t);
+        a.t.when = c.h9_tnow() +| ns;
+        tinsert(&a.t);
+        if (timers == &a.t)
+            c.h9_tsignal();
     }
 
     /// Clears it; once this returns, `f` isn't running and won't be
@@ -108,6 +114,12 @@ fn tadd(t: *Timer) void {
 
 fn tdel(t: *Timer) void {
     c.h9_tlock();
+    tunlink(t);
+    c.h9_tunlock();
+}
+
+/// tdel's removal, under the host lock.
+fn tunlink(t: *Timer) void {
     if (t.queued) {
         var l: *?*Timer = &timers;
         while (l.*) |n| : (l = &n.next) {
@@ -119,7 +131,6 @@ fn tdel(t: *Timer) void {
         t.queued = false;
         ntimers -= 1;
     }
-    c.h9_tunlock();
 }
 
 /// The timer kproc.
@@ -137,7 +148,7 @@ fn timerproc(v: ?*anyopaque) callconv(.c) void {
                 a.f(a);
                 if (a.interval > 0) {
                     // The next deadline after now, however many passed.
-                    t.when += a.interval * ((now - t.when) / a.interval + 1);
+                    t.when +|= a.interval *| ((now - t.when) / a.interval + 1);
                     tinsert(t);
                 }
                 continue;
@@ -277,4 +288,26 @@ test "a note interrupts tsleep, and its timer is taken out [kernel-port]" {
     k.join();
     try testing.expectEqual(error.Interrupted, rv.?);
     try testing.expectEqual(0, h9_ntimers());
+}
+
+test "two threads setting one alarm at once leave it in the list once [kernel-port]" {
+    _ = try kt.begin();
+    const A = struct {
+        var rings = std.atomic.Value(u32).init(0);
+        fn ring(_: *Alarm) void {
+            _ = rings.fetchAdd(1, .monotonic);
+        }
+        fn hammer(a: *Alarm, n: usize) void {
+            for (0..n) |i| a.set(@as(u64, 1 + i % 3) * std.time.ns_per_s, 0);
+        }
+    };
+    var a: Alarm = .{ .f = A.ring };
+    const n0 = h9_ntimers();
+    var ts: [4]std.Thread = undefined;
+    for (&ts) |*t| t.* = try std.Thread.spawn(.{}, A.hammer, .{ &a, 2000 });
+    for (ts) |t| t.join();
+    try testing.expectEqual(n0 + 1, h9_ntimers());
+    a.clear();
+    try testing.expectEqual(n0, h9_ntimers());
+    try testing.expectEqual(0, A.rings.load(.monotonic));
 }

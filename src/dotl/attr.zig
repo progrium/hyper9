@@ -204,6 +204,8 @@ pub fn errno(msg: []const u8) u16 {
         .{ "operation not supported", E.OPNOTSUPP },
         .{ "function not implemented", E.NOSYS },
         .{ "file too large", E.FBIG },
+        // The kernel's Etoobig: an overlay file's write past its largest.
+        .{ "read or write too large", E.FBIG },
         .{ "no such device", E.NODEV },
         .{ "too many links", E.MLINK },
         .{ "value too large", E.OVERFLOW },
@@ -809,6 +811,7 @@ test "errno from strings" {
     try std.testing.expectEqual(@as(u16, E.PIPE), errno("write on closed pipe"));
     try std.testing.expectEqual(@as(u16, E.NOTEMPTY), errno("directory not empty"));
     try std.testing.expectEqual(@as(u16, E.IO), errno("ken has left the building"));
+    try std.testing.expectEqual(@as(u16, E.FBIG), errno("read or write too large"));
     // A quoted name is not the message.
     try std.testing.expectEqual(@as(u16, E.NOENT), errno("file does not exist: '.../LineEditor/handle_interrupted-i.ri'"));
     try std.testing.expectEqual(@as(u16, E.NOENT), errno("'/tmp/permission denied' file does not exist"));

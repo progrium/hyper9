@@ -640,9 +640,13 @@ pub fn chanread(ch: *Chan, p: [*]u8, n: c_int, offp: ?*i64) Error!c_int {
     }
 
     if (offp == null or (ch.qid.type & c.QTDIR) != 0) {
+        // h9: wrapping, as seek's sums: a guest can seek near 2^63 and
+        // read a device that reads at any offset (#c/zero, say), and an
+        // overflow would abort h9 in a safe build. A wrapped offset is
+        // negative, which the next read or write refuses.
         c.lock(&ch.lk);
-        ch.devoffset += nn;
-        ch.offset += nnn;
+        ch.devoffset +%= nn;
+        ch.offset +%= nnn;
         c.unlock(&ch.lk);
     }
     return nnn;
@@ -665,7 +669,7 @@ fn kwrite(fd: c_int, buf: ?*const anyopaque, len: c_int, offp: ?*i64) Error!c_in
     errdefer {
         if (offp == null) {
             c.lock(&ch.ref.lk);
-            ch.offset -= n;
+            ch.offset -%= n;
             c.unlock(&ch.ref.lk);
         }
         chan.cclose(ch);
@@ -680,9 +684,10 @@ fn kwrite(fd: c_int, buf: ?*const anyopaque, len: c_int, offp: ?*i64) Error!c_in
     if (offp) |o|
         off = o.*
     else { // use and maintain channel's offset
+        // h9: wrapping, as chanread's: the guest picks the offset.
         c.lock(&ch.ref.lk);
         off = ch.offset;
-        ch.offset += n;
+        ch.offset +%= n;
         c.unlock(&ch.ref.lk);
     }
 
@@ -692,7 +697,7 @@ fn kwrite(fd: c_int, buf: ?*const anyopaque, len: c_int, offp: ?*i64) Error!c_in
     const m = try dev.write(dev.of(ch), ch, buf, n, off);
     if (offp == null and m < n) {
         c.lock(&ch.ref.lk);
-        ch.offset -= n - m;
+        ch.offset -%= n - m;
         c.unlock(&ch.ref.lk);
     }
 

@@ -238,7 +238,10 @@ pub fn load(m: *mm.Mm, img: *const Image, base: ?u64, name: []const u8, src: ?*m
     var prev_end: u64 = 0;
     const phsize = @as(u64, img.ehdr.phnum) * img.ehdr.phentsize;
     for (img.phdrs(), 0..) |ph, i| {
-        if (ph.type == PT_PHDR) phdr = bias + ph.vaddr;
+        // PT_PHDR's address and the entry aren't checked against the
+        // layout as PT_LOAD's are: they wrap rather than overflow, and a
+        // bad one is the program's fault, not h9's abort.
+        if (ph.type == PT_PHDR) phdr = bias +% ph.vaddr;
         if (ph.type != PT_LOAD or ph.memsz == 0) continue;
         const prot: mm.Prot = .{ .read = ph.flags & 4 != 0, .write = ph.flags & 2 != 0, .exec = ph.flags & 1 != 0 };
         const seg_start = bias + ph.vaddr - ph.vaddr % page;
@@ -302,7 +305,7 @@ pub fn load(m: *mm.Mm, img: *const Image, base: ?u64, name: []const u8, src: ?*m
             phdr = bias + ph.vaddr + (img.ehdr.phoff - ph.offset);
         }
     }
-    return .{ .bias = bias, .entry = bias + img.ehdr.entry, .phdr = phdr, .end = bias + img.hi };
+    return .{ .bias = bias, .entry = bias +% img.ehdr.entry, .phdr = phdr, .end = bias + img.hi };
 }
 
 /// Whether the page at `va` holds part of a PT_LOAD segment other than

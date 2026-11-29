@@ -8338,6 +8338,18 @@ test "a Linux program doesn't see rc's path and home beside PATH and HOME, and a
 // What databases need of files (design/epoch-0/linux-personality.md),
 // through tests/fixtures/linux/files.c, which prints "ok NAME" per case.
 
+test "the memory calls refuse lengths and addresses near 2^64 with Linux's errors [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/files", "mem_lens" }, "ok mem_lens\n");
+}
+
+test "reads and writes at offsets near 2^63 get Linux's answers [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/files", "big_offsets" }, "ok big_offsets\n");
+}
+
 test "fcntl record locks conflict across processes, wait, and go when the owner closes an fd or exits [linux-personality]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);

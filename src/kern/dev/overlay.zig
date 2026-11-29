@@ -534,7 +534,9 @@ fn blkread(in: *Inst, n: *Node, a: [*]u8, cnt_: c_int, off: i64) c_int {
 fn blkwrite(in: *Inst, n: *Node, a: [*]const u8, cnt: c_int, off: i64) Error!void {
     if (cnt <= 0)
         return;
-    if (off < 0 or off + cnt > Maxfile)
+    // Not off + cnt: off is the guest's (pwrite64's), and near 2^63 the
+    // sum would overflow, which aborts h9 in a safe build.
+    if (off < 0 or off > Maxfile - cnt)
         return kerror(&port.Etoobig);
     const last: u64 = @intCast(@divTrunc(off + cnt - 1, Pgsize));
     var b: u64 = @intCast(@divTrunc(off, Pgsize));
