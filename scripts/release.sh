@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds release assets into dist/<version>/ for a GitHub release:
+# Builds release assets into .local/dist/<version>/ for a GitHub release:
 #
 #   h9-<version>-<target>.tar.gz|zip      MIT: h9, with hcpu, h9's own CPUs,
 #                                         as the hcpu engine
@@ -24,6 +24,8 @@
 #
 #   scripts/release.sh [version]    (default: git describe --tags --always)
 #
+# H9_DIST overrides the .local/dist directory the version's folder goes in.
+#
 # Needs a clean checkout (tracked files). The web host's root archive
 # comes from the 386 root tree (scripts/mkroot.py --arch 386), when there
 # is one. Runs on macOS, which can build every target.
@@ -42,7 +44,7 @@ version=${1:-$(git describe --tags --always)}
 [ -z "$(git status --porcelain --untracked-files=no)" ] ||
 	die "uncommitted changes; release from a clean checkout"
 
-out="$H9_ROOT/dist/$version"
+out="${H9_DIST:-$H9_LOCAL/dist}/$version"
 work="$out/.work"
 rm -rf "$out" && mkdir -p "$work"
 
@@ -57,7 +59,7 @@ build() {
 	(cd "$src" && zig build -p "$prefix" -Doptimize=ReleaseSafe -Dtarget="$target" -Dversion="$version" "$@")
 }
 
-# archive <dir> <name>: dist/<name>.zip for Windows, else .tar.gz.
+# archive <dir> <name>: <out>/<name>.zip for Windows, else .tar.gz.
 archive() {
 	local dir=$1 name=$2
 	case "$name" in

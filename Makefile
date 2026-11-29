@@ -8,7 +8,7 @@ NAME		?= h9
 VERSION 	?= v0.1-$(shell git rev-parse --short HEAD)
 ZIGARGS		?=
 BIN 		?= /usr/local/bin
-DIST_DIR	?= dist/$(VERSION)
+DIST_DIR	?= .local/dist
 
 # What scripts/env.sh sets up, so the tasks work without sourcing it.
 export H9_ROOT			:= $(CURDIR)
@@ -54,15 +54,15 @@ web:
 	zig build web -Dversion=$(VERSION) $(ZIGARGS)
 .PHONY: web
 
-## Build the release archives and SHA256SUMS into dist/VERSION (on macOS)
+## Build the release archives and SHA256SUMS into .local/dist/VERSION (on macOS)
 dist:
-	./scripts/release.sh $(VERSION)
-	ls -lah $(DIST_DIR)
+	H9_DIST="$(abspath $(DIST_DIR))" ./scripts/release.sh $(VERSION)
+	ls -lah "$(DIST_DIR)/$(VERSION)"
 .PHONY: dist
 
-## Remove zig-out, .zig-cache, and dist
+## Remove zig-out, .zig-cache, and .local/dist
 clean:
-	rm -rf zig-out .zig-cache dist
+	rm -rf zig-out .zig-cache "$(DIST_DIR)"
 .PHONY: clean
 
 .DEFAULT_GOAL := show-help
