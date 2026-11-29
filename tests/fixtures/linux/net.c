@@ -1127,6 +1127,27 @@ static void udp_port0(void) {
 	printf("ok udp_port0\n");
 }
 
+/* An IPv6 UDP socket connected to ::1, dissolved (AF_UNSPEC), and
+ * connected to ::ffff:127.0.0.1, as glibc's getaddrinfo reuses its probe
+ * socket, has the IPv4-mapped loopback as its source. (No IPv6 loopback:
+ * skipped.) */
+static void udp_reconnect6(void) {
+	int s = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_port = htons(54321), .sin6_addr = IN6ADDR_LOOPBACK_INIT}, l;
+	socklen_t n = sizeof l;
+	CHECK("udp_reconnect6", s >= 0);
+	if (connect(s, (void *)&a, sizeof a) != 0) {
+		printf("ok udp_reconnect6\n");
+		return;
+	}
+	struct sockaddr none = {.sa_family = AF_UNSPEC};
+	CHECK("udp_reconnect6", connect(s, &none, sizeof none) == 0);
+	CHECK("udp_reconnect6", inet_pton(AF_INET6, "::ffff:127.0.0.1", &a.sin6_addr) == 1 && connect(s, (void *)&a, sizeof a) == 0);
+	CHECK("udp_reconnect6", getsockname(s, (void *)&l, &n) == 0 && l.sin6_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&l.sin6_addr) && l.sin6_addr.s6_addr[15] == 1);
+	close(s);
+	printf("ok udp_reconnect6\n");
+}
+
 /* A UDP connect to ADDR!PORT, an address no lookup recorded, is refused. */
 static void udp_refused(const char *addr, int port) {
 	struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
@@ -1540,6 +1561,7 @@ int main(int argc, char **argv) {
 		if (!strcmp(n, "udp_probe") && i + 2 < argc) { udp_probe(argv[i + 1], argv[i + 2]); i += 2; }
 		if (!strcmp(n, "udp_refused") && i + 2 < argc) { udp_refused(argv[i + 1], atoi(argv[i + 2])); i += 2; }
 		if (!strcmp(n, "udp_port0")) udp_port0();
+		if (!strcmp(n, "udp_reconnect6")) udp_reconnect6();
 	}
 	return failed;
 }

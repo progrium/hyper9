@@ -9124,6 +9124,14 @@ test "a UDP connect to port 0 connects, and can't send [linux-net]" {
     try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "udp_port0" }, "ok udp_port0\n");
 }
 
+// glibc's getaddrinfo reconnects one probe socket to each answer and
+// asserts that an IPv4 answer's source, on an IPv6 socket, is mapped.
+test "an IPv6 UDP socket reconnected to an IPv4-mapped address has a mapped source [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "udp_reconnect6" }, "ok udp_reconnect6\n");
+}
+
 test "more than 30 TCP connections at once [linux-net]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);

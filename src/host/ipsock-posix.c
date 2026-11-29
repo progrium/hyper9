@@ -101,6 +101,27 @@ so_socket(int type, unsigned char *addr)
 	return fd;
 }
 
+/*
+ * h9: the family to connect fd with: the socket's own, which its
+ * conversation's first connect or bind chose, so a later connect of an
+ * IPv6 socket to an IPv4 address is made to the IPv4-mapped one, as
+ * Linux makes it, and getsockname then gives a mapped source address.
+ * glibc's getaddrinfo reconnects one probe socket to each answer, and
+ * asserts that. A socket that can't say (Windows, before it's bound)
+ * goes by the address, as before.
+ */
+static int
+connfamily(int fd, unsigned char *raddr)
+{
+	struct sockaddr_storage ss;
+	socklen_t len = sizeof(ss);
+
+	memset(&ss, 0, sizeof(ss));
+	if(getsockname(fd, (struct sockaddr*)&ss, &len) == 0 && ss.ss_family == AF_INET6)
+		return AF_INET6;
+	return family(raddr);
+}
+
 void
 so_connect(int fd, unsigned char *raddr, unsigned short rport)
 {
@@ -108,7 +129,7 @@ so_connect(int fd, unsigned char *raddr, unsigned short rport)
 
 	memset(&ss, 0, sizeof(ss));
 
-	ss.ss_family = family(raddr);
+	ss.ss_family = connfamily(fd, raddr);
 
 	switch(ss.ss_family){
 	case AF_INET:
@@ -123,6 +144,22 @@ so_connect(int fd, unsigned char *raddr, unsigned short rport)
 
 	if(connect(fd, (struct sockaddr*)&ss, addrlen(&ss)) < 0)
 		oserror();
+}
+
+/*
+ * h9: dissolves a UDP socket's association, as a Linux connect to
+ * AF_UNSPEC does, so its next connect chooses its source afresh. glibc's
+ * getaddrinfo does it between the probes it makes on one socket.
+ */
+void
+so_disconnect(int fd)
+{
+	struct sockaddr sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_family = AF_UNSPEC;
+	/* macOS dissolves it and then reports EAFNOSUPPORT. */
+	connect(fd, &sa, sizeof(sa));
 }
 
 void

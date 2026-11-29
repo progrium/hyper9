@@ -57,6 +57,7 @@ extern fn parseip(to: [*c]u8, from: [*c]u8) c_longlong; // libip
 extern fn osipinit() void;
 extern fn so_connect(fd: c_int, raddr: [*c]u8, rport: c_ushort) void;
 extern fn so_getsockname(fd: c_int, laddr: [*c]u8, lport: [*c]c_ushort) void;
+extern fn so_disconnect(fd: c_int) void;
 extern fn so_bind(fd: c_int, su: c_int, port: c_ushort, addr: [*c]u8) void;
 extern fn so_listen(fd: c_int) void;
 extern fn so_send(fd: c_int, a: ?*anyopaque, n: c_int, flags: c_int) c_int;
@@ -596,6 +597,20 @@ fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int 
                 else
                     cv.state = "Connecting";
                 try setladdr(cv);
+                return n;
+            }
+            // A UDP association dissolved (a Linux connect to AF_UNSPEC):
+            // the host socket's too, so its next connect picks its source
+            // address afresh.
+            if (dev.streq(f0, "disconnect")) {
+                if (cv.p.stype != S_UDP) return port.kerror("not a datagram conversation");
+                if (cv.sfd != -1) {
+                    so_disconnect(cv.sfd);
+                    try setladdr(cv);
+                }
+                cv.raddr = @splat(0);
+                cv.rport = 0;
+                cv.state = "Announced";
                 return n;
             }
             // Half-close, served by the host's shutdown.
