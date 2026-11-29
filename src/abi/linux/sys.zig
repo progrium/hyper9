@@ -5917,7 +5917,19 @@ fn connectCall(p: *Process, fd: i32, va: u64, len: u64) Err!i64 {
     const so = sockOf(p, fd) orelse return if (kc.fdInfo(fd)) |_| -E.NOTSOCK else |_| -E.BADF;
     const a = switch (try readSockaddr(p, va, len)) {
         .addr => |a| a,
-        .unspec => return 0, // dissolving a UDP association isn't kept
+        .unspec => {
+            // Dissolving a UDP association, as glibc's getaddrinfo does
+            // between the route probes it makes on one socket, so each
+            // probe's source address is its own. A socket the program
+            // bound keeps its host socket, and its address, as before.
+            if (so.s.stype == SOCK_DGRAM and so.s.connected and so.s.bound_len == 0) {
+                const r = ctlMsg(fd, "disconnect", .{});
+                if (r < 0) return r;
+                so.s.connected = false;
+                so.s.peer = null;
+            }
+            return 0;
+        },
         .err => |e| return e,
     };
     var tb: [96]u8 = undefined;

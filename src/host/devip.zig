@@ -598,6 +598,26 @@ fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int 
                 try setladdr(cv);
                 return n;
             }
+            // A UDP association dissolved (a Linux connect to AF_UNSPEC):
+            // the host socket is closed, so the next connect makes a fresh
+            // one, whose source the host picks for the new peer. A host
+            // socket can't be dissolved in place on every host: macOS
+            // keeps the local address its first connect chose, and then
+            // refuses (EINVAL) an IPv6 socket bound to ::1 a connect to an
+            // IPv4-mapped peer. The Linux layer sends it only for a socket
+            // the program didn't bind.
+            if (dev.streq(f0, "disconnect")) {
+                if (cv.p.stype != S_UDP) return port.kerror("not a datagram conversation");
+                const old_fd = cv.sfd;
+                cv.sfd = -1;
+                if (old_fd >= 0) h9so_close(old_fd);
+                cv.laddr = @splat(0);
+                cv.lport = 0;
+                cv.raddr = @splat(0);
+                cv.rport = 0;
+                cv.state = "Announced";
+                return n;
+            }
             // Half-close, served by the host's shutdown.
             if (dev.streq(f0, "shutdown")) {
                 if (nf != 2) return port.kerror("bad args to shutdown");
