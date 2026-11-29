@@ -9132,6 +9132,15 @@ test "an IPv6 UDP socket reconnected to an IPv4-mapped address has a mapped sour
     try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "udp_reconnect6" }, "ok udp_reconnect6\n");
 }
 
+// GNU make -j blocks SIGCHLD and waits for it in pselect with a mask that
+// unblocks it; h9 put the old mask back before delivering, so the signal
+// stayed pending and every later wait slept to its timeout.
+test "pselect, ppoll, and epoll_pwait end with EINTR for a signal their mask unblocks [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/net", "wait_sigmask" }, "ok wait_sigmask\n");
+}
+
 test "more than 30 TCP connections at once [linux-net]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);

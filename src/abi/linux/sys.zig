@@ -7373,6 +7373,42 @@ fn unixClosed(p: *Process, fd: i32) void {
 
 // Readiness.
 
+/// The signal mask ppoll, pselect6, and epoll_pwait wait under, as
+/// rt_sigsuspend's: in place of the thread's for the wait, with the old
+/// one in suspend_mask. A signal it lets through, pending before the
+/// call or arriving during it, ends the wait with EINTR and is delivered
+/// under it, and the old mask comes back when its handler returns (or at
+/// once, for an ignored one); any other return puts the old mask back
+/// itself. Putting it back before returning EINTR left the signal
+/// blocked and pending, so each later wait slept through it: GNU make
+/// -j waits for SIGCHLD this way, and hung.
+const WaitMask = struct {
+    on: bool = false,
+    intr_: bool = false,
+
+    /// Puts `mask` in place; true if a signal is already deliverable,
+    /// for the caller to return EINTR.
+    fn set(w: *WaitMask, p: *Process, mask: u64) bool {
+        p.sig.suspend_mask = p.sig.mask;
+        p.sig.mask = mask & ~sig.unblockable;
+        w.on = true;
+        if (!p.sig.deliverable()) return false;
+        w.intr_ = true;
+        return true;
+    }
+
+    fn intr(w: *WaitMask) i64 {
+        w.intr_ = true;
+        return -E.INTR;
+    }
+
+    fn end(w: *WaitMask, p: *Process) void {
+        if (!w.on or w.intr_) return;
+        if (p.sig.suspend_mask) |m| p.sig.mask = m;
+        p.sig.suspend_mask = null;
+    }
+};
+
 fn pollCall(p: *Process, s: Sys, c: Call) Err!i64 {
     const fds = c.a[0];
     if (c.a[1] > 4096) return -E.INVAL;
@@ -7389,15 +7425,10 @@ fn pollCall(p: *Process, s: Sys, c: Call) Err!i64 {
     const pf = p.gpa.alloc(kc.PollFd, @max(n, 1)) catch return -E.NOMEM;
     defer p.gpa.free(pf);
     try p.readMem(fds, std.mem.sliceAsBytes(pf[0..n]));
-    var old_mask: ?u64 = null;
-    if (s == .ppoll and c.a[3] != 0) {
-        old_mask = p.sig.mask;
-        p.sig.mask = (try p.readU64(c.a[3])) & ~sig.unblockable;
-    }
-    defer if (old_mask) |m| {
-        p.sig.mask = m;
-    };
-    const r = kc.poll(pf[0..n], ms, null) catch return -E.INTR;
+    var wm: WaitMask = .{};
+    if (s == .ppoll and c.a[3] != 0) if (wm.set(p, try p.readU64(c.a[3]))) return -E.INTR;
+    defer wm.end(p);
+    const r = kc.poll(pf[0..n], ms, null) catch return wm.intr();
     try p.writeMem(fds, std.mem.sliceAsBytes(pf[0..n]));
     return @intCast(r);
 }
@@ -7436,19 +7467,14 @@ fn selectCall(p: *Process, s: Sys, c: Call) Err!i64 {
         pf[n] = .{ .fd = @intCast(fd), .events = ev, .revents = 0 };
         n += 1;
     }
-    var old_mask: ?u64 = null;
+    var wm: WaitMask = .{};
     if (s == .pselect6 and c.a[5] != 0) {
         // {const sigset_t *ss; size_t ss_len}
         const sigset = try p.readPtr(c.a[5]);
-        if (sigset != 0) {
-            old_mask = p.sig.mask;
-            p.sig.mask = (try p.readU64(sigset)) & ~sig.unblockable;
-        }
+        if (sigset != 0) if (wm.set(p, try p.readU64(sigset))) return -E.INTR;
     }
-    defer if (old_mask) |m| {
-        p.sig.mask = m;
-    };
-    _ = kc.poll(pf[0..n], ms, null) catch return -E.INTR;
+    defer wm.end(p);
+    _ = kc.poll(pf[0..n], ms, null) catch return wm.intr();
     var out: [3][16]u64 = @splat(@splat(0));
     var ready: i64 = 0;
     for (pf[0..n]) |f| {
@@ -7759,14 +7785,9 @@ fn epollCtl(p: *Process, epfd: i32, op: u32, fd: i32, ev_va: u64) Err!i64 {
 fn epollWait(p: *Process, epfd: i32, events_va: u64, maxevents: i32, timeout_ms: i32, sigmask_va: u64) Err!i64 {
     const ep = epollOf(p, epfd) orelse return if (kc.fdInfo(epfd)) |_| -E.INVAL else |_| -E.BADF;
     if (maxevents <= 0) return -E.INVAL;
-    var old_mask: ?u64 = null;
-    if (sigmask_va != 0) {
-        old_mask = p.sig.mask;
-        p.sig.mask = (try p.readU64(sigmask_va)) & ~sig.unblockable;
-    }
-    defer if (old_mask) |m| {
-        p.sig.mask = m;
-    };
+    var wm: WaitMask = .{};
+    if (sigmask_va != 0) if (wm.set(p, try p.readU64(sigmask_va))) return -E.INTR;
+    defer wm.end(p);
     const ev_size: u64 = if (p.arch != .arm64) 12 else 16;
     const deadline: ?i64 = if (timeout_ms >= 0) kern.monoNs() + @as(i64, timeout_ms) * std.time.ns_per_ms else null;
     // The entries are copied out under the group's lock, since other
@@ -7810,7 +7831,7 @@ fn epollWait(p: *Process, epfd: i32, events_va: u64, maxevents: i32, timeout_ms:
         // Ask without waiting first: an edge-triggered entry whose state
         // hasn't changed since it was reported isn't ready, so the wait
         // below must be for the next wake, not for readiness alone.
-        _ = kc.poll(pf.items[0..n], 0, &gen) catch return -E.INTR;
+        _ = kc.poll(pf.items[0..n], 0, &gen) catch return wm.intr();
         gen = gen0;
         var out: usize = 0;
         out_buf.clearRetainingCapacity();
@@ -7878,6 +7899,6 @@ fn epollWait(p: *Process, epfd: i32, events_va: u64, maxevents: i32, timeout_ms:
             waiting += 1;
         }
         if (kc.pollGen() != gen) continue;
-        _ = kc.pollOnce(pf.items[0..waiting], ms, gen) catch return -E.INTR;
+        _ = kc.pollOnce(pf.items[0..waiting], ms, gen) catch return wm.intr();
     }
 }

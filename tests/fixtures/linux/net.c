@@ -1148,6 +1148,59 @@ static void udp_reconnect6(void) {
 	printf("ok udp_reconnect6\n");
 }
 
+/* pselect, ppoll, and epoll_pwait with a sigmask that unblocks SIGCHLD,
+ * which the thread blocks, end with EINTR, and its handler runs, when a
+ * child exits during the wait or had exited before it, as GNU make -j
+ * waits for its jobs. The thread's own mask is as it was afterwards. */
+static volatile sig_atomic_t chld;
+static void on_chld(int s) { (void)s; chld++; }
+static void wait_sigmask(void) {
+	struct sigaction sa = {.sa_handler = on_chld};
+	sigaction(SIGCHLD, &sa, 0);
+	sigset_t blk, empty, now;
+	sigemptyset(&blk);
+	sigaddset(&blk, SIGCHLD);
+	sigemptyset(&empty);
+	sigprocmask(SIG_BLOCK, &blk, 0);
+	int p[2], ep = epoll_create1(0);
+	CHECK("wait_sigmask", pipe(p) == 0 && ep >= 0);
+	struct epoll_event ev = {.events = EPOLLIN};
+	CHECK("wait_sigmask", epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev) == 0);
+	for (int mode = 0; mode < 6; mode++) {
+		int during = mode & 1, how = mode / 2;
+		pid_t c = fork();
+		if (c == 0) {
+			if (during) usleep(50000);
+			_exit(0);
+		}
+		if (!during) usleep(100000);
+		chld = 0;
+		errno = 0;
+		int r;
+		struct timespec to = {3, 0};
+		if (how == 0) {
+			fd_set rf;
+			FD_ZERO(&rf);
+			FD_SET(p[0], &rf);
+			r = pselect(p[0] + 1, &rf, 0, 0, &to, &empty);
+		} else if (how == 1) {
+			struct pollfd pf = {.fd = p[0], .events = POLLIN};
+			r = ppoll(&pf, 1, &to, &empty);
+		} else {
+			r = epoll_pwait(ep, &ev, 1, 3000, &empty);
+		}
+		CHECK("wait_sigmask", r == -1 && errno == EINTR && chld == 1);
+		CHECK("wait_sigmask", sigprocmask(SIG_BLOCK, 0, &now) == 0 && sigismember(&now, SIGCHLD));
+		waitpid(c, 0, 0);
+	}
+	close(p[0]);
+	close(p[1]);
+	close(ep);
+	sigprocmask(SIG_UNBLOCK, &blk, 0);
+	signal(SIGCHLD, SIG_DFL);
+	printf("ok wait_sigmask\n");
+}
+
 /* A UDP connect to ADDR!PORT, an address no lookup recorded, is refused. */
 static void udp_refused(const char *addr, int port) {
 	struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
@@ -1562,6 +1615,7 @@ int main(int argc, char **argv) {
 		if (!strcmp(n, "udp_refused") && i + 2 < argc) { udp_refused(argv[i + 1], atoi(argv[i + 2])); i += 2; }
 		if (!strcmp(n, "udp_port0")) udp_port0();
 		if (!strcmp(n, "udp_reconnect6")) udp_reconnect6();
+		if (!strcmp(n, "wait_sigmask")) wait_sigmask();
 	}
 	return failed;
 }
