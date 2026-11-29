@@ -270,7 +270,10 @@ fn timerread(e: *Evfd, va: ?*anyopaque, n: c_int, off: i64) Error!c_int {
 
 /// A timerfd's write: three u64s, the ns to its first expiration (0:
 /// disarm), the ns between the rest, and the clock. Its count starts
-/// again.
+/// again. Each time is at most a timespec's largest, so that no deadline
+/// in tsleep's clock can wrap: a guest writes these bytes itself with a
+/// write(2) on its timerfd, and a sum that overflowed would abort h9 in
+/// a safe build and spin the timer kproc in a fast one.
 fn timerwrite(e: *Evfd, va: ?*const anyopaque, n: c_int) Error!c_int {
     if (n != 24)
         return port.kerror(&port.Ebadarg);
@@ -278,19 +281,31 @@ fn timerwrite(e: *Evfd, va: ?*const anyopaque, n: c_int) Error!c_int {
     const first = std.mem.readInt(u64, b[0..8], .little);
     const iv = std.mem.readInt(u64, b[8..16], .little);
     const clock = std.mem.readInt(u64, b[16..24], .little);
-    // The alarm first, so no expiration of the old timer rings after
-    // the new one is set; then the timer, which ready and read go by.
-    e.alarm.clear();
+    if (first > max_ns or iv > max_ns)
+        return port.kerror(&port.Ebadarg);
+    // The timer and its alarm change together under lk, so two writes at
+    // once leave both from the same one, and no expiration of the old
+    // timer rings after the new one is set. lk, then the host lock:
+    // the alarm's ring, which runs under the host lock, never takes lk.
     c.lock(&e.lk);
-    e.due = if (first == 0) 0 else tsleep.clock() + first;
+    e.due = if (first == 0) 0 else tsleep.clock() +| first;
     e.interval = if (first == 0) 0 else iv;
     e.clock = clock;
+    // Expirations are counted from due and interval, not by the alarm,
+    // which only wakes waiters: past the first, it rings no more often
+    // than alarm_min_ns, so a 1 ns interval can't keep the timer kproc,
+    // which every sleep in the kernel shares, from doing anything else.
+    e.alarm.set(first, if (iv == 0) 0 else @max(iv, alarm_min_ns));
     c.unlock(&e.lk);
-    if (first != 0)
-        e.alarm.set(first, iv);
     dev.rd.notify(&e.watch);
     return 24;
 }
+
+/// The longest time a timerfd's write takes: a timespec's, in ns.
+const max_ns: u64 = std.math.maxInt(i64);
+
+/// The shortest time between a timerfd alarm's rings (`timerwrite`).
+const alarm_min_ns: u64 = std.time.ns_per_ms;
 
 fn evwrite(ch: *Chan, va: ?*const anyopaque, n: c_int, off: i64) Error!c_int {
     _ = off;
@@ -450,6 +465,24 @@ test "a timerfd's read waits for its expiration, and an interval's counts each [
     try testing.expectEqual(@as(c_int, 24), try evread(ch, &st, 24, timer_state));
     try testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, st[0..8], .little));
     try testing.expectEqual(@as(c_int, 0), evready(ch, dev.rd.In));
+}
+
+test "a timerfd write past a timespec's largest time is refused, and one at it arms [linux-net]" {
+    _ = try port.testing.begin();
+    const ch = try instance(Qtimerfd);
+    defer drop(ch);
+    var b: [24]u8 = @splat(0xff);
+    try testing.expectError(error.Kernel, evwrite(ch, &b, 24, 0));
+    std.mem.writeInt(u64, b[0..8], std.time.ns_per_s, .little);
+    try testing.expectError(error.Kernel, evwrite(ch, &b, 24, 0));
+    try testing.expectEqual(@as(c_int, 0), evready(ch, dev.rd.In));
+    // The largest: armed, and nowhere near expiring.
+    try arm(ch, std.math.maxInt(i64), std.math.maxInt(i64));
+    try testing.expectEqual(@as(c_int, 0), evready(ch, dev.rd.In));
+    var st: [24]u8 = undefined;
+    try testing.expectEqual(@as(c_int, 24), try evread(ch, &st, 24, timer_state));
+    try testing.expect(std.mem.readInt(u64, st[0..8], .little) > std.time.ns_per_s);
+    try arm(ch, 0, 0);
 }
 
 test "a bad open mode makes no instance [kernel-port]" {

@@ -72,6 +72,9 @@ pub fn findFree(m: *const Mm, len: u64) ?u64 {
 /// one if it can't move, as Linux does.
 pub fn setBrk(m: *Mm, want: u64) u64 {
     if (want < m.brk_start) return m.brk;
+    // want is the guest's: past the top it can't be had, and rounding
+    // it up could wrap.
+    if (want > layout(m).user_top) return m.brk;
     const old_end = std.mem.alignForward(u64, m.brk, page);
     const new_end = std.mem.alignForward(u64, want, page);
     if (new_end > old_end) {

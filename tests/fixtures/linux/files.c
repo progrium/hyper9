@@ -208,6 +208,70 @@ static void dup_high(void) {
 	printf("ok dup_high\n");
 }
 
+/* The memory calls with lengths and addresses near 2^64, which a guest
+ * passes as it likes: each is Linux's error, not an overflow, which
+ * aborted h9 in a safe build (h9's releases). */
+static void mem_lens(void) {
+	const unsigned long big = ~0UL, high = ~0UL & ~4095UL;
+	char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK("mem_lens", m != MAP_FAILED);
+	unsigned long a = (unsigned long)m;
+	CHECK("mem_lens", syscall(SYS_munmap, a, big) < 0 && errno == EINVAL);
+	CHECK("mem_lens", syscall(SYS_mprotect, a, big, PROT_READ) < 0 && errno == ENOMEM);
+	CHECK("mem_lens", syscall(SYS_mprotect, high, 4096UL, PROT_READ) < 0 && errno == ENOMEM);
+	/* EINVAL where the end wraps, ENOMEM past a 32-bit process's top,
+	 * where h9's 64-bit sum doesn't wrap as i386 Linux's does. */
+	CHECK("mem_lens", syscall(SYS_madvise, a, big, MADV_DONTNEED) < 0 && (errno == EINVAL || errno == ENOMEM));
+	CHECK("mem_lens", syscall(SYS_madvise, high, 4096UL, MADV_DONTNEED) < 0 && (errno == EINVAL || errno == ENOMEM));
+	unsigned char vec[2];
+	CHECK("mem_lens", syscall(SYS_mincore, a, big, vec) < 0 && errno == ENOMEM);
+#ifdef SYS_mmap2
+	/* i386's SYS_mmap takes its arguments in memory. */
+	const long sys_mmap = SYS_mmap2;
+#else
+	const long sys_mmap = SYS_mmap;
+#endif
+	CHECK("mem_lens", syscall(sys_mmap, 0UL, big - 100, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1L, 0L) == -1 && errno == ENOMEM);
+	CHECK("mem_lens", syscall(SYS_mremap, a, big, 4096UL, MREMAP_MAYMOVE, 0UL) == -1 && (errno == EINVAL || errno == EFAULT));
+	CHECK("mem_lens", syscall(SYS_mremap, a, high, 4096UL, MREMAP_MAYMOVE, 0UL) == -1 && errno == EFAULT);
+	CHECK("mem_lens", syscall(SYS_mremap, a, 4096UL, high, MREMAP_MAYMOVE, 0UL) == -1 && errno == ENOMEM);
+	void *b0 = (void *)syscall(SYS_brk, 0UL);
+	CHECK("mem_lens", (void *)syscall(SYS_brk, big) == b0);
+	/* What it had is still there. */
+	m[0] = 1;
+	m[4096] = 2;
+	CHECK("mem_lens", m[0] == 1 && m[4096] == 2 && munmap(m, 8192) == 0);
+	printf("ok mem_lens\n");
+}
+
+/* Offsets near 2^63, which a guest picks with lseek and pwrite64: a read
+ * or write there is Linux's answer, not an overflow, which aborted h9 in
+ * a safe build. */
+static void big_offsets(void) {
+	const off_t top = 0x7fffffffffffffffLL - 10;
+	char buf[100] = {0};
+	int z = open("/dev/zero", O_RDWR);
+	CHECK("big_offsets", z >= 0);
+	CHECK("big_offsets", lseek(z, top, SEEK_SET) == top);
+	ssize_t r = read(z, buf, sizeof buf);
+	CHECK("big_offsets", r == (ssize_t)sizeof buf || (r < 0 && (errno == EINVAL || errno == EOVERFLOW)));
+	CHECK("big_offsets", lseek(z, top, SEEK_SET) == top);
+	r = write(z, buf, sizeof buf);
+	CHECK("big_offsets", r == (ssize_t)sizeof buf || (r < 0 && (errno == EINVAL || errno == EFBIG)));
+	close(z);
+	int fd = open("/tmp/big_offsets", O_CREAT | O_TRUNC | O_RDWR, 0644);
+	CHECK("big_offsets", fd >= 0);
+	r = pwrite(fd, buf, sizeof buf, top);
+	CHECK("big_offsets", r < 0 && (errno == EFBIG || errno == EINVAL));
+	CHECK("big_offsets", lseek(fd, top, SEEK_SET) == top);
+	r = write(fd, buf, sizeof buf);
+	CHECK("big_offsets", r < 0 && (errno == EFBIG || errno == EINVAL));
+	CHECK("big_offsets", pread(fd, buf, sizeof buf, top) == 0);
+	close(fd);
+	unlink("/tmp/big_offsets");
+	printf("ok big_offsets\n");
+}
+
 static void shared_map(void) {
 	int fd = fresh("shm");
 	/* SQLite's -shm: grown by writing its last byte, then mapped at an offset. */
@@ -1332,6 +1396,8 @@ int main(int argc, char **argv) {
 		if (all || !strcmp(n, "dup_high")) dup_high();
 		if (!strcmp(n, "exec_flags_child")) exec_flags_child();
 		if (!strcmp(n, "lock_wake")) lock_wake();
+		if (all || !strcmp(n, "mem_lens")) mem_lens();
+		if (all || !strcmp(n, "big_offsets")) big_offsets();
 		if (all || !strcmp(n, "shared_map")) shared_map();
 		if (all || !strcmp(n, "fixed_shared")) fixed_shared();
 		if (all || !strcmp(n, "private_sees")) private_sees();

@@ -945,6 +945,14 @@ pub fn dispatch(p: *Process, u: *const engine.Ureg) Outcome {
     return out;
 }
 
+/// A guest's length rounded up to whole pages, or null if that wraps: a
+/// length near 2^64 (munmap(addr, -1)) would overflow alignForward, and
+/// an overflow aborts h9 in a safe build, with every machine it runs.
+fn pageUp(len: u64) ?u64 {
+    if (len > std.math.maxInt(u64) - (page - 1)) return null;
+    return std.mem.alignForward(u64, len, page);
+}
+
 fn memCall(p: *Process, s: Sys, c: Call) Err!Outcome {
     switch (s) {
         .brk => return ret(@intCast(mm.setBrk(p.mm, c.a[0]))),
@@ -952,7 +960,7 @@ fn memCall(p: *Process, s: Sys, c: Call) Err!Outcome {
         .munmap => {
             const a = c.a[0];
             if (a % page != 0 or c.a[1] == 0) return ret(-E.INVAL);
-            const len = std.mem.alignForward(u64, c.a[1], page);
+            const len = pageUp(c.a[1]) orelse return ret(-E.INVAL);
             if (a >= mm.layout(p.mm).user_top or len > mm.layout(p.mm).user_top - a) return ret(-E.INVAL);
             p.mm.unmap(a, a + len) catch return ret(-E.NOMEM);
             return ret(0);
@@ -960,8 +968,10 @@ fn memCall(p: *Process, s: Sys, c: Call) Err!Outcome {
         .mprotect => {
             const a = c.a[0];
             if (a % page != 0) return ret(-E.INVAL);
-            const len = std.mem.alignForward(u64, c.a[1], page);
+            const len = pageUp(c.a[1]) orelse return ret(-E.NOMEM);
             if (len == 0) return ret(0);
+            // Past the top, or wrapping: nothing is mapped there.
+            if (a >= mm.layout(p.mm).user_top or len > mm.layout(p.mm).user_top - a) return ret(-E.NOMEM);
             p.mm.protect(a, a + len, mm.protFromLinux(c.a[2])) catch |e| return ret(if (e == error.BadAddress) -E.NOMEM else -E.NOMEM);
             return ret(0);
         },
@@ -975,7 +985,9 @@ fn memCall(p: *Process, s: Sys, c: Call) Err!Outcome {
             // from /proc/self/smaps that h9 doesn't have.
             if (c.uint(2) == MADV_FREE) return ret(-E.INVAL);
             if (c.uint(2) == MADV_DONTNEED) {
-                const len = std.mem.alignForward(u64, c.a[1], page);
+                const len = pageUp(c.a[1]) orelse return ret(-E.INVAL);
+                if (len > std.math.maxInt(u64) - a) return ret(-E.INVAL);
+                if (a + len > mm.layout(p.mm).user_top) return ret(-E.NOMEM);
                 p.mm.discard(a, a + len) catch return ret(-E.NOMEM);
             }
             return ret(0);
@@ -985,7 +997,7 @@ fn memCall(p: *Process, s: Sys, c: Call) Err!Outcome {
             // Every mapped page counts as resident: h9 doesn't page out.
             const a = c.a[0];
             if (a % page != 0) return ret(-E.INVAL);
-            const len = std.mem.alignForward(u64, c.a[1], page);
+            const len = pageUp(c.a[1]) orelse return ret(-E.NOMEM);
             if (a >= mm.layout(p.mm).user_top or len > mm.layout(p.mm).user_top - a) return ret(-E.NOMEM);
             var va = a;
             while (va < a + len) {
@@ -4680,9 +4692,9 @@ pub const LazyFile = struct {
 
 fn mmap(p: *Process, addr: u64, len_in: u64, prot_bits: u32, flags: u32, fd: i32, off: u64) Err!i64 {
     if (len_in == 0) return -E.INVAL;
-    const len = std.mem.alignForward(u64, len_in, page);
+    const len = pageUp(len_in) orelse return -E.NOMEM;
     const top = mm.layout(p.mm).user_top;
-    if (len > top or len < len_in) return -E.NOMEM;
+    if (len > top) return -E.NOMEM;
     if (off % page != 0) return -E.INVAL;
     const shared = flags & 3 == MAP_SHARED or flags & 3 == 3;
     if (flags & 3 == 0) return -E.INVAL;
@@ -4941,12 +4953,12 @@ fn mremap(p: *Process, old: u64, old_len_in: u64, new_len_in: u64, flags: u32, n
     const MREMAP_MAYMOVE = 1;
     const MREMAP_FIXED = 2;
     if (old % page != 0) return -E.INVAL;
-    const old_len = std.mem.alignForward(u64, old_len_in, page);
-    const new_len = std.mem.alignForward(u64, new_len_in, page);
+    const old_len = pageUp(old_len_in) orelse return -E.INVAL;
+    const new_len = pageUp(new_len_in) orelse return -E.INVAL;
     if (new_len == 0) return -E.INVAL;
     if (flags & MREMAP_FIXED != 0) return -E.INVAL;
     const v = p.mm.find(old) orelse return -E.FAULT;
-    if (old + old_len > v.end) return -E.FAULT;
+    if (old_len > v.end - old) return -E.FAULT;
     const vma = v.*;
     // A shared mapping's pages are its chunks', which don't move or grow.
     if (vma.shared and new_len != old_len) return -E.INVAL;
@@ -4955,7 +4967,9 @@ fn mremap(p: *Process, old: u64, old_len_in: u64, new_len_in: u64, flags: u32, n
         return @intCast(old);
     }
     // Grow in place when the space after it is free.
-    if (old + old_len == vma.end and p.mm.isFree(old + old_len, old + new_len) and old + new_len <= mm.layout(p.mm).user_top) {
+    // The top first: new_len is the guest's, and old + new_len could wrap.
+    const fits = new_len <= mm.layout(p.mm).user_top - old;
+    if (fits and old + old_len == vma.end and p.mm.isFree(old + old_len, old + new_len)) {
         var ext = vma;
         ext.start = old + old_len;
         ext.end = old + new_len;
