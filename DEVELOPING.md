@@ -405,9 +405,9 @@ scripts/lima/vm test linux                  # engine and integration tests on th
 
 Each GitHub release has these binaries, built by `make dist` (or
 `scripts/release.sh [version]`, which it runs) into `.local/dist/<version>/` from a
-clean checkout on a Mac. The Makefile holds the version, as plain semver
-(`VERSION ?= 0.1.0`, which `build.zig.zon` matches), and `h9 --version`
-prints it. Releases are cut on GitHub by hand, tagged with a "v"
+clean checkout on a Mac. The version defaults to `0.1-<short commit>`; a
+release passes plain semver, `make dist VERSION=0.1.0`, which `h9
+--version` prints. Releases are cut on GitHub by hand, tagged with a "v"
 (`v0.1.0`), with these archives uploaded to them:
 
 | Asset | License | Contents |

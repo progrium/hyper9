@@ -2,10 +2,10 @@
 #
 # A front door for the common tasks; zig build does the work. Run `make`
 # to see the tasks. The variables can be overridden by environment
-# variables or on the command line (e.g. `make dist VERSION=0.1.1`).
+# variables or on the command line (e.g. `make dist VERSION=0.1.0` for a release).
 #
 NAME		?= h9
-VERSION 	?= 0.1.0
+VERSION 	?= 0.1-$(shell git rev-parse --short HEAD)
 ZIGARGS		?=
 BIN 		?= /usr/local/bin
 DIST_DIR	?= .local/dist
