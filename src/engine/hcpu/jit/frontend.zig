@@ -16,9 +16,17 @@ const ctx = @import("ctx.zig");
 pub const Source = struct {
     ctx: *anyopaque,
     read: *const fn (ctx: *anyopaque, va: u64, buf: []u8) usize,
+    /// Reads a guest u64 of data, for a guess the code checks at run time
+    /// (a PLT stub's GOT entry): no promise it stays put. null: unknown.
+    data: ?*const fn (ctx: *anyopaque, va: u64) ?u64 = null,
 
     pub fn readAll(s: Source, va: u64, buf: []u8) usize {
         return s.read(s.ctx, va, buf);
+    }
+
+    pub fn guess(s: Source, va: u64) ?u64 {
+        const f = s.data orelse return null;
+        return f(s.ctx, va);
     }
 };
 

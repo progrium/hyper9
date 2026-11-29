@@ -586,6 +586,12 @@ const Reader = struct {
         }
         return n;
     }
+
+    fn data(p: *anyopaque, va: u64) ?u64 {
+        const r: *Reader = @ptrCast(@alignCast(p));
+        const b = r.view.translate(va, 8, .read) orelse return null;
+        return std.mem.readInt(u64, b[0..8], .little);
+    }
 };
 
 /// Lifts a hot block and queues it; a block that can't be lifted is
@@ -617,7 +623,7 @@ fn lift(e: *Entry, view: *mem.View, cfg: Config) !void {
     var limits = cfg.limits;
     limits.max_pages = @min(limits.max_pages, 2);
     limits.lazy_eflags = wasm.emitter_def.lazy_eflags;
-    try cfg.frontend.lift(&b, .{ .ctx = &rd, .read = Reader.read }, e.key.pc, limits);
+    try cfg.frontend.lift(&b, .{ .ctx = &rd, .read = Reader.read, .data = Reader.data }, e.key.pc, limits);
     try opt.prepare(gpa, r, cfg.optimize, true);
     if (rd.second != no_page) {
         const va2 = rd.second << mem.page_shift;

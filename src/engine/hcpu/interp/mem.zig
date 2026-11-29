@@ -312,9 +312,15 @@ pub const View = struct {
         return v.fetch(va, buf);
     }
 
+    fn sourceData(p: *anyopaque, va: u64) ?u64 {
+        const v: *const View = @ptrCast(@alignCast(p));
+        const b = v.translate(va, 8, .read) orelse return null;
+        return std.mem.readInt(u64, b[0..8], .little);
+    }
+
     /// The view as a front end's code source, for lifting.
     pub fn source(v: *View) frontend.Source {
-        return .{ .ctx = v, .read = sourceRead };
+        return .{ .ctx = v, .read = sourceRead, .data = sourceData };
     }
 
     /// Lookups for the shared slow path.

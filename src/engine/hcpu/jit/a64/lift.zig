@@ -73,6 +73,14 @@ pub const How = enum {
     call,
     /// BR, BLR, RET.
     indirect,
+    /// A RET the trace followed back to the BL it came in by: a block end
+    /// that goes on at the return address when X30 holds it, and
+    /// otherwise leaves as `indirect` would. Only `lift` makes it.
+    ret_inline,
+    /// A PLT stub's BR the trace followed to the target its GOT entry held
+    /// at lift time: goes on there when the register still holds it, and
+    /// otherwise leaves as `indirect` would. Only `lift` makes it.
+    br_guess,
     svc,
     brk,
     undef,
@@ -80,7 +88,7 @@ pub const How = enum {
     /// The scan stops after this instruction.
     pub fn ends(h: How) bool {
         return switch (h) {
-            .lift, .interp, .branch => false,
+            .lift, .interp, .branch, .ret_inline, .br_guess => false,
             else => true,
         };
     }
@@ -138,12 +146,18 @@ pub fn lift(b: *Builder, src: fe.Source, pc: u64, limits: fe.Limits) fe.LiftErro
     var n: usize = 0;
     const max = @min(limits.max_insns, max_insns);
     // A trace: straight-line code from the entry, continuing at the target
-    // of a direct jump or call (B, BL) not yet in the region, over at most
-    // `max_pages` distinct pages. Conditional branches fall through.
+    // of a direct jump or call (B, BL) not yet in the region, at the
+    // return address of a RET out of a call it followed, and at the
+    // target a PLT stub's GOT entry holds now (both guarded on the
+    // register), over at most `max_pages` distinct pages. Conditional
+    // branches fall through.
     var pages: [max_pages]u64 = undefined;
     var npages: usize = 0;
     const page_limit = @min(limits.max_pages, max_pages);
     var p = pc;
+    // Return addresses of the calls the trace followed, innermost last.
+    var calls: [8]u64 = undefined;
+    var ncalls: usize = 0;
     scan: while (n < max) {
         const pg = p >> 12;
         if (std.mem.indexOfScalar(u64, pages[0..npages], pg) == null) {
@@ -164,7 +178,31 @@ pub fn lift(b: *Builder, src: fe.Source, pc: u64, limits: fe.Limits) fe.LiftErro
                 // Follow it, unless it's already in the region (a loop) or
                 // can't be.
                 if (t & 3 != 0 or indexOf(buf[0..n], t) != null) break :scan;
+                if (how == .call and ncalls < calls.len) {
+                    calls[ncalls] = p + 4;
+                    ncalls += 1;
+                }
                 p = t;
+            },
+            .indirect => {
+                // A RET to the call the trace came in by goes on there,
+                // guarded (Insn.how .ret_inline), and so does a PLT stub's
+                // BR to the target in its GOT entry (.br_guess), if that's
+                // new to the region.
+                if (o.k == .ret and o.n == 30 and ncalls > 0) {
+                    ncalls -= 1;
+                    const r = calls[ncalls];
+                    if (indexOf(buf[0..n], r) != null) break;
+                    buf[n - 1].how = .ret_inline;
+                    buf[n - 1].op.imm = r;
+                    p = r;
+                } else if (o.k == .br) {
+                    const t = pltTarget(src, buf[0..n]) orelse break;
+                    if (t & 3 != 0 or indexOf(buf[0..n], t) != null) break;
+                    buf[n - 1].how = .br_guess;
+                    buf[n - 1].op.imm = t;
+                    p = t;
+                } else break;
             },
             else => {
                 if (how.ends()) break;
@@ -178,6 +216,9 @@ pub fn lift(b: *Builder, src: fe.Source, pc: u64, limits: fe.Limits) fe.LiftErro
         try b.exit(.@"exit.chain", pc);
         return;
     }
+    // A followed RET whose return address the trace didn't reach (it
+    // stopped at a limit) leaves as RET does.
+    if (buf[n - 1].how == .ret_inline or buf[n - 1].how == .br_guess) buf[n - 1].how = .indirect;
     const insns = buf[0..n];
     // Where the last instruction falls out to, if it doesn't end the trace.
     const end = insns[n - 1].pc + 4;
@@ -198,6 +239,7 @@ pub fn lift(b: *Builder, src: fe.Source, pc: u64, limits: fe.Limits) fe.LiftErro
                 }
                 leader[i + 1] = true;
             },
+            .ret_inline, .br_guess => leader[i + 1] = true,
             else => {},
         }
     }
@@ -326,6 +368,18 @@ pub fn lift(b: *Builder, src: fe.Source, pc: u64, limits: fe.Limits) fe.LiftErro
                     try l.flushFor(R.has(in.op.imm));
                     try R.jumpTo(b, in.op.imm);
                 },
+                .ret_inline, .br_guess => {
+                    // To the guessed target, in the region, when the
+                    // register holds it; else out as RET or BR.
+                    const t = try l.x(in.op.n);
+                    const c = try b.icmp(.eq, t, try b.konst(.i64, in.op.imm));
+                    l.pending += 1;
+                    try l.retireEnd();
+                    const out = try b.block();
+                    try b.brcond(c, block_of[i + 1], out);
+                    b.begin(out);
+                    try b.exitIndirect(try b.getreg(.i64, regOff(in.op.n)));
+                },
                 .indirect => {
                     const t = try l.x(in.op.n);
                     if (in.op.k == .blr) try l.put(30, try b.konst(.i64, in.pc + 4));
@@ -351,7 +405,7 @@ pub fn lift(b: *Builder, src: fe.Source, pc: u64, limits: fe.Limits) fe.LiftErro
                 },
             }
             i += 1;
-            if (in.how.ends() or in.how == .branch) break;
+            if (in.how.ends() or in.how == .branch or in.how == .ret_inline or in.how == .br_guess) break;
             if (leader[i]) {
                 try l.retireEnd();
                 try b.br(block_of[i]);
@@ -380,8 +434,26 @@ fn succReads(insns: []const Insn, leader: []const bool, reads_in: []const bool, 
             if (indexOf(insns, in.op.imm)) |t| return reads_in[t];
             return false;
         },
+        .ret_inline, .br_guess => return reads_in[last + 1],
         else => return !in.how.ends() and reads_in[last + 1],
     }
+}
+
+/// If the trace ends in a PLT stub (ADRP X16; LDR X17, [X16, #off];
+/// ADD X16, X16, #off; BR X17), the target its GOT entry holds now.
+fn pltTarget(src: fe.Source, trace: []const Insn) ?u64 {
+    if (trace.len < 4) return null;
+    const s = trace[trace.len - 4 ..];
+    if (s[3].word != 0xD61F0220) return null; // br x17
+    if (s[0].word & 0x9F00001F != 0x90000010) return null; // adrp x16
+    if (s[1].word & 0xFFC003FF != 0xF9400211) return null; // ldr x17, [x16, #imm]
+    if (s[2].word & 0xFFC003FF != 0x91000210) return null; // add x16, x16, #imm
+    for (s[1..], 1..) |in, k| if (in.pc != s[0].pc + 4 * k) return null;
+    const w = s[0].word;
+    const imm: u21 = @intCast((w >> 29 & 3) | (w >> 5 & 0x7FFFF) << 2);
+    const page: u64 = (s[0].pc & ~@as(u64, 0xFFF)) +% @as(u64, @bitCast(@as(i64, @as(i21, @bitCast(imm))) << 12));
+    const got = page + (s[1].word >> 10 & 0xFFF) * 8;
+    return src.guess(got);
 }
 
 fn indexOf(insns: []const Insn, t: u64) ?usize {

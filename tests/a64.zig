@@ -117,6 +117,7 @@ fn setPc(v: *engine.Vcpu, pc: u64, regs: []const u64) void {
 // ---------------------------------------------------------------- encodings
 
 const svc: u32 = 0xd4000001;
+const ret: u32 = 0xd65f03c0;
 const nop: u32 = 0xd503201f;
 const isb: u32 = 0xd5033fdf;
 
@@ -149,6 +150,9 @@ fn adr(rd: u32, by: u32) u32 {
 }
 fn br(by: i32) u32 {
     return 0x14000000 | (@as(u32, @bitCast(by)) & 0x3ffffff);
+}
+fn bl(by: i32) u32 {
+    return 0x94000000 | (@as(u32, @bitCast(by)) & 0x3ffffff);
 }
 fn bne(by: i32) u32 {
     return 0x54000001 | (@as(u32, @bitCast(by)) & 0x7ffff) << 5;
@@ -222,6 +226,79 @@ test "a store to a page of compiled code takes effect at the next instruction [h
             try testing.expectEqual(engine.Exit.syscall, try v.run());
             try testing.expectEqual(@as(u64, n), uregOf(&v).r[2]);
         }
+    }
+}
+
+test "a call's RET goes back to the caller, or wherever X30 says [hcpu]" {
+    // A loop calling f 4,000 times. The lifter follows the BL into f and
+    // its RET back, guarded on X30, which the second program's f points
+    // at another landing instead.
+    for ([_]bool{ false, true }) |moved| {
+        const prog = [_]u32{
+            bl(4), // 0x00: call f
+            subsi(31, 5, 4000), // 0x04
+            bne(-2), // 0x08
+            svc, // 0x0c
+            addi(5, 5, 1), // 0x10: f
+            if (moved) adr(30, 12) else nop, // 0x14: x30 = 0x10020
+            ret, // 0x18
+            nop, // 0x1c
+            addi(6, 6, 1), // 0x20: the other landing
+            br(-8), // 0x24: to 0x04
+        };
+        for (std.enums.values(Tier)) |t| {
+            var m = try M.init(t, &prog, .{}) orelse return error.SkipZigTest;
+            defer m.deinit();
+            errdefer std.debug.print("on {t}, moved {}\n", .{ t, moved });
+            var v = try m.vcpu(&.{});
+            defer v.destroy();
+            try testing.expectEqual(engine.Exit.syscall, try v.run());
+            const u = uregOf(&v);
+            try testing.expectEqual(@as(u64, 4000), u.r[5]);
+            try testing.expectEqual(@as(u64, if (moved) 4000 else 0), u.r[6]);
+            try testing.expectEqual(code_va + if (moved) @as(u64, 0x20) else 4, u.r[30]);
+        }
+    }
+}
+
+test "a call through a PLT stub goes where the GOT says now [hcpu]" {
+    // The lifter follows the stub's BR X17 to the target the GOT entry
+    // (the data page's first word) holds when it lifts, guarded on X17;
+    // the second run points the entry at another function.
+    const prog = [_]u32{
+        bl(5), // 0x00: call the stub
+        subsi(31, 5, 4000), // 0x04
+        bne(-2), // 0x08
+        svc, // 0x0c
+        nop, // 0x10
+        0x90000090, // 0x14: adrp x16, 0x20000
+        ldr(17, 16, 0), // 0x18
+        addi(16, 16, 0), // 0x1c
+        0xd61f0220, // 0x20: br x17
+        addi(5, 5, 1), // 0x24: f1
+        ret, // 0x28
+        addi(5, 5, 1), // 0x2c: f2
+        addi(6, 6, 1), // 0x30
+        ret, // 0x34
+    };
+    for (std.enums.values(Tier)) |t| {
+        var m = try M.init(t, &prog, .{}) orelse return error.SkipZigTest;
+        defer m.deinit();
+        errdefer std.debug.print("on {t}\n", .{t});
+        var v = try m.vcpu(&.{});
+        defer v.destroy();
+        m.word(0).* = code_va + 0x24;
+        try testing.expectEqual(engine.Exit.syscall, try v.run());
+        try testing.expectEqual(@as(u64, 4000), uregOf(&v).r[5]);
+        try testing.expectEqual(@as(u64, 0), uregOf(&v).r[6]);
+        m.word(0).* = code_va + 0x2c;
+        var u = uregOf(&v);
+        u.pc = code_va;
+        u.r[5] = 0;
+        v.setUreg(&.{ .arm64 = u });
+        try testing.expectEqual(engine.Exit.syscall, try v.run());
+        try testing.expectEqual(@as(u64, 4000), uregOf(&v).r[5]);
+        try testing.expectEqual(@as(u64, 4000), uregOf(&v).r[6]);
     }
 }
 

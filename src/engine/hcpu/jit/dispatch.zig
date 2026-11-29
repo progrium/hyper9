@@ -202,6 +202,11 @@ const Reader = struct {
         }
         return n;
     }
+    fn data(p: *anyopaque, va: u64) ?u64 {
+        const r: *Reader = @ptrCast(@alignCast(p));
+        const b = r.view.translate(va, 8, .read) orelse return null;
+        return std.mem.readInt(u64, b[0..8], .little);
+    }
 };
 
 /// Marks arena page `page` if it isn't, then reads its generation: an
@@ -224,7 +229,7 @@ fn compile(gpa: std.mem.Allocator, c: *cache_mod.Cache, view: *mem.View, pc: u64
     var limits = cfg.limits;
     limits.max_pages = @min(limits.max_pages, 2);
     limits.lazy_eflags = cfg.emitter.lazy_eflags;
-    try cfg.frontend.lift(&b, .{ .ctx = &rd, .read = Reader.read }, pc, limits);
+    try cfg.frontend.lift(&b, .{ .ctx = &rd, .read = Reader.read, .data = Reader.data }, pc, limits);
     try opt.prepare(gpa, &r, cfg.optimize, false);
     var a = try alloc_mod.spillAll(gpa, &r);
     defer a.deinit(gpa);
