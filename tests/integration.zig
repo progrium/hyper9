@@ -7619,6 +7619,17 @@ test "a dangling link renames in place, as apk puts each link it unpacks [linux-
         \\cd /usr/lib; ln -s gone .a; mv .a a; readlink a; echo overlay
     ;
     try linkCase(&le, &s, &.{}, script, "gone\n/etc/alpine-release\ngone2\nhost\ngone\noverlay\n");
+    // In a host directory that's an up layer (h9x makes a root this way),
+    // a link renamed over another, as apk puts lib -> usr/lib over the
+    // one roots.sh made.
+    try s.tmp.dir.createDirPath(std.testing.io, "up");
+    var ub: [4096]u8 = undefined;
+    const up =
+        \\set -e
+        \\cd /srv; mkdir -p usr/lib; ln -s usr/lib lib; ln -s usr/lib .n; mv -T .n lib; readlink lib
+        \\ln -s gone .d; mv .d d; readlink d; echo x > f; echo y > .f; mv .f f; cat f; echo up
+    ;
+    try linkCase(&le, &s, &.{ "--dir", try dirArg(&ub, &s, "up", "#L/srv:up") }, up, "usr/lib\ngone\ny\nup\n");
 }
 
 /// Runs the symlink fixture's case `name` in the machine's /tmp, in the

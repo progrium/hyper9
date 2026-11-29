@@ -857,7 +857,7 @@ fn fswstat(ch: *Chan, buf: [*]u8, n: c_int) Error!c_int {
         errdefer free(newpath);
         if (!wcseq(ownpath(uif), newpath)) {
             try allow(newpath, Create);
-            try allow(ownpath(uif), Rename);
+            if (link) try verdict(h9_fs_checknamew(ownpath(uif), Rename)) else try allow(ownpath(uif), Rename);
             const np = wspan(newpath);
             const slash = std.mem.lastIndexOfScalar(WCHAR, np, '\\') orelse return port.kerror(&port.Ebadstat);
             try renameown(ownpath(uif), np[slash + 1 ..]);
@@ -1223,9 +1223,52 @@ pub fn syncfs(ch: *Chan) Error!void {
 
 pub fn syncall() Error!void {}
 
-/// renameat across directories stays EXDEV here for now.
-fn fsrename(_: *Chan, _: *Chan, _: [*:0]const u8) Error!bool {
-    return false;
+/// Moves ch's own entry (a link itself, not its target) to name in dir,
+/// replacing a file or a link there, as rename(2) does. The kernel's
+/// rename and a union's up layer (overlay.zig's unmovelocked) try this
+/// before a wstat, which refuses a name that's there: apk renaming the
+/// lib -> usr/lib link it unpacks over the one roots.sh made in h9x's up
+/// layer failed with "File exists". The old name goes first, then the
+/// rename, so it isn't atomic. Within one directory only (across
+/// directories renameat stays EXDEV here for now), and a directory at
+/// name is left to the caller: false for both.
+fn fsrename(ch: *Chan, dir: *Chan, name: [*:0]const u8) Error!bool {
+    const uif = uifOf(ch);
+    const duif = uifOf(dir);
+    if (pathtype(ownpath(uif)) != .file) return false;
+    const own = wspan(ownpath(uif));
+    const oslash = std.mem.lastIndexOfScalar(WCHAR, own, '\\') orelse return false;
+    const newpath = catpath(duif.path, name);
+    var kept = false;
+    defer if (!kept) free(newpath);
+    const np = wspan(newpath);
+    const nslash = std.mem.lastIndexOfScalar(WCHAR, np, '\\') orelse return false;
+    if (!std.mem.eql(WCHAR, own[0..oslash], np[0..nslash])) return false;
+    if (wcseq(ownpath(uif), newpath)) return true;
+    var wfd: FindData = undefined;
+    const exists = findone(newpath, &wfd);
+    if (exists and wfd.dwFileAttributes & w.FILE_ATTRIBUTE_DIRECTORY != 0 and !wfdislink(&wfd)) return false;
+    try verdict(h9_fs_checknamew(newpath, Create));
+    try verdict(h9_fs_checknamew(ownpath(uif), Rename));
+    if (exists) {
+        try verdict(h9_fs_checknamew(newpath, Remove));
+        try removeown(newpath);
+    }
+    try renameown(ownpath(uif), np[nslash + 1 ..]);
+    const link = ch.qid.type & fs.QTSYMLINK != 0;
+    if (uif.lpath) |lp| {
+        free(lp);
+        uif.lpath = newpath;
+    } else {
+        free(uif.path);
+        uif.path = newpath;
+    }
+    kept = true;
+    if (uif.lpath == null) {
+        ch.qid = try wfdtoqid(uif.path, null);
+        if (link) ch.qid.type = fs.QTSYMLINK;
+    }
+    return true;
 }
 
 /// A FIFO name in ch's directory, as WSL makes them: an empty file made
