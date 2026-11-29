@@ -74,6 +74,8 @@ extern fn h9_net_resolved(proto: c_int, name: [*c]u8, port: c_int, addrs: [*c][I
 extern fn h9_net_proto(name: [*c]u8) c_int;
 extern fn h9_net_redirect(proto: c_int, addr: [*c]u8, port: *c_int, sfd: *c_int, opts: [*c]c_int) c_int;
 extern fn h9_net_send(sfd: c_int) c_int;
+// The calling thread's plan, which names its machine (src/kern.zig).
+extern fn h9_plan_get() ?*const anyopaque;
 
 const Qtopdir = 1; // top level directory
 const Qtopbase = 2;
@@ -123,6 +125,9 @@ const Conv = struct {
     p: *Proto,
     /// Socket options, applied when sfd is made (src/host/hostsock.h).
     opts: [Nopt]c_int,
+    /// The machine that holds it, by its plan, or null for a kernel
+    /// thread's: what `protoclone` counts against `machine_max`.
+    plan: ?*const anyopaque = null,
 };
 
 const Proto = struct {
@@ -132,6 +137,8 @@ const Proto = struct {
     name: [KNAMELEN]u8,
     nc: usize,
     maxconv: usize,
+    /// The most conversations one machine holds at once (#383).
+    machine_max: usize,
     conv: [*]?*Conv = undefined,
     qid: Qid,
 };
@@ -270,13 +277,13 @@ fn ipgen(ch_: [*c]Chan, name: [*c]u8, tab: [*c]Dirtab, ntab: c_int, s_: c_int, d
     }
 }
 
-fn newproto(name: []const u8, stype: c_int, maxconv: usize) void {
+fn newproto(name: []const u8, stype: c_int, maxconv: usize, machine_max: usize) void {
     if (np >= MAXPROTO) {
         port.print("no %s: increase MAXPROTO", .{cstr(name)});
         return;
     }
     const p = &proto[np];
-    p.* = .{ .l = std.mem.zeroes(c.Lock), .x = 0, .stype = 0, .name = @splat(0), .nc = 0, .maxconv = 0, .qid = std.mem.zeroes(Qid) };
+    p.* = .{ .l = std.mem.zeroes(c.Lock), .x = 0, .stype = 0, .name = @splat(0), .nc = 0, .maxconv = 0, .machine_max = 0, .qid = std.mem.zeroes(Qid) };
     @memcpy(p.name[0..name.len], name);
     p.name[name.len] = 0;
     p.stype = stype;
@@ -285,6 +292,7 @@ fn newproto(name: []const u8, stype: c_int, maxconv: usize) void {
     p.x = np;
     np += 1;
     p.maxconv = maxconv;
+    p.machine_max = machine_max;
     p.conv = @ptrCast(@alignCast(port.malloc(@sizeOf(?*Conv) * (maxconv + 1)) orelse port.kpanic("no memory", .{})));
 }
 
@@ -293,8 +301,14 @@ extern fn eipfmt(f: ?*c.Fmt) c_int;
 fn ipinit() void {
     osipinit();
     // 10 and 30 were too few for a Linux program's connection pool.
-    newproto("udp", S_UDP, 1024);
-    newproto("tcp", S_TCP, 4096);
+    // The table is the process's, shared by every machine in it (an
+    // embedder's, or --serve's), and each conversation with a socket
+    // holds a host fd. One machine takes at most a quarter of it, so a
+    // guest that opens conversations until it's refused can't leave the
+    // others none (#383). 1024 TCP conversations is as many sockets as a
+    // Linux program has fds by default.
+    newproto("udp", S_UDP, 1024, 256);
+    newproto("tcp", S_TCP, 4096, 1024);
     _ = c.fmtinstall('I', @ptrCast(&eipfmt));
     _ = c.fmtinstall('E', @ptrCast(&eipfmt));
 }
@@ -622,10 +636,28 @@ fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int 
 }
 
 fn protoclone(p: *Proto, user: [*:0]const u8, nfd: c_int) Error!?*Conv {
+    const plan: ?*const anyopaque = h9_plan_get();
     c.lock(&p.l);
     defer c.unlock(&p.l);
-    var cv: *Conv = undefined;
+    // The first free slot, and how many the calling machine holds. A
+    // last close lets a conversation go without the protocol's lock, so
+    // the count can be one high for a moment, never low.
+    var free: ?usize = null;
+    var held: usize = 0;
     var i: usize = 0;
+    while (i < p.maxconv) : (i += 1) {
+        const x = p.conv[i] orelse {
+            if (free == null) free = i;
+            break;
+        };
+        if (@atomicLoad(c_int, &x.r.ref, .acquire) == 0) {
+            if (free == null) free = i;
+        } else if (plan != null and x.plan == plan) held += 1;
+        if (plan == null and free != null) break;
+    }
+    if (plan != null and held >= p.machine_max) return port.kerror("too many open files");
+    var cv: *Conv = undefined;
+    i = free orelse return null;
     while (i < p.maxconv) : (i += 1) {
         if (p.conv[i]) |x| {
             c.lock(&x.r.lk);
@@ -650,6 +682,7 @@ fn protoclone(p: *Proto, user: [*:0]const u8, nfd: c_int) Error!?*Conv {
         }
     }
     if (i >= p.maxconv) return null;
+    cv.plan = plan;
 
     const u = std.mem.span(user);
     const k = @min(u.len, KNAMELEN - 1);

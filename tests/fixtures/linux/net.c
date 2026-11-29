@@ -1114,6 +1114,31 @@ static void many(void) {
 	printf("ok many\n");
 }
 
+/* One machine holds at most a quarter of the process's conversations
+ * (#383): 256 UDP sockets, then EMFILE, while the fds aren't used up (a
+ * pipe opens) and TCP has its own. One closed makes room for another. */
+static void conv_cap(void) {
+	enum { N = 300 };
+	int u[N], n = 0;
+	while (n < N && (u[n] = socket(AF_INET, SOCK_DGRAM, 0)) >= 0)
+		n++;
+	int e = errno;
+	CHECK("conv_cap", n == 256 && e == EMFILE);
+	int pp[2];
+	CHECK("conv_cap", pipe(pp) == 0);
+	close(pp[0]);
+	close(pp[1]);
+	int t = socket(AF_INET, SOCK_STREAM, 0);
+	CHECK("conv_cap", t >= 0);
+	close(t);
+	close(u[--n]);
+	CHECK("conv_cap", (u[n] = socket(AF_INET, SOCK_DGRAM, 0)) >= 0);
+	n++;
+	for (int i = 0; i < n; i++)
+		close(u[i]);
+	printf("ok conv_cap\n");
+}
+
 /* A burst of connects to a listener that hasn't accepted yet all finish
  * at once, queued in the host's backlog (#377). With a short backlog,
  * Linux drops the SYNs that don't fit, so their connects wait out a 1 s
@@ -1432,6 +1457,7 @@ int main(int argc, char **argv) {
 		if (!strcmp(n, "udp_fionread") || !strcmp(n, "net")) udp_fionread();
 		if (!strcmp(n, "many") || !strcmp(n, "net")) many();
 		if (!strcmp(n, "backlog")) backlog();
+		if (!strcmp(n, "conv_cap")) conv_cap();
 		if (!strcmp(n, "disabled")) disabled();
 		if (!strcmp(n, "ifaddrs")) ifaddrs();
 		if (!strcmp(n, "netlink_peek")) netlink_peek();

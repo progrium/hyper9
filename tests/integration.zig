@@ -9098,6 +9098,14 @@ test "more than 30 TCP connections at once [linux-net]" {
     try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "many" }, "ok many\n");
 }
 
+// #383: devip's conversations are the process's, so one machine is held
+// to a quarter of them, and others in the process still get theirs.
+test "a machine's sockets stop at its share of the process's conversations [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "conv_cap" }, "ok conv_cap\n");
+}
+
 // #377: devip listened with drawterm's backlog of 5, so Windows refused
 // the rest of a burst, and Linux and macOS made them wait a retransmit.
 test "a burst of 32 connects to a listener that hasn't accepted yet all finish at once [linux-net]" {
