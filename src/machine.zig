@@ -36,6 +36,8 @@ const lsig = @import("abi/linux/signal.zig");
 const lexec = @import("abi/linux/exec.zig");
 const lmm = @import("abi/linux/mm.zig");
 const vclock = @import("abi/linux/vclock.zig");
+const lsysvshm = @import("abi/linux/sysvshm.zig");
+const lpagecache = @import("abi/linux/pagecache.zig");
 const elf = @import("abi/linux/elf.zig");
 const kc = @import("abi/linux/kc.zig");
 const attr = @import("dotl/attr.zig");
@@ -713,7 +715,7 @@ pub const Machine = struct {
         };
         if (paths.items.len != sources.len) return error.PolicyConflict;
         const quota = try a.create(engine.Quota);
-        quota.* = .{ .limit = mem };
+        quota.* = .{ .limit = mem, .serial = engine.newSerial() };
         const pa = try a.create(Parent);
         pa.* = .{ .job = pj, .sources = try a.dupe(?*anyopaque, sources), .cwd = if (cwd) |c| try a.dupe(u8, c) else null };
         const plan_at = try a.create(policy.Plan);
@@ -945,7 +947,7 @@ pub const Machine = struct {
         // The machine's quota is all of the engine's memory; its children
         // reserve theirs from it (design/child-machines.md).
         const quota = try arena.allocator().create(engine.Quota);
-        quota.* = .{ .limit = plan.memory orelse engine.default_memory };
+        quota.* = .{ .limit = plan.memory orelse engine.default_memory, .serial = engine.newSerial() };
         const backend = try gpa.create(Backend);
         backend.* = .{ .gpa = gpa, .engine = eng };
         return .{ .gpa = gpa, .io = io, .opts = o, .arch = arch, .engine = eng.withQuota(quota), .backend = backend, .quota = quota, .plan = pl, .host = hst_at.*, .owns_dirs = owns_dirs, .arena = arena, .gfx_claim = claim, .plan_run = plan_run };
@@ -979,6 +981,11 @@ pub const Machine = struct {
         if (m.gfx_claim) |cl| if (m.host.window) |w| w.release(cl) else gfx.release(cl);
         if (m.owns_dirs) handles.closeDirs(m.host);
         vclock.forget(m.engine);
+        // The machine's System V segments and cached file pages go with
+        // it: they're its engine's memory, which may go next, and no
+        // later machine may find them (#375).
+        lsysvshm.forget(m.engine);
+        lpagecache.forget(m.engine);
         // A child gives its reservation back to its parent
         // (design/child-machines.md); childGone then lets the parent's
         // run end.

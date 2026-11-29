@@ -141,6 +141,32 @@ pub fn remove(s: *Seg) void {
     unlock();
 }
 
+/// Drops `eng`'s segments, as its machine goes: a segment outlives
+/// the processes that made it (PostgreSQL leaves one for the next
+/// postmaster), but not its machine, whose engine holds its pages. One
+/// still attached somewhere is only taken out of the table; the last
+/// detach frees it.
+pub fn forget(eng: engine.Engine) void {
+    const id = engineId(eng);
+    var gone: std.ArrayList(*Seg) = .empty;
+    defer gone.deinit(gpa);
+    lock();
+    while (true) {
+        var it = table.valueIterator();
+        const s = while (it.next()) |sp| {
+            if (engineId(sp.*.engine) == id) break sp.*;
+        } else break;
+        _ = table.remove(s.id);
+        s.removed = true;
+        const attached = owed(s) or for (s.pages) |q| {
+            if (q.refs.load(.acquire) != 1) break true;
+        } else false;
+        if (!attached) gone.append(gpa, s) catch {};
+    }
+    unlock();
+    for (gone.items) |s| free(s);
+}
+
 fn free(s: *Seg) void {
     for (s.pages) |p| {
         s.engine.freePages(p.mem);
