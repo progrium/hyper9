@@ -2677,6 +2677,12 @@ fn msgSockRwv(p: *Process, fd: i32, iov: u64, cnt: u64, comptime dir: Dir) Err!?
 /// sendfile; on i386 its offset is a 32-bit off_t unless it's sendfile64.
 fn sendfile(p: *Process, out: i32, in: i32, offp: u64, count: u64, off32: bool) Err!i64 {
     if (out < 0 or in < 0) return -E.BADF;
+    // Linux refuses an O_APPEND destination (do_splice_direct), and
+    // callers fall back to read and write; xfer would write at the fd's
+    // offset, over the start of the file. busybox's cat sendfiles, so
+    // `cat a >> b` overwrote b's first bytes, and configure scripts'
+    // `cat >>confdefs.h <<EOF` corrupted their headers.
+    if (flagsOf(p, out).append) return -E.INVAL;
     var off: i64 = -1;
     if (offp != 0) off = if (off32) @as(i32, @bitCast(try p.readU32(offp))) else @bitCast(try p.readU64(offp));
     if (off < -1 or (offp != 0 and off < 0)) return -E.INVAL;
@@ -2709,6 +2715,8 @@ fn splice(p: *Process, in: i32, offin_p: u64, out: i32, offout_p: u64, count: u6
     if (!in_pipe and !out_pipe) return -E.INVAL;
     if ((in_pipe and offin_p != 0) or (out_pipe and offout_p != 0)) return -E.SPIPE;
     if (in_pipe and out_pipe and samePipe(in, out)) return -E.INVAL;
+    // As sendfile: Linux refuses a file opened O_APPEND (do_splice).
+    if (!out_pipe and flagsOf(p, out).append) return -E.INVAL;
     if (count == 0) return 0;
     const nb = flags & SPLICE_F_NONBLOCK != 0;
     var offin: i64 = -1;

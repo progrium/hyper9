@@ -8877,6 +8877,16 @@ test "an O_NONBLOCK write to a full pipe takes what fits, then is EAGAIN, and EP
     try netCase(&le, &.{ "/mnt/term/cwd/net", "pipe_full" }, "ok pipe_full\n");
 }
 
+// busybox's cat sendfiles, so with sendfile writing at the fd's offset,
+// `cat a >> b` wrote over b's start, and a configure script's
+// `cat >>confdefs.h <<EOF` corrupted the header (CPython's, under h9x).
+test "sendfile and splice into an O_APPEND file fail with EINVAL, and cat appends [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/net", "append_xfer" }, "ok append_xfer\n");
+    try netCase(&le, &.{ "sh", "-c", "cd /tmp && printf 'one\\n' >a && printf 'two\\n' >b && cat b >>a && cat a" }, "one\ntwo\n");
+}
+
 test "splice moves a file, a socket, and a pipe's bytes through a pipe, with Linux's errors [linux-net]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);

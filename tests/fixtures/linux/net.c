@@ -25,6 +25,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
@@ -129,6 +130,32 @@ static void pipe_full(void) {
 	CHECK("pipe_full", write(p[1], big, 1) == -1 && errno == EPIPE);
 	close(p[1]);
 	printf("ok pipe_full\n");
+}
+
+/* sendfile and splice into a file opened O_APPEND fail with EINVAL, as on
+ * Linux, rather than write over the file's start, and the file is as it
+ * was; a write still appends. (busybox's cat sendfiles: `cat a >> b`.) */
+static void append_xfer(void) {
+	char fpath[] = "/tmp/append.XXXXXX", gpath[] = "/tmp/append.XXXXXX";
+	int g = mkstemp(gpath), f = mkstemp(fpath);
+	CHECK("append_xfer", f >= 0 && g >= 0 && write(f, "first\n", 6) == 6 && write(g, "second\n", 7) == 7);
+	close(f);
+	f = open(fpath, O_WRONLY | O_APPEND);
+	off_t off = 0;
+	errno = 0;
+	CHECK("append_xfer", f >= 0 && sendfile(f, g, &off, 7) == -1 && errno == EINVAL);
+	int p[2];
+	CHECK("append_xfer", pipe(p) == 0 && write(p[1], "pipe\n", 5) == 5);
+	errno = 0;
+	CHECK("append_xfer", splice(p[0], 0, f, 0, 5, 0) == -1 && errno == EINVAL);
+	CHECK("append_xfer", write(f, "third\n", 6) == 6);
+	close(f);
+	char b[64] = {0};
+	f = open(fpath, O_RDONLY);
+	CHECK("append_xfer", f >= 0 && read(f, b, sizeof b - 1) == 12 && strcmp(b, "first\nthird\n") == 0);
+	close(f); close(g); close(p[0]); close(p[1]);
+	unlink(fpath); unlink(gpath);
+	printf("ok append_xfer\n");
 }
 
 /* splice: a file at an offset into a pipe, a socket into a pipe without
@@ -1431,6 +1458,7 @@ int main(int argc, char **argv) {
 		if (all || !strcmp(n, "readv_pipe")) readv_pipe();
 		if (all || !strcmp(n, "pipe_full")) pipe_full();
 		if (all || !strcmp(n, "splice_pipe")) splice_pipe();
+		if (!strcmp(n, "append_xfer")) append_xfer();
 		if (!strcmp(n, "poll_ready")) poll_ready();
 		if (all || !strcmp(n, "epoll_et")) epoll_et();
 		if (all || !strcmp(n, "eventfd")) eventfd_epoll();
