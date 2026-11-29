@@ -7603,6 +7603,24 @@ test "a dangling link lists and removes [linux-symlinks]" {
     }
 }
 
+test "a dangling link renames in place, as apk puts each link it unpacks [linux-symlinks]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var s: Scratch = undefined;
+    try s.init();
+    defer s.deinit();
+    // On the host, then in the overlay: a link to nothing, and one to a
+    // path only the guest has, each made under a temporary name and
+    // renamed over nothing, then over another link.
+    const script =
+        \\set -e
+        \\rm -f a b; ln -s gone .a; mv .a a; ln -s /etc/alpine-release .b; mv .b b; readlink a; readlink b
+        \\ln -s gone2 .c; mv .c a; readlink a; echo host
+        \\cd /usr/lib; ln -s gone .a; mv .a a; readlink a; echo overlay
+    ;
+    try linkCase(&le, &s, &.{}, script, "gone\n/etc/alpine-release\ngone2\nhost\ngone\noverlay\n");
+}
+
 /// Runs the symlink fixture's case `name` in the machine's /tmp, in the
 /// root's overlay, and in a `--writable` host directory. A case that
 /// makes links (`makes_links`) skips the host directory on Windows,

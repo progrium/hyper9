@@ -801,7 +801,12 @@ fn fswstat(ch: *Chan, buf: [*]u8, n: c_int) Error!c_int {
         return n;
     }
     if (pathtype(uif.path) != .file) return port.kerror(&port.Ebadstat);
-    try allow(uif.path, Write);
+    // A link a Linux process's walk stopped at (walklx) is checked and
+    // changed as itself, not by its target, which a dangling link doesn't
+    // have: apk unpacks each link under a temporary name and renames it
+    // into place, often before its target exists. As devfs-posix does.
+    const link = ch.qid.type & fs.QTSYMLINK != 0;
+    if (link) try verdict(h9_fs_checknamew(uif.path, Write)) else try allow(uif.path, Write);
     // Change the length: truncate, ftruncate, and fallocate, which grows
     // a file this way. Upstream ignored it, so the call succeeded with the
     // file unchanged.
@@ -825,7 +830,8 @@ fn fswstat(ch: *Chan, buf: [*]u8, n: c_int) Error!c_int {
             tm = filetime(d.mtime);
             ptm = &tm;
         }
-        const h = h9_fs_createfile(uif.path, w.FILE_WRITE_ATTRIBUTES | w.FILE_READ_ATTRIBUTES, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE, null, w.OPEN_EXISTING, w.FILE_ATTRIBUTE_NORMAL, null);
+        // A link's own times (utimensat's AT_SYMLINK_NOFOLLOW, touch -h).
+        const h = h9_fs_createfile(uif.path, w.FILE_WRITE_ATTRIBUTES | w.FILE_READ_ATTRIBUTES, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE, null, w.OPEN_EXISTING, if (link) w.FILE_FLAG_OPEN_REPARSE_POINT else w.FILE_ATTRIBUTE_NORMAL, null);
         if (h != invalid) {
             defer _ = w.CloseHandle(h);
             // Check the file the handle actually opened, not the path.
@@ -866,6 +872,7 @@ fn fswstat(ch: *Chan, buf: [*]u8, n: c_int) Error!c_int {
     }
     // Attributes aren't changed.
     ch.qid = try wfdtoqid(uif.path, null);
+    if (link) ch.qid.type = fs.QTSYMLINK;
     return n;
 }
 
