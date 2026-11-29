@@ -126,6 +126,12 @@ pub fn h9_net_send(sfd: c_int) callconv(.c) c_int {
     return if (i == null) 0 else -1;
 }
 
+/// Makes sfd probe-only, as a route probe is, so its sends are refused;
+/// -1 if there's no room to mark it.
+pub fn markProbe(sfd: c_int) c_int {
+    return probemark(sfd, true);
+}
+
 fn h9_net_closed(sfd: c_int) callconv(.c) void {
     if (sfd != -1)
         _ = probemark(sfd, false);
