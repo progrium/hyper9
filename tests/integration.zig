@@ -9036,6 +9036,14 @@ test "IPv4 and IPV6_V6ONLY IPv6 wildcard listeners share a port, or IPv6 is EAFN
     try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "dual_bind" }, "ok dual_bind\n");
 }
 
+// Java's NetworkInterface lists interfaces with SIOCGIFCONF and reads each
+// with SIOCGIFFLAGS and the rest; without them Gradle can't start.
+test "the interface ioctls list loopback, and read its flags, index, and netmask [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "ifconf" }, "ok ifconf\n");
+}
+
 test "netlink lists loopback for getifaddrs, and a listener on 127.0.0.1 reports it [linux-net]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);

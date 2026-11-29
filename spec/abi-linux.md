@@ -123,7 +123,7 @@ getaddrinfo ranks its answers by connecting a UDP socket to each address, which 
 
 A listening socket's bound file `stat`s as `S_IFSOCK`. `sendmsg` and `recvmsg` carry `SCM_RIGHTS`, posting each fd in `#s` and recording the batch against the receiving pipe end, so fds pass between the processes of one machine.
 
-`AF_NETLINK` with `NETLINK_ROUTE` answers the link and address dumps (`RTM_GETLINK`, `RTM_GETADDR`) from the host's interfaces (`src/abi/linux/netlink.zig`), which `getifaddrs` and Go's `net.Interfaces` make. `recvmmsg` and `sendmmsg` loop over the single-message calls, and `IPV6_V6ONLY` is passed to the host socket, so an IPv4 and an IPv6 wildcard listener can share a port.
+`AF_NETLINK` with `NETLINK_ROUTE` answers the link and address dumps (`RTM_GETLINK`, `RTM_GETADDR`) from the host's interfaces (`src/abi/linux/netlink.zig`), which `getifaddrs` and Go's `net.Interfaces` make. The same interfaces answer the interface ioctls on any socket, which Java's `NetworkInterface` makes: `SIOCGIFCONF` lists the IPv4 addresses (with a null buffer, only the length it needs), and `SIOCGIFFLAGS`, `SIOCGIFINDEX`, `SIOCGIFMTU`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`, `SIOCGIFHWADDR` (zeros), and `SIOCGIFNAME` read one interface, by name or index; an unknown name is `ENODEV`. `recvmmsg` and `sendmmsg` loop over the single-message calls, and `IPV6_V6ONLY` is passed to the host socket, so an IPv4 and an IPv6 wildcard listener can share a port.
 
 Readiness is kernel code (`src/kern/linuxnet.zig`): `h9_poll` asks each fd's channel the device switch's `ready` ([spec/kernel.md](kernel.md#readiness-file-interface-part-1)), and when none holds hangs a `watch` on each and sleeps until one fires, the timeout passes, or a signal comes.
 
