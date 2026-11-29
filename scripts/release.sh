@@ -22,7 +22,9 @@
 # hcpu, always built in, is the emulator and there is no h9-emu
 # (design/epoch-0/hcpu.md).
 #
-#   scripts/release.sh [version]    (default: git describe --tags --always)
+#   scripts/release.sh [version]    (default: git describe --tags --always;
+#                                    a leading "v" is dropped, so v0.1.0
+#                                    builds 0.1.0)
 #
 # H9_DIST overrides the .local/dist directory the version's folder goes in.
 #
@@ -41,6 +43,7 @@ H9_TARGETS="aarch64-macos aarch64-linux-musl x86_64-linux-musl aarch64-windows-g
 die() { echo "release: $*" >&2; exit 1; }
 
 version=${1:-$(git describe --tags --always)}
+version=${version#v}
 [ -z "$(git status --porcelain --untracked-files=no)" ] ||
 	die "uncommitted changes; release from a clean checkout"
 

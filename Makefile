@@ -2,10 +2,10 @@
 #
 # A front door for the common tasks; zig build does the work. Run `make`
 # to see the tasks. The variables can be overridden by environment
-# variables or on the command line (e.g. `make dist VERSION=v0.1.0`).
+# variables or on the command line (e.g. `make dist VERSION=0.1.1`).
 #
 NAME		?= h9
-VERSION 	?= v0.1-$(shell git rev-parse --short HEAD)
+VERSION 	?= 0.1.0
 ZIGARGS		?=
 BIN 		?= /usr/local/bin
 DIST_DIR	?= .local/dist
@@ -26,7 +26,7 @@ link: build
 
 ## Build h9 into zig-out/bin (signed on macOS)
 build:
-	zig build -Dversion=$(VERSION) $(ZIGARGS)
+	zig build $(ZIGARGS)
 .PHONY: build
 
 ## Fetch the pinned 9front release and other sources
@@ -51,7 +51,7 @@ design-check:
 
 ## Build the web host into zig-out/web
 web:
-	zig build web -Dversion=$(VERSION) $(ZIGARGS)
+	zig build web $(ZIGARGS)
 .PHONY: web
 
 ## Build the release archives and SHA256SUMS into .local/dist/VERSION (on macOS)
