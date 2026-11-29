@@ -3931,6 +3931,7 @@ fn ioctl(p: *Process, fd: i32, req: u32, arg: u64) Err!i64 {
         else => {},
     }
     _ = kc.fdInfo(fd) catch return -E.BADF;
+    if (req >= SIOCGIFNAME and req <= SIOCGIFINDEX and (sockOf(p, fd) != null or unixOf(p, fd) != null)) return ifIoctl(p, req, arg);
     if (kc.ptyGet(fd)) |st| return ptyIoctl(p, fd, st, req, arg);
     if (!isConsole(fd) or !p.console_tty) return -E.NOTTY;
     const con = &console_term;
@@ -3984,6 +3985,111 @@ fn ioctl(p: *Process, fd: i32, req: u32, arg: u64) Err!i64 {
         },
         else => return -E.NOTTY,
     }
+}
+
+// The interface ioctls on a socket (linux/sockios.h), which Java's
+// NetworkInterface makes: SIOCGIFCONF lists the IPv4 addresses, and the
+// rest read one interface, by the name in a struct ifreq (a 16-byte name,
+// then a 24-byte union, 40 bytes in all).
+const SIOCGIFNAME = 0x8910;
+const SIOCGIFCONF = 0x8912;
+const SIOCGIFFLAGS = 0x8913;
+const SIOCGIFADDR = 0x8915;
+const SIOCGIFBRDADDR = 0x8919;
+const SIOCGIFNETMASK = 0x891b;
+const SIOCGIFMTU = 0x8921;
+const SIOCGIFHWADDR = 0x8927;
+const SIOCGIFINDEX = 0x8933;
+const IFREQ = 40;
+
+fn ifIoctl(p: *Process, req: u32, arg: u64) Err!i64 {
+    var ab: [32]netlink.Addr = undefined;
+    var lb: [2]netlink.Addr = undefined;
+    const addrs = ifAddrs(&ab, &lb);
+    if (req == SIOCGIFCONF) {
+        // struct ifconf: int ifc_len, then (at 8) the buffer, or null to
+        // ask how much room the list needs.
+        var hdr: [16]u8 = undefined;
+        try p.readMem(arg, &hdr);
+        const room: usize = @intCast(@max(0, std.mem.readInt(i32, hdr[0..4], .little)));
+        const buf = std.mem.readInt(u64, hdr[8..16], .little);
+        var n: usize = 0;
+        for (addrs) |a| {
+            if (!netlink.isV4(&a.ip)) continue;
+            if (buf != 0) {
+                if ((n + 1) * IFREQ > room) break;
+                var r: [IFREQ]u8 = @splat(0);
+                ifrName(&r, a.name);
+                sockaddrIn(r[16..32], a.ip[12..16].*);
+                try p.writeMem(buf + n * IFREQ, &r);
+            }
+            n += 1;
+        }
+        try p.writeU32(arg, @intCast(n * IFREQ));
+        return 0;
+    }
+    var r: [IFREQ]u8 = undefined;
+    try p.readMem(arg, &r);
+    if (req == SIOCGIFNAME) {
+        // By index, at 16.
+        const want = std.mem.readInt(i32, r[16..20], .little);
+        for (addrs) |a| if (a.index == want) {
+            ifrName(&r, a.name);
+            try p.writeMem(arg, r[0..16]);
+            return 0;
+        };
+        return -E.NODEV;
+    }
+    const name = std.mem.sliceTo(r[0..16], 0);
+    // The interface's first IPv4 address, or its first if it has none.
+    var found: ?netlink.Addr = null;
+    for (addrs) |a| if (std.mem.eql(u8, a.name, name)) {
+        if (found == null or (!netlink.isV4(&found.?.ip) and netlink.isV4(&a.ip))) found = a;
+    };
+    const a = found orelse return -E.NODEV;
+    const v4 = netlink.isV4(&a.ip);
+    const mask: u32 = if (a.prefix == 0) 0 else ~@as(u32, 0) << @intCast(32 - @min(a.prefix, 32));
+    const ip = std.mem.readInt(u32, a.ip[12..16], .big);
+    var u: [24]u8 = @splat(0);
+    switch (req) {
+        SIOCGIFFLAGS => {
+            var f: u16 = 0;
+            if (a.up) f |= 0x1 | 0x40; // IFF_UP, IFF_RUNNING
+            f |= if (a.loopback) 0x8 else 0x2 | 0x1000; // IFF_LOOPBACK, or IFF_BROADCAST and IFF_MULTICAST
+            std.mem.writeInt(u16, u[0..2], f, .little);
+        },
+        SIOCGIFINDEX => std.mem.writeInt(i32, u[0..4], @intCast(a.index), .little),
+        SIOCGIFMTU => std.mem.writeInt(i32, u[0..4], @intCast(a.mtu), .little),
+        SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFBRDADDR => {
+            if (!v4) return -E.ADDRNOTAVAIL;
+            if (req == SIOCGIFBRDADDR and a.loopback) return -E.ADDRNOTAVAIL;
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, switch (req) {
+                SIOCGIFADDR => ip,
+                SIOCGIFNETMASK => mask,
+                else => ip | ~mask,
+            }, .big);
+            sockaddrIn(u[0..16], b);
+        },
+        SIOCGIFHWADDR => {
+            // No hardware address: zeros, as a tunnel's.
+            std.mem.writeInt(u16, u[0..2], if (a.loopback) 772 else 1, .little); // ARPHRD_LOOPBACK, ARPHRD_ETHER
+        },
+        else => return -E.INVAL,
+    }
+    try p.writeMem(arg + 16, &u);
+    return 0;
+}
+
+fn ifrName(r: *[IFREQ]u8, name: []const u8) void {
+    @memset(r[0..16], 0);
+    @memcpy(r[0..@min(name.len, 15)], name[0..@min(name.len, 15)]);
+}
+
+fn sockaddrIn(dst: []u8, ip: [4]u8) void {
+    @memset(dst[0..16], 0);
+    std.mem.writeInt(u16, dst[0..2], 2, .little); // AF_INET
+    @memcpy(dst[4..8], &ip);
 }
 
 /// The console's termios and foreground group. One machine's console at a
@@ -6805,13 +6911,12 @@ fn netlinkSocket(p: *Process, type_in: u32, protocol: u32) i64 {
     return fd;
 }
 
-fn netlinkSend(p: *Process, fd: i32, req: []const u8) Err!i64 {
+/// The interface addresses a machine's programs see: the host's where the
+/// machine has a network (#I isn't masked) and the host lists them;
+/// loopback otherwise. `ab` and `lb` hold them.
+fn ifAddrs(ab: *[32]netlink.Addr, lb: *[2]netlink.Addr) []const netlink.Addr {
     var hb: [32]kc.IfAddr = undefined;
-    var ab: [32]netlink.Addr = undefined;
-    var lb: [2]netlink.Addr = undefined;
-    // The host's interfaces where the machine has a network (#I isn't
-    // masked) and the host lists them; loopback otherwise.
-    var addrs: []const netlink.Addr = netlink.loopback(kc.hostHasV6(), &lb);
+    var addrs: []const netlink.Addr = netlink.loopback(kc.hostHasV6(), lb);
     if (kern.open("#I", kern.OREAD)) |ip| {
         kern.close(ip) catch {};
         const host = kc.hostIfAddrs(&hb);
@@ -6828,6 +6933,13 @@ fn netlinkSend(p: *Process, fd: i32, req: []const u8) Err!i64 {
         };
         if (host.len > 0) addrs = ab[0..host.len];
     } else |_| {}
+    return addrs;
+}
+
+fn netlinkSend(p: *Process, fd: i32, req: []const u8) Err!i64 {
+    var ab: [32]netlink.Addr = undefined;
+    var lb: [2]netlink.Addr = undefined;
+    const addrs = ifAddrs(&ab, &lb);
     var out: std.ArrayList([]u8) = .empty;
     defer {
         for (out.items) |m| p.gpa.free(m);

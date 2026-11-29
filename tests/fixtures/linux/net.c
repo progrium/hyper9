@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <net/if.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <sys/epoll.h>
@@ -1403,6 +1404,34 @@ static void ifaddrs(void) {
 	printf("ok ifaddrs\n");
 }
 
+/* The interface ioctls Java's NetworkInterface makes on a socket:
+ * SIOCGIFCONF's length alone, then its list, which has lo at 127.0.0.1,
+ * and lo's flags, index, and netmask by name. */
+static void ifconf(void) {
+	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	struct ifconf c = {0};
+	CHECK("ifconf", s >= 0 && ioctl(s, SIOCGIFCONF, &c) == 0 && c.ifc_len >= (int)sizeof(struct ifreq));
+	struct ifreq rs[32];
+	c.ifc_len = sizeof rs;
+	c.ifc_req = rs;
+	CHECK("ifconf", ioctl(s, SIOCGIFCONF, &c) == 0);
+	int lo = 0;
+	for (int i = 0; i < c.ifc_len / (int)sizeof(struct ifreq); i++)
+		if (!strcmp(rs[i].ifr_name, "lo") && ((struct sockaddr_in *)&rs[i].ifr_addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+			lo = 1;
+	CHECK("ifconf", lo);
+	struct ifreq r = {0};
+	strcpy(r.ifr_name, "lo");
+	CHECK("ifconf", ioctl(s, SIOCGIFFLAGS, &r) == 0 && (r.ifr_flags & IFF_LOOPBACK) && (r.ifr_flags & IFF_UP));
+	CHECK("ifconf", ioctl(s, SIOCGIFINDEX, &r) == 0 && r.ifr_ifindex > 0);
+	CHECK("ifconf", ioctl(s, SIOCGIFNETMASK, &r) == 0 && ((struct sockaddr_in *)&r.ifr_netmask)->sin_addr.s_addr == htonl(0xff000000));
+	strcpy(r.ifr_name, "nonesuch0");
+	errno = 0;
+	CHECK("ifconf", ioctl(s, SIOCGIFFLAGS, &r) == -1 && errno == ENODEV);
+	close(s);
+	printf("ok ifconf\n");
+}
+
 /* GLib sizes a netlink read with MSG_PEEK|MSG_TRUNC first: the peek
  * returns the full length and leaves the message for the real read. */
 static void netlink_peek(void) {
@@ -1460,6 +1489,7 @@ int main(int argc, char **argv) {
 		if (!strcmp(n, "conv_cap")) conv_cap();
 		if (!strcmp(n, "disabled")) disabled();
 		if (!strcmp(n, "ifaddrs")) ifaddrs();
+		if (!strcmp(n, "ifconf")) ifconf();
 		if (!strcmp(n, "netlink_peek")) netlink_peek();
 		if (!strcmp(n, "udp_twice") && i + 1 < argc) udp_twice(atoi(argv[++i]));
 		if (!strcmp(n, "udp_probe") && i + 2 < argc) { udp_probe(argv[i + 1], argv[i + 2]); i += 2; }
