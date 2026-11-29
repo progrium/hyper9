@@ -141,7 +141,7 @@ fn released(p: *mm.Pages) void {
     // Another Mm still owes a call (mm.Pages.pending), so the last one
     // frees them; or a mapping took them meanwhile.
     const owed = p.pending.fetchSub(1, .acq_rel) != 1;
-    if (owed or p.refs.load(.acquire) != 1) {
+    if (owed or !mm.lastRelease(p)) {
         mutex.unlock();
         return;
     }

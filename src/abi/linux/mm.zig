@@ -13,6 +13,7 @@ pub const Mm = kmm.Mm;
 pub const Vma = kmm.Vma;
 pub const Src = kmm.Src;
 pub const Pages = kmm.Pages;
+pub const lastRelease = kmm.lastRelease;
 pub const Shared = kmm.Shared;
 pub const Prot = kmm.Prot;
 pub const Kind = kmm.Kind;
