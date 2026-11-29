@@ -448,24 +448,25 @@ pub const hwcap_arm64_sha2: u64 = 1 << 6;
 pub const hwcap_arm64_crc32: u64 = 1 << 7;
 pub const hwcap_arm64_atomics: u64 = 1 << 8;
 
+// usize, as wasm32 has no 64-bit atomics.
+var quota_serial: std.atomic.Value(usize) = .init(0);
+
+/// A serial for a new Quota, never 0 and never handed out twice.
+pub fn newSerial() usize {
+    return quota_serial.fetchAdd(1, .monotonic) + 1;
+}
+
 /// A machine's share of an engine's guest memory
 /// (design/child-machines.md): the bytes of pages it may hold from
 /// `allocPages` at once. Machines that share an engine each have one: a
 /// root machine's is its `--memory`, and a child's is reserved from its
 /// parent's when it starts, and given back when it ends.
-var quota_serial: std.atomic.Value(u64) = .init(0);
-
-/// A serial for a new Quota, never 0 and never handed out twice.
-pub fn newSerial() u64 {
-    return quota_serial.fetchAdd(1, .monotonic) + 1;
-}
-
 pub const Quota = struct {
     limit: u64,
     /// The machine's identity for the Linux layer's per-engine tables
     /// (`Engine.id`): unique for the life of the process, as the
     /// Quota's address isn't once its machine is freed (`newSerial`).
-    serial: u64 = 0,
+    serial: usize = 0,
     // Under a lock, since wasm32 has no 64-bit atomics.
     used: u64 = 0,
     mutex: std.atomic.Mutex = .unlocked,
@@ -523,7 +524,7 @@ pub const Engine = struct {
         // can be made where a freed one's was, and then it would find
         // the freed machine's shared pages, which are in another
         // engine's memory.
-        if (b.quota) |q| if (q.serial != 0) return @truncate(q.serial);
+        if (b.quota) |q| if (q.serial != 0) return q.serial;
         if (b.quota) |q| return @intFromPtr(q);
         return switch (b.impl) {
             inline else => |p| @intFromPtr(p),
