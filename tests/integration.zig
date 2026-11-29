@@ -9106,6 +9106,14 @@ test "two sendtos to one peer from a socket bound to port 0, under --net outboun
     try std.testing.expectEqualStrings("B", try recv(&sock, &buf, timeout));
 }
 
+// glibc's getaddrinfo probes routes at port 0 when it's given no service,
+// which macOS and Windows refuse on the host (design/linux-dns.md, Updates).
+test "a UDP connect to port 0 connects, and can't send [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "udp_port0" }, "ok udp_port0\n");
+}
+
 test "more than 30 TCP connections at once [linux-net]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);

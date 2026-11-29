@@ -45,6 +45,9 @@ const S_UDP: c_int = 1;
 // src/host/hostsock.h's H9nopt: a conversation's socket options.
 const Nopt = 9;
 
+// The port a UDP connect to port 0 is made to on the host: discard's.
+const discard_port: c_ushort = 9;
+
 // netcheck.h's operations.
 const H9_NETCONNECT: c_int = 0;
 const H9_NETANNOUNCE: c_int = 1;
@@ -562,7 +565,21 @@ fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int 
                     else => return port.kerror("bad args to connect"),
                 }
                 try mksocket(cv, &cv.raddr);
-                try dev.raising(&so_connect, .{ cv.sfd, &cv.raddr, cv.rport });
+                // getaddrinfo, musl's and glibc's, ranks its answers by
+                // connecting a UDP socket to each and reading its source
+                // address (design/linux-dns.md, Updates), and an answer
+                // whose connect fails goes last. Without a service its
+                // probes are to port 0, which Linux connects but macOS and
+                // Windows refuse (EADDRNOTAVAIL): every answer then looked
+                // unreachable and stayed in the DNS answer's order, IPv6
+                // first, on a host with no IPv6 route. So such a connect
+                // is made to the discard port, which sends nothing either,
+                // and the conversation is probe-only, so a send fails
+                // where Linux would send a datagram to port 0, which no
+                // service listens on. Its remote is still port 0.
+                const port0 = cv.p.stype == S_UDP and cv.rport == 0;
+                try dev.raising(&so_connect, .{ cv.sfd, &cv.raddr, if (port0) discard_port else cv.rport });
+                if (port0 and kern.netcheck.markProbe(cv.sfd) < 0) return port.kerror("too many route probes");
                 try setladdr(cv);
                 cv.state = "Established";
                 return n;

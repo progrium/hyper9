@@ -1083,6 +1083,23 @@ static void udp_probe(const char *name, const char *port) {
 	printf("ok udp_probe\n");
 }
 
+/* A UDP connect to port 0, which glibc's getaddrinfo makes to rank its
+ * answers when it's given no service (musl's probes are to port 65535):
+ * it connects, as on Linux, though macOS and Windows refuse it on the
+ * host, getsockname gives the source address, and getpeername port 0.
+ * A send on it fails, where Linux would send to port 0. */
+static void udp_port0(void) {
+	struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}, l, r;
+	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	socklen_t n = sizeof l, m = sizeof r;
+	CHECK("udp_port0", s >= 0 && connect(s, (void *)&a, sizeof a) == 0);
+	CHECK("udp_port0", getsockname(s, (void *)&l, &n) == 0 && l.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+	CHECK("udp_port0", getpeername(s, (void *)&r, &m) == 0 && r.sin_port == 0);
+	CHECK("udp_port0", send(s, "probe", 5, MSG_NOSIGNAL) == -1);
+	close(s);
+	printf("ok udp_port0\n");
+}
+
 /* A UDP connect to ADDR!PORT, an address no lookup recorded, is refused. */
 static void udp_refused(const char *addr, int port) {
 	struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
@@ -1494,6 +1511,7 @@ int main(int argc, char **argv) {
 		if (!strcmp(n, "udp_twice") && i + 1 < argc) udp_twice(atoi(argv[++i]));
 		if (!strcmp(n, "udp_probe") && i + 2 < argc) { udp_probe(argv[i + 1], argv[i + 2]); i += 2; }
 		if (!strcmp(n, "udp_refused") && i + 2 < argc) { udp_refused(argv[i + 1], atoi(argv[i + 2])); i += 2; }
+		if (!strcmp(n, "udp_port0")) udp_port0();
 	}
 	return failed;
 }
