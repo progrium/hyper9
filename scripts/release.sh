@@ -121,6 +121,6 @@ for t in x86_64-linux-gnu aarch64-linux-gnu aarch64-macos x86_64-windows-gnu; do
 done
 
 rm -rf "$work"
-(cd "$out" && shasum -a 256 h9-* libh9-* >SHA256SUMS)
+(cd "$out" && shasum -a 256 h9-* h9ns-* libh9-* >SHA256SUMS)
 echo "release: $out"
 ls -1 "$out"
