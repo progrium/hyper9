@@ -7627,9 +7627,10 @@ test "a dangling link renames in place, as apk puts each link it unpacks [linux-
     const up =
         \\set -e
         \\cd /srv; mkdir -p usr/lib; ln -s usr/lib lib; ln -s usr/lib .n; mv -T .n lib; readlink lib
-        \\ln -s gone .d; mv .d d; readlink d; echo x > f; echo y > .f; mv .f f; cat f; echo up
+        \\ln -s gone .d; mv .d d; readlink d; echo x > f; echo y > .f; mv .f f; cat f
+        \\mkdir -p t/x/go inst; echo hi > t/x/go/f; mv t/x/go inst/1.25; cat inst/1.25/f; echo up
     ;
-    try linkCase(&le, &s, &.{ "--dir", try dirArg(&ub, &s, "up", "#L/srv:up") }, up, "usr/lib\ngone\ny\nup\n");
+    try linkCase(&le, &s, &.{ "--dir", try dirArg(&ub, &s, "up", "#L/srv:up") }, up, "usr/lib\ngone\ny\nhi\nup\n");
 }
 
 /// Runs the symlink fixture's case `name` in the machine's /tmp, in the

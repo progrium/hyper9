@@ -755,13 +755,20 @@ fn removeown(path: [*:0]const WCHAR) Error!void {
 /// the process's current directory and would move the file there. An
 /// existing name isn't replaced, as MoveFile didn't.
 fn renameown(path: [*:0]const WCHAR, name: []const WCHAR) Error!void {
+    return renameinto(path, null, name);
+}
+
+/// renameown, into the directory `root` (a handle to it, opened beneath
+/// the machine's directory) when it isn't null: FileRenameInformation
+/// with a RootDirectory moves the entry there under the bare name.
+fn renameinto(path: [*:0]const WCHAR, root: ?HANDLE, name: []const WCHAR) Error!void {
     for (name) |ch| if (ch == '\\' or ch == '/' or ch == ':') return port.kerror(&port.Ebadchar);
     if (name.len == 0 or name.len > MAX_PATH) return port.kerror(&port.Ebadstat);
     const h = try openown(path);
     defer _ = w.CloseHandle(h);
     // FILE_RENAME_INFO: ReplaceIfExists (padded), RootDirectory, FileNameLength, FileName.
     const Info = extern struct { replace: w.DWORD, root: ?HANDLE, len: w.DWORD, name: [MAX_PATH + 1]WCHAR };
-    var info: Info = .{ .replace = 0, .root = null, .len = @intCast(name.len * 2), .name = undefined };
+    var info: Info = .{ .replace = 0, .root = root, .len = @intCast(name.len * 2), .name = undefined };
     @memcpy(info.name[0..name.len], name);
     info.name[name.len] = 0;
     var iosb: w.IO_STATUS_BLOCK = undefined;
@@ -1229,9 +1236,10 @@ pub fn syncall() Error!void {}
 /// before a wstat, which refuses a name that's there: apk renaming the
 /// lib -> usr/lib link it unpacks over the one roots.sh made in h9x's up
 /// layer failed with "File exists". The old name goes first, then the
-/// rename, so it isn't atomic. Within one directory only (across
-/// directories renameat stays EXDEV here for now), and a directory at
-/// name is left to the caller: false for both.
+/// rename, so it isn't atomic. Across directories the entry moves into
+/// dir's own handle (mise renames each tool it unpacks out of a
+/// temporary directory). A directory at name is left to the caller
+/// (false).
 fn fsrename(ch: *Chan, dir: *Chan, name: [*:0]const u8) Error!bool {
     const uif = uifOf(ch);
     const duif = uifOf(dir);
@@ -1243,7 +1251,7 @@ fn fsrename(ch: *Chan, dir: *Chan, name: [*:0]const u8) Error!bool {
     defer if (!kept) free(newpath);
     const np = wspan(newpath);
     const nslash = std.mem.lastIndexOfScalar(WCHAR, np, '\\') orelse return false;
-    if (!std.mem.eql(WCHAR, own[0..oslash], np[0..nslash])) return false;
+    const across = !std.mem.eql(WCHAR, own[0..oslash], np[0..nslash]);
     if (wcseq(ownpath(uif), newpath)) return true;
     var wfd: FindData = undefined;
     const exists = findone(newpath, &wfd);
@@ -1254,7 +1262,14 @@ fn fsrename(ch: *Chan, dir: *Chan, name: [*:0]const u8) Error!bool {
         try verdict(h9_fs_checknamew(newpath, Remove));
         try removeown(newpath);
     }
-    try renameown(ownpath(uif), np[nslash + 1 ..]);
+    if (across) {
+        if (pathtype(duif.path) != .file) return false;
+        const dh = h9_fs_createfile(duif.path, w.FILE_LIST_DIRECTORY | w.FILE_ADD_FILE | w.FILE_ADD_SUBDIRECTORY | w.FILE_TRAVERSE | w.SYNCHRONIZE, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, w.FILE_FLAG_BACKUP_SEMANTICS, null);
+        if (dh == invalid) return w.oserr();
+        defer _ = w.CloseHandle(dh);
+        try allowhandle(dh, Create);
+        try renameinto(ownpath(uif), dh, np[nslash + 1 ..]);
+    } else try renameown(ownpath(uif), np[nslash + 1 ..]);
     const link = ch.qid.type & fs.QTSYMLINK != 0;
     if (uif.lpath) |lp| {
         free(lp);
