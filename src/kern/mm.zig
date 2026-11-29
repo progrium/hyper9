@@ -191,6 +191,19 @@ pub const Pages = struct {
     pending: std.atomic.Value(u32) = .init(0),
 };
 
+/// For a table's `release`, under the table's lock, after it took its
+/// own call off `pending` and found no other owed: whether only the
+/// table holds `p` now, so the call may free it. Each Mm owes its call
+/// (`pending`) before it drops its reference, but it doesn't take the
+/// table's lock to do either, so one can drop its reference between the
+/// caller's check of `pending` and its read of `refs`: then `refs` reads
+/// 1, and both calls would free the pages. `pending` is read again after
+/// `refs` to see it: that Mm's own call frees them.
+pub fn lastRelease(p: *Pages) bool {
+    if (p.refs.load(.acquire) != 1) return false;
+    return p.pending.load(.acquire) == 0;
+}
+
 /// Shared file pages standing in for part of a chunk's own (`insertFile`):
 /// a shared file mapping at any page, or a copy-on-write private one,
 /// beside private pages in the same chunk. A chunk with overlays is

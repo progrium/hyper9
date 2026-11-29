@@ -135,7 +135,7 @@ fn released(p: *mm.Pages) void {
     // Another Mm still owes a call (mm.Pages.pending), so the last one
     // frees them; or a mapping took them meanwhile.
     const owed = p.pending.fetchSub(1, .acq_rel) != 1;
-    if (owed or p.refs.load(.acquire) != 1) {
+    if (owed or !mm.lastRelease(p)) {
         mutex.unlock();
         return;
     }
@@ -164,6 +164,34 @@ pub fn changed(file: locks.Key) void {
         _ = table.remove(e.key);
         _ = live.fetchSub(1, .monotonic);
         e.gone = true;
+    }
+}
+
+/// Drops `eng`'s entries, as its machine goes, so no later machine
+/// finds pages in its engine's memory. Its processes are gone, so an
+/// entry only the table holds is freed now; one still held anywhere is
+/// only taken out, and goes with its last mapping.
+pub fn forget(eng: engine.Engine) void {
+    if (live.load(.monotonic) == 0) return;
+    const id = engineId(eng);
+    var free_now: std.ArrayList(*Entry) = .empty;
+    defer free_now.deinit(gpa);
+    lock();
+    while (true) {
+        var it = table.valueIterator();
+        const e = while (it.next()) |ep| {
+            if (ep.*.key.engine == id) break ep.*;
+        } else break;
+        _ = table.remove(e.key);
+        _ = live.fetchSub(1, .monotonic);
+        e.gone = true;
+        if (e.pages.refs.load(.acquire) == 1 and e.pages.pending.load(.acquire) == 0) free_now.append(gpa, e) catch {};
+    }
+    mutex.unlock();
+    for (free_now.items) |e| {
+        e.engine.freePages(e.pages.mem);
+        gpa.destroy(e.pages);
+        gpa.destroy(e);
     }
 }
 

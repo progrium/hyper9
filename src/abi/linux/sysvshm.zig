@@ -132,13 +132,44 @@ pub fn find(eng: engine.Engine, id: i32) ?*Seg {
 /// Called with the lock held; returns with it released.
 pub fn remove(s: *Seg) void {
     s.removed = true;
-    if (s.nattch() == 0 and !owed(s)) {
+    // Every chunk's references before calls owed, as in `released`.
+    const attached = for (s.pages) |q| {
+        if (q.refs.load(.acquire) != 1) break true;
+    } else owed(s);
+    if (!attached) {
         _ = table.remove(s.id);
         unlock();
         free(s);
         return;
     }
     unlock();
+}
+
+/// Drops `eng`'s segments, as its machine goes: a segment outlives
+/// the processes that made it (PostgreSQL leaves one for the next
+/// postmaster), but not its machine, whose engine holds its pages. One
+/// still attached somewhere is only taken out of the table; the last
+/// detach frees it.
+pub fn forget(eng: engine.Engine) void {
+    const id = engineId(eng);
+    var gone: std.ArrayList(*Seg) = .empty;
+    defer gone.deinit(gpa);
+    lock();
+    while (true) {
+        var it = table.valueIterator();
+        const s = while (it.next()) |sp| {
+            if (engineId(sp.*.engine) == id) break sp.*;
+        } else break;
+        _ = table.remove(s.id);
+        s.removed = true;
+        // References before calls owed, as in `released`.
+        const attached = for (s.pages) |q| {
+            if (q.refs.load(.acquire) != 1) break true;
+        } else owed(s);
+        if (!attached) gone.append(gpa, s) catch {};
+    }
+    unlock();
+    for (gone.items) |s| free(s);
 }
 
 fn free(s: *Seg) void {
@@ -179,6 +210,12 @@ fn released(p: *mm.Pages) void {
         unlock();
         return;
     };
+    // A detach that dropped its reference after `owed` looked still
+    // owes its call, which frees the segment (`mm.lastRelease`).
+    if (owed(s)) {
+        unlock();
+        return;
+    }
     _ = table.remove(s.id);
     unlock();
     free(s);
