@@ -601,10 +601,11 @@ const Dir = enum { read, write };
 /// One kernel call per pread or pwrite, as on 9front: splitting a call
 /// would end directory reads early and break message boundaries on pipes
 /// and ctl files. A buffer that isn't contiguous on the host goes through
-/// a bounce buffer; only calls over `gm.max_chunk` are split. Zero-length
-/// calls reach the kernel too: a zero-length write to a pipe is a message.
+/// a bounce buffer; only calls over `gm.max_chunk` are split, and calls
+/// over `bounce_max` that need the bounce buffer. Zero-length calls reach
+/// the kernel too: a zero-length write to a pipe is a message.
 fn io(p: *Process, fd: u31, buf: u64, len: u32, off: i64, comptime dir: Dir) gm.Error!Outcome {
-    if (len > gm.max_chunk) return ioSplit(p, fd, buf, len, off, dir);
+    if (len > gm.max_chunk) return ioSplit(p, fd, buf, len, off, dir, gm.max_chunk);
     if (len == 0) return ok((switch (dir) {
         .read => kern.pread(fd, &.{}, off),
         .write => kern.pwrite(fd, &.{}, off),
@@ -624,6 +625,12 @@ fn io(p: *Process, fd: u31, buf: u64, len: u32, off: i64, comptime dir: Dir) gm.
         if (dir == .read) p.as.hostWrote(s[0..n]);
         return ok(n);
     }
+    // The bounce buffer is the host's, which --memory doesn't count, so a
+    // longer call goes in pieces of at most `bounce_max` (#384). That
+    // splits no message: 9front's queues hold writes in blocks of at most
+    // 64 KB, and a pipe's read takes one block, so it comes up short and
+    // ends the call, and a directory read of fewer entries is a read.
+    if (len > bounce_max) return ioSplit(p, fd, buf, len, off, dir, bounce_max);
     const tmp = std.heap.page_allocator.alloc(u8, len) catch {
         kern.setErrstr("no memory");
         return fail;
@@ -644,12 +651,16 @@ fn io(p: *Process, fd: u31, buf: u64, len: u32, off: i64, comptime dir: Dir) gm.
     }
 }
 
-fn ioSplit(p: *Process, fd: u31, buf: u64, len: u32, off: i64, comptime dir: Dir) gm.Error!Outcome {
+/// The most a read or write takes through a host bounce buffer at a time
+/// (`io`).
+const bounce_max = 1 << 20;
+
+fn ioSplit(p: *Process, fd: u31, buf: u64, len: u32, off: i64, comptime dir: Dir, max: usize) gm.Error!Outcome {
     try p.space.touch(buf, len, dir == .read);
     var done: u64 = 0;
     var o = off;
     while (done < len) {
-        const n: u32 = @intCast(@min(len - done, gm.max_chunk));
+        const n: u32 = @intCast(@min(len - done, max));
         const r = try io(p, fd, buf + done, n, o, dir);
         const got: i64 = @bitCast(r.ret);
         if (got < 0) return if (done == 0) fail else ok(done);

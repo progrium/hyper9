@@ -35,6 +35,9 @@
  *             reads an older value, as when another thread's fault
  *             copied the chunk and this one's vCPU still loaded from the
  *             old pages, through a TLB entry not yet shot down
+ *   bigio     a write and a read of 3 MB through buffers that a fork
+ *             left in separate copies, which h9 copies through a host
+ *             buffer, to a file and a pipe: each moves every byte (#384)
  *   hold      (for txtbsy) says "r" on stdout and waits for stdin's end
  */
 #define _GNU_SOURCE
@@ -501,6 +504,63 @@ static void holes(void) {
 
 /* A private file mapping read first (so its chunks are the page
  * cache's, pagecache.zig) and then written: the write stays its own. */
+/* After fork, the child's writes give each chunk of a buffer its own
+ * copy, so a read or write of it isn't one host slice and goes through a
+ * bounce buffer, which h9 takes in pieces of at most 1 MiB (#384). */
+static unsigned char pat(size_t i) { return (unsigned char)(i * 7 + i / 4093); }
+
+static void bigio(void) {
+	const size_t n = 3 * MB + 4097;
+	unsigned char *b = mmap(NULL, 2 * n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK("bigio", b != MAP_FAILED);
+	unsigned char *src = b + 1, *dst = b + n + 1;
+	for (size_t i = 0; i < n - 1; i++)
+		src[i] = pat(i);
+	memset(dst, 0, n - 1);
+	char path[] = "/tmp/bigio.XXXXXX";
+	int fd = mkstemp(path);
+	CHECK("bigio", fd >= 0);
+	unlink(path);
+	int pp[2];
+	CHECK("bigio", pipe(pp) == 0);
+	pid_t c = fork();
+	CHECK("bigio", c >= 0);
+	if (c == 0) {
+		close(pp[0]);
+		/* A byte written in each page copies its chunk. */
+		for (size_t i = 0; i < n - 1; i += 4096)
+			src[i] = pat(i);
+		CCHECK("bigio", write(fd, src, n - 1) == (ssize_t)(n - 1));
+		CCHECK("bigio", pread(fd, dst, n - 1, 0) == (ssize_t)(n - 1));
+		CCHECK("bigio", memcmp(src, dst, n - 1) == 0);
+		size_t w = 0;
+		while (w < n - 1) {
+			ssize_t k = write(pp[1], src + w, n - 1 - w);
+			CCHECK("bigio", k > 0);
+			w += k;
+		}
+		_exit(0);
+	}
+	close(pp[1]);
+	/* The parent's reads into its own copy, which the fork shared. */
+	size_t r = 0;
+	for (;;) {
+		ssize_t k = read(pp[0], dst + r, n - 1 - r);
+		CHECK("bigio", k >= 0);
+		if (k == 0)
+			break;
+		r += k;
+	}
+	close(pp[0]);
+	int st = child_status(c);
+	CHECK("bigio", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	CHECK("bigio", r == n - 1);
+	CHECK("bigio", memcmp(src, dst, n - 1) == 0);
+	close(fd);
+	munmap(b, 2 * n);
+	printf("ok bigio\n");
+}
+
 static void privwrite(void) {
 	const size_t n = 4 * (size_t)MB;
 	const char *path = "/tmp/cowfork.priv";
@@ -663,6 +723,8 @@ int main(int argc, char **argv) {
 			racewrite();
 		else if (!strcmp(a, "readback"))
 			readback();
+		else if (!strcmp(a, "bigio"))
+			bigio();
 		else {
 			printf("FAIL %s: no such case\n", a);
 			failed = 1;

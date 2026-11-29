@@ -7253,6 +7253,12 @@ test "after fork, a read() into a buffer, a write from another thread, and a fut
     try cowFork(@src(), &.{ "/mnt/term/cwd/cowfork", "isolate" }, "ok isolate\n");
 }
 
+// #384: a read or write whose buffer isn't one host slice goes through a
+// host buffer, outside --memory, so at most 1 MiB of it at a time.
+test "a 3 MB read and write through a buffer a fork split move every byte [cow-fork]" {
+    try cowFork(@src(), &.{ "--memory", "256m", "/mnt/term/cwd/cowfork", "bigio" }, "ok bigio\n");
+}
+
 test "a write after fork that finds no memory gets SIGKILL, and the machine and the other process go on [cow-fork]" {
     try cowFork(@src(), &.{ "--memory", "256m", "/mnt/term/cwd/cowfork", "oom" }, "ok oom\n");
 }
