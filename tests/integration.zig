@@ -7603,6 +7603,36 @@ test "a dangling link lists and removes [linux-symlinks]" {
     }
 }
 
+test "a dangling link renames in place, as apk puts each link it unpacks [linux-symlinks]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var s: Scratch = undefined;
+    try s.init();
+    defer s.deinit();
+    // On the host, then in the overlay: a link to nothing, and one to a
+    // path only the guest has, each made under a temporary name and
+    // renamed over nothing, then over another link.
+    const script =
+        \\set -e
+        \\rm -f a b; ln -s gone .a; mv .a a; ln -s /etc/alpine-release .b; mv .b b; readlink a; readlink b
+        \\ln -s gone2 .c; mv .c a; readlink a; echo host
+        \\cd /usr/lib; ln -s gone .a; mv .a a; readlink a; echo overlay
+    ;
+    try linkCase(&le, &s, &.{}, script, "gone\n/etc/alpine-release\ngone2\nhost\ngone\noverlay\n");
+    // In a host directory that's an up layer (h9x makes a root this way),
+    // a link renamed over another, as apk puts lib -> usr/lib over the
+    // one roots.sh made.
+    try s.tmp.dir.createDirPath(std.testing.io, "up");
+    var ub: [4096]u8 = undefined;
+    const up =
+        \\set -e
+        \\cd /srv; mkdir -p usr/lib; ln -s usr/lib lib; ln -s usr/lib .n; mv -T .n lib; readlink lib
+        \\ln -s gone .d; mv .d d; readlink d; echo x > f; echo y > .f; mv .f f; cat f
+        \\mkdir -p t/x/go inst; echo hi > t/x/go/f; mv t/x/go inst/1.25; cat inst/1.25/f; echo up
+    ;
+    try linkCase(&le, &s, &.{ "--dir", try dirArg(&ub, &s, "up", "#L/srv:up") }, up, "usr/lib\ngone\ny\nhi\nup\n");
+}
+
 /// Runs the symlink fixture's case `name` in the machine's /tmp, in the
 /// root's overlay, and in a `--writable` host directory. A case that
 /// makes links (`makes_links`) skips the host directory on Windows,

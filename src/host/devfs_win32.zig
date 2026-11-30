@@ -755,13 +755,20 @@ fn removeown(path: [*:0]const WCHAR) Error!void {
 /// the process's current directory and would move the file there. An
 /// existing name isn't replaced, as MoveFile didn't.
 fn renameown(path: [*:0]const WCHAR, name: []const WCHAR) Error!void {
+    return renameinto(path, null, name);
+}
+
+/// renameown, into the directory `root` (a handle to it, opened beneath
+/// the machine's directory) when it isn't null: FileRenameInformation
+/// with a RootDirectory moves the entry there under the bare name.
+fn renameinto(path: [*:0]const WCHAR, root: ?HANDLE, name: []const WCHAR) Error!void {
     for (name) |ch| if (ch == '\\' or ch == '/' or ch == ':') return port.kerror(&port.Ebadchar);
     if (name.len == 0 or name.len > MAX_PATH) return port.kerror(&port.Ebadstat);
     const h = try openown(path);
     defer _ = w.CloseHandle(h);
     // FILE_RENAME_INFO: ReplaceIfExists (padded), RootDirectory, FileNameLength, FileName.
     const Info = extern struct { replace: w.DWORD, root: ?HANDLE, len: w.DWORD, name: [MAX_PATH + 1]WCHAR };
-    var info: Info = .{ .replace = 0, .root = null, .len = @intCast(name.len * 2), .name = undefined };
+    var info: Info = .{ .replace = 0, .root = root, .len = @intCast(name.len * 2), .name = undefined };
     @memcpy(info.name[0..name.len], name);
     info.name[name.len] = 0;
     var iosb: w.IO_STATUS_BLOCK = undefined;
@@ -801,7 +808,12 @@ fn fswstat(ch: *Chan, buf: [*]u8, n: c_int) Error!c_int {
         return n;
     }
     if (pathtype(uif.path) != .file) return port.kerror(&port.Ebadstat);
-    try allow(uif.path, Write);
+    // A link a Linux process's walk stopped at (walklx) is checked and
+    // changed as itself, not by its target, which a dangling link doesn't
+    // have: apk unpacks each link under a temporary name and renames it
+    // into place, often before its target exists. As devfs-posix does.
+    const link = ch.qid.type & fs.QTSYMLINK != 0;
+    if (link) try verdict(h9_fs_checknamew(uif.path, Write)) else try allow(uif.path, Write);
     // Change the length: truncate, ftruncate, and fallocate, which grows
     // a file this way. Upstream ignored it, so the call succeeded with the
     // file unchanged.
@@ -825,7 +837,8 @@ fn fswstat(ch: *Chan, buf: [*]u8, n: c_int) Error!c_int {
             tm = filetime(d.mtime);
             ptm = &tm;
         }
-        const h = h9_fs_createfile(uif.path, w.FILE_WRITE_ATTRIBUTES | w.FILE_READ_ATTRIBUTES, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE, null, w.OPEN_EXISTING, w.FILE_ATTRIBUTE_NORMAL, null);
+        // A link's own times (utimensat's AT_SYMLINK_NOFOLLOW, touch -h).
+        const h = h9_fs_createfile(uif.path, w.FILE_WRITE_ATTRIBUTES | w.FILE_READ_ATTRIBUTES, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE, null, w.OPEN_EXISTING, if (link) w.FILE_FLAG_OPEN_REPARSE_POINT else w.FILE_ATTRIBUTE_NORMAL, null);
         if (h != invalid) {
             defer _ = w.CloseHandle(h);
             // Check the file the handle actually opened, not the path.
@@ -851,7 +864,7 @@ fn fswstat(ch: *Chan, buf: [*]u8, n: c_int) Error!c_int {
         errdefer free(newpath);
         if (!wcseq(ownpath(uif), newpath)) {
             try allow(newpath, Create);
-            try allow(ownpath(uif), Rename);
+            if (link) try verdict(h9_fs_checknamew(ownpath(uif), Rename)) else try allow(ownpath(uif), Rename);
             const np = wspan(newpath);
             const slash = std.mem.lastIndexOfScalar(WCHAR, np, '\\') orelse return port.kerror(&port.Ebadstat);
             try renameown(ownpath(uif), np[slash + 1 ..]);
@@ -866,6 +879,7 @@ fn fswstat(ch: *Chan, buf: [*]u8, n: c_int) Error!c_int {
     }
     // Attributes aren't changed.
     ch.qid = try wfdtoqid(uif.path, null);
+    if (link) ch.qid.type = fs.QTSYMLINK;
     return n;
 }
 
@@ -1216,9 +1230,60 @@ pub fn syncfs(ch: *Chan) Error!void {
 
 pub fn syncall() Error!void {}
 
-/// renameat across directories stays EXDEV here for now.
-fn fsrename(_: *Chan, _: *Chan, _: [*:0]const u8) Error!bool {
-    return false;
+/// Moves ch's own entry (a link itself, not its target) to name in dir,
+/// replacing a file or a link there, as rename(2) does. The kernel's
+/// rename and a union's up layer (overlay.zig's unmovelocked) try this
+/// before a wstat, which refuses a name that's there: apk renaming the
+/// lib -> usr/lib link it unpacks over the one roots.sh made in h9x's up
+/// layer failed with "File exists". The old name goes first, then the
+/// rename, so it isn't atomic. Across directories the entry moves into
+/// dir's own handle (mise renames each tool it unpacks out of a
+/// temporary directory). A directory at name is left to the caller
+/// (false).
+fn fsrename(ch: *Chan, dir: *Chan, name: [*:0]const u8) Error!bool {
+    const uif = uifOf(ch);
+    const duif = uifOf(dir);
+    if (pathtype(ownpath(uif)) != .file) return false;
+    const own = wspan(ownpath(uif));
+    const oslash = std.mem.lastIndexOfScalar(WCHAR, own, '\\') orelse return false;
+    const newpath = catpath(duif.path, name);
+    var kept = false;
+    defer if (!kept) free(newpath);
+    const np = wspan(newpath);
+    const nslash = std.mem.lastIndexOfScalar(WCHAR, np, '\\') orelse return false;
+    const across = !std.mem.eql(WCHAR, own[0..oslash], np[0..nslash]);
+    if (wcseq(ownpath(uif), newpath)) return true;
+    var wfd: FindData = undefined;
+    const exists = findone(newpath, &wfd);
+    if (exists and wfd.dwFileAttributes & w.FILE_ATTRIBUTE_DIRECTORY != 0 and !wfdislink(&wfd)) return false;
+    try verdict(h9_fs_checknamew(newpath, Create));
+    try verdict(h9_fs_checknamew(ownpath(uif), Rename));
+    if (exists) {
+        try verdict(h9_fs_checknamew(newpath, Remove));
+        try removeown(newpath);
+    }
+    if (across) {
+        if (pathtype(duif.path) != .file) return false;
+        const dh = h9_fs_createfile(duif.path, w.FILE_LIST_DIRECTORY | w.FILE_ADD_FILE | w.FILE_ADD_SUBDIRECTORY | w.FILE_TRAVERSE | w.SYNCHRONIZE, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, w.FILE_FLAG_BACKUP_SEMANTICS, null);
+        if (dh == invalid) return w.oserr();
+        defer _ = w.CloseHandle(dh);
+        try allowhandle(dh, Create);
+        try renameinto(ownpath(uif), dh, np[nslash + 1 ..]);
+    } else try renameown(ownpath(uif), np[nslash + 1 ..]);
+    const link = ch.qid.type & fs.QTSYMLINK != 0;
+    if (uif.lpath) |lp| {
+        free(lp);
+        uif.lpath = newpath;
+    } else {
+        free(uif.path);
+        uif.path = newpath;
+    }
+    kept = true;
+    if (uif.lpath == null) {
+        ch.qid = try wfdtoqid(uif.path, null);
+        if (link) ch.qid.type = fs.QTSYMLINK;
+    }
+    return true;
 }
 
 /// A FIFO name in ch's directory, as WSL makes them: an empty file made

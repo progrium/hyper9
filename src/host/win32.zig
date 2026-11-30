@@ -96,6 +96,12 @@ pub const GetFileExInfoStandard: c_int = 0;
 pub const FileDispositionInfo: c_int = 4;
 pub const FileDispositionInfoEx: c_int = 21;
 pub const SYNCHRONIZE: DWORD = 0x00100000;
+/// A directory handle's rights: listing it, and adding a file or a
+/// directory to it (a rename into it), and walking through it.
+pub const FILE_LIST_DIRECTORY: DWORD = 0x0001;
+pub const FILE_ADD_FILE: DWORD = 0x0002;
+pub const FILE_ADD_SUBDIRECTORY: DWORD = 0x0004;
+pub const FILE_TRAVERSE: DWORD = 0x0020;
 
 pub extern "kernel32" fn GetLastError() callconv(.winapi) DWORD;
 pub extern "kernel32" fn SetLastError(err: DWORD) callconv(.winapi) void;
