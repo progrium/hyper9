@@ -380,16 +380,26 @@ static void timerfd_case(void) {
  * shows as a timeout, or, when an unrelated wake rescues it, as a run
  * that takes far longer than the fraction of a second it needs. */
 static int ew_ep;
-static atomic_int ew_seen, ew_sent, ew_lost;
+static atomic_int ew_seen, ew_sent, ew_lost, ew_done;
 enum { ew_n = 5000 };
+
+/* Ends the run for the first reason only: the writer's give-up write
+ * wakes the waiter, whose next wait would otherwise time out and report
+ * a budget overrun as a lost wakeup. */
+static void ew_fail(int why) {
+	int none = 0;
+	atomic_compare_exchange_strong(&ew_lost, &none, why);
+	atomic_store(&ew_seen, ew_n);
+}
 
 static void *ew_waiter(void *a) {
 	(void)a;
 	struct epoll_event out;
 	while (atomic_load(&ew_seen) < ew_n) {
 		int r = epoll_wait(ew_ep, &out, 1, 2000);
-		if (r == 0) { atomic_store(&ew_lost, 1); atomic_store(&ew_seen, ew_n); break; }
-		if (r < 0 && errno != EINTR) { atomic_store(&ew_lost, 2); atomic_store(&ew_seen, ew_n); break; }
+		if (atomic_load(&ew_done)) break;
+		if (r == 0) { ew_fail(1); break; }
+		if (r < 0 && errno != EINTR) { ew_fail(2); break; }
 		if (r > 0) atomic_store(&ew_seen, atomic_load(&ew_sent));
 	}
 	return 0;
@@ -408,7 +418,7 @@ static void eventfd_waker(void) {
 	struct timespec t0;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (int i = 1; i <= ew_n && atomic_load(&ew_lost) == 0; i++) {
-		if (ms_since(&t0) > 20000) { atomic_store(&ew_lost, 3); atomic_store(&ew_seen, ew_n); break; }
+		if (ms_since(&t0) > 20000) { ew_fail(3); break; }
 		atomic_store(&ew_sent, i);
 		/* Vary when the write lands in the waiter's next epoll_wait. */
 		for (volatile int k = rand_r(&seed) % 4000; k > 0; k--)
@@ -416,7 +426,9 @@ static void eventfd_waker(void) {
 		if (write(e, &one, 8) != 8) break;
 		while (atomic_load(&ew_seen) < i) sched_yield();
 	}
-	/* A waiter still in epoll_wait after a give-up takes the next write. */
+	/* A waiter still in epoll_wait after a give-up takes the next write,
+	 * and stops. */
+	atomic_store(&ew_done, 1);
 	write(e, &one, 8);
 	pthread_join(t, 0);
 	close(ew_ep);
