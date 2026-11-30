@@ -993,9 +993,10 @@ pub fn interrupt(p: *Proc) void {
 
 /// Sleeps for `ms` milliseconds, or until the process is interrupted.
 /// sleep(0) yields: on a machine's executors, to a process waiting to
-/// run there, and otherwise to the host's other threads.
+/// run there if there is one (and with none, not at all), and otherwise
+/// to the host's other threads.
 pub fn sleep(ms: i64) Error!void {
-    if (ms <= 0 and executor.yieldToWaiting()) return;
+    if (ms <= 0 and executor.yieldToWaiting() != .not_task) return;
     _ = try check(c.h9_kern_sleep(@intCast(std.math.clamp(ms, std.math.minInt(c_long), std.math.maxInt(c_long)))));
 }
 

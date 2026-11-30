@@ -731,27 +731,44 @@ fn currentTask() ?*Task {
     return @ptrCast(@alignCast(c.h9_sched_task_current()));
 }
 
+/// What `yieldToWaiting` did.
+pub const Yield = enum {
+    /// The caller isn't a task on an executor: it yields its host thread.
+    not_task,
+    /// No task waited, so the caller goes straight on.
+    none_waiting,
+    /// It gave the executor to a waiting task and has been resumed.
+    yielded,
+};
+
 /// Gives the executor up if a task waits to run on it, for a process's
 /// sched_yield (sleep(0)): the caller goes on the machine's queue and
-/// returns once an executor resumes it. True if it yielded. A task that
-/// a process wakes is put next on its executor (`putNext`), where no
-/// other executor takes it, so a process that spins on sched_yield
-/// waiting for it to run would otherwise keep it waiting for the
-/// monitor (`spillNext`, and then the slice): on one host core, for good.
-/// Only the lock-free queues are looked at, since a spinning yield comes
-/// here often.
-pub fn yieldToWaiting() bool {
-    if (comptime !enabled) return false;
-    const e = current() orelse return false;
-    if (currentTask() == null) return false;
+/// returns once an executor resumes it. A task that a process wakes is
+/// put next on its executor (`putNext`), where no other executor takes
+/// it, so a process that spins on sched_yield waiting for it to run
+/// would otherwise keep it waiting for the monitor (`spillNext`, and
+/// then the slice): on one host core, for good. Only the lock-free
+/// queues are looked at, since a spinning yield comes here often.
+///
+/// With nothing waiting, a task goes on without yielding its host
+/// thread, as a Linux sched_yield on a CPU with nothing else to run
+/// returns at once. The host's sched_yield is no stand-in: macOS's
+/// lowers the caller's priority for a quantum (swtch_pri), so on a busy
+/// host the executor's thread stopped for 10 ms at a time, and a thread
+/// spinning on sched_yield for another (tokio's and mio's waker, the
+/// eventfd case) took 10 to 20 ms a round trip instead of 0.2.
+pub fn yieldToWaiting() Yield {
+    if (comptime !enabled) return .not_task;
+    const e = current() orelse return .not_task;
+    if (currentTask() == null) return .not_task;
     if (e.next.load(.acquire) == null and e.q.isEmpty() and e.s.global.isEmpty()) {
         // One woken on another executor, whose thread the host may not
         // run for a while on a busy host, runs here instead.
-        const t = e.s.trySteal(e) orelse return false;
+        const t = e.s.trySteal(e) orelse return .none_waiting;
         e.putNext(t);
     }
     c.h9_sched_yield();
-    return true;
+    return .yielded;
 }
 
 /// The calling task's host CPU time so far, if it's a task: what
