@@ -8,9 +8,9 @@ Every proposal at the top of [design/](README.md), in the order they were writte
 | --- | --- | --- | --- | --- |
 | [host-sandbox](host-sandbox.md) |  | draft |  | Host self-sandboxing |
 | [audio](audio.md) | [#314](../../../issues/314) | proposed |  | Audio (--audio) |
-| [host-cmd](host-cmd.md) |  | draft | stalled on host-cmd (8 days) | Rethinking host commands |
+| [host-cmd](host-cmd.md) |  | draft | stalled on host-cmd (9 days) | Rethinking host commands |
 | [child-machines](child-machines.md) | [#109](../../../issues/109) | implemented |  | Child machines |
-| [wine-draw](wine-draw.md) | [#158](../../../issues/158) | proposed | stalled on wine-draw (8 days) | Wine windows through draw |
+| [wine-draw](wine-draw.md) | [#158](../../../issues/158) | proposed | stalled on wine-draw (9 days) | Wine windows through draw |
 | [baseline-1](baseline-1.md) |  | implemented |  | Baseline 1 (h9 at the end of epoch 0) |
 | [file-interface](file-interface.md) |  | implemented |  | A wider file interface inside the kernel, with 9P2000 as a view |
 | [host-handles](host-handles.md) |  | implemented |  | Host access through handles |
