@@ -3997,8 +3997,9 @@ fn ioctl(p: *Process, fd: i32, req: u32, arg: u64) Err!i64 {
 
 // The interface ioctls on a socket (linux/sockios.h), which Java's
 // NetworkInterface makes: SIOCGIFCONF lists the IPv4 addresses, and the
-// rest read one interface, by the name in a struct ifreq (a 16-byte name,
-// then a 24-byte union, 40 bytes in all).
+// rest read one interface, by the name in a struct ifreq: a 16-byte name,
+// then a union as big as struct ifmap, which holds two longs (24 bytes, 40
+// in all, or 16 and 32 on i386).
 const SIOCGIFNAME = 0x8910;
 const SIOCGIFCONF = 0x8912;
 const SIOCGIFFLAGS = 0x8913;
@@ -4014,30 +4015,32 @@ fn ifIoctl(p: *Process, req: u32, arg: u64) Err!i64 {
     var ab: [32]netlink.Addr = undefined;
     var lb: [2]netlink.Addr = undefined;
     const addrs = ifAddrs(&ab, &lb);
+    // The guest's struct ifreq: 32 bytes on i386, whose ifmap's longs are
+    // 4 bytes each. Reading or writing 40 there runs past the struct.
+    const size: usize = if (p.is32()) 32 else IFREQ;
     if (req == SIOCGIFCONF) {
-        // struct ifconf: int ifc_len, then (at 8) the buffer, or null to
-        // ask how much room the list needs.
-        var hdr: [16]u8 = undefined;
-        try p.readMem(arg, &hdr);
-        const room: usize = @intCast(@max(0, std.mem.readInt(i32, hdr[0..4], .little)));
-        const buf = std.mem.readInt(u64, hdr[8..16], .little);
+        // struct ifconf: int ifc_len, then (aligned to a pointer, at 4 on
+        // i386 and 8 elsewhere) the buffer, or null to ask how much room
+        // the list needs.
+        const room: usize = @intCast(@max(0, @as(i32, @bitCast(try p.readU32(arg)))));
+        const buf = try p.readPtr(arg + p.longSize());
         var n: usize = 0;
         for (addrs) |a| {
             if (!netlink.isV4(&a.ip)) continue;
             if (buf != 0) {
-                if ((n + 1) * IFREQ > room) break;
+                if ((n + 1) * size > room) break;
                 var r: [IFREQ]u8 = @splat(0);
                 ifrName(&r, a.name);
                 sockaddrIn(r[16..32], a.ip[12..16].*);
-                try p.writeMem(buf + n * IFREQ, &r);
+                try p.writeMem(buf + n * size, r[0..size]);
             }
             n += 1;
         }
-        try p.writeU32(arg, @intCast(n * IFREQ));
+        try p.writeU32(arg, @intCast(n * size));
         return 0;
     }
-    var r: [IFREQ]u8 = undefined;
-    try p.readMem(arg, &r);
+    var r: [IFREQ]u8 = @splat(0);
+    try p.readMem(arg, r[0..size]);
     if (req == SIOCGIFNAME) {
         // By index, at 16.
         const want = std.mem.readInt(i32, r[16..20], .little);
@@ -4085,7 +4088,7 @@ fn ifIoctl(p: *Process, req: u32, arg: u64) Err!i64 {
         },
         else => return -E.INVAL,
     }
-    try p.writeMem(arg + 16, &u);
+    try p.writeMem(arg + 16, u[0 .. size - 16]);
     return 0;
 }
 
