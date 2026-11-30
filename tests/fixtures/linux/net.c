@@ -421,6 +421,11 @@ static void eventfd_waker(void) {
 	pthread_join(t, 0);
 	close(ew_ep);
 	close(e);
+	/* Which it was, for a failure: 1, an epoll_wait that timed out on a
+	 * write (a lost wakeup); 2, one that failed; 3, round trips past the
+	 * budget (slow, not lost). */
+	if (atomic_load(&ew_lost))
+		printf("eventfd_waker: ew_lost %d after %d of %d writes, %ld ms\n", atomic_load(&ew_lost), atomic_load(&ew_sent), ew_n, ms_since(&t0));
 	CHECK("eventfd_waker", atomic_load(&ew_lost) == 0 /* 1: timed out, 3: too slow */);
 	printf("ok eventfd_waker\n");
 }
