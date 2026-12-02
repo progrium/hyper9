@@ -9367,6 +9367,17 @@ test "netlink lists loopback for getifaddrs, and a listener on 127.0.0.1 reports
     try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "ifaddrs" }, "ok ifaddrs\n");
 }
 
+// The host's interfaces keep their names: btop reads
+// /sys/class/net/NAME/statistics for each link, and died on an empty one.
+test "netlink names every link, the host's as well as lo [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    const r = try runLinux(&le, false, &.{ "--net=enable", "/bin/sh", "-c", "ip -o link 2>/dev/null | awk -F': ' '{ n++ } $2 == \"\" { bad++ } END { print (n > 0 && !bad) ? \"named\" : \"nameless \" bad }'" });
+    defer r.deinit();
+    errdefer std.debug.print("stdout: {s}\nstderr: {s}\n", .{ r.out, r.err });
+    try std.testing.expectEqualStrings("named\n", r.out);
+}
+
 test "a netlink MSG_PEEK|MSG_TRUNC read sizes the next message and leaves it queued [linux-net]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
