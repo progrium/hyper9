@@ -8,9 +8,9 @@ Every proposal at the top of [design/](README.md), in the order they were writte
 | --- | --- | --- | --- | --- |
 | [host-sandbox](host-sandbox.md) |  | draft |  | Host self-sandboxing |
 | [audio](audio.md) | [#314](../../../issues/314) | proposed |  | Audio (--audio) |
-| [host-cmd](host-cmd.md) |  | draft | stalled on host-cmd (10 days) | Rethinking host commands |
+| [host-cmd](host-cmd.md) |  | draft | stalled: host-cmd not found | Rethinking host commands |
 | [child-machines](child-machines.md) | [#109](../../../issues/109) | implemented |  | Child machines |
-| [wine-draw](wine-draw.md) | [#158](../../../issues/158) | proposed | stalled on wine-draw (10 days) | Wine windows through draw |
+| [wine-draw](wine-draw.md) | [#158](../../../issues/158) | proposed | stalled: wine-draw not found | Wine windows through draw |
 | [baseline-1](baseline-1.md) |  | implemented |  | Baseline 1 (h9 at the end of epoch 0) |
 | [file-interface](file-interface.md) |  | implemented |  | A wider file interface inside the kernel, with 9P2000 as a view |
 | [host-handles](host-handles.md) |  | implemented |  | Host access through handles |
@@ -21,8 +21,8 @@ Every proposal at the top of [design/](README.md), in the order they were writte
 | [virtual-loopback](virtual-loopback.md) | [#315](../../../issues/315) | proposed |  | A loopback network per machine |
 | [file-watch](file-watch.md) | [#316](../../../issues/316) | proposed |  | Watching files for changes, on the host and in the guest |
 | [linux-dns](linux-dns.md) |  | implemented |  | Name patterns for a Linux guest's DNS |
-| [libh9](libh9.md) |  | draft | in progress on claude/project-thread-prxykq | libh9, machines behind a C ABI |
-| [linux-window-tty](linux-window-tty.md) |  | draft |  | Linux terminals in 9front windows |
+| [libh9](libh9.md) |  | draft | stalled: claude/project-thread-prxykq not found | libh9, machines behind a C ABI |
+| [linux-window-tty](linux-window-tty.md) |  | draft | stalled: claude/project-thread-y513dt not found | Linux terminals in 9front windows |
 
 ```mermaid
 flowchart LR
