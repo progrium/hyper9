@@ -6,7 +6,7 @@ created: 2026-11-26
 authors: [progrium]
 depends: [linux-pty, linux-threads]
 areas: [linux, kern]
-branch: []
+branch: [claude/project-thread-y513dt]
 ---
 
 # Proposal: Linux terminals in 9front windows
@@ -132,19 +132,19 @@ The bridge reaches nothing the program couldn't already reach. It opens `cons`, 
 
 Integration cases on the headless screen, tagged `[linux-window-tty]`, with the 9front root and the Alpine root. Each case runs rio with a vt window, or a plain window where it says so, and types through `/dev/kbdin`.
 
-- [ ] `test "isatty is true on a vt window's cons, and tty prints /dev/pts/0 [linux-window-tty]"`
-- [ ] `test "cat and grep in a pipeline leave the window cooked [linux-window-tty]"`
-- [ ] `test "a Linux program in raw mode reads Esc and arrow keys as bytes [linux-window-tty]"`
-- [ ] `test "read -s in ash reads a line without echoing it [linux-window-tty]"`
-- [ ] `test "Ctrl-C in raw mode sends SIGINT to the foreground group [linux-window-tty]"`
-- [ ] `test "stty size follows vt's LINES and COLS, and a resize sends SIGWINCH and not SIGINT [linux-window-tty]"`
-- [ ] `test "a resize seen by two threads of one process is consumed once [linux-window-tty]"`
-- [ ] `test "an interrupt that isn't a resize still sends SIGINT [linux-window-tty]"`
-- [ ] `test "the window is back in cooked mode for rc after the program exits [linux-window-tty]"`
-- [ ] `test "keys typed after the program exits reach rc whole [linux-window-tty]"`
-- [ ] `test "a background Linux job doesn't take rc's input [linux-window-tty]"`
-- [ ] `test "a plain rio window gets TERM=dumb and its size from wctl [linux-window-tty]"`
-- [ ] `test "deleting the window sends SIGHUP to the foreground group [linux-window-tty]"`
+- [x] `test "isatty is true on a vt window's cons, and tty prints /dev/pts/0 [linux-window-tty]"`
+- [x] `test "cat and grep in a pipeline leave the window cooked [linux-window-tty]"`
+- [x] `test "a Linux program in raw mode reads Esc and arrow keys as bytes [linux-window-tty]"`
+- [x] `test "read -s in ash reads a line without echoing it [linux-window-tty]"`
+- [x] `test "Ctrl-C in raw mode sends SIGINT to the foreground group [linux-window-tty]"`
+- [x] `test "stty size follows vt's LINES and COLS, and a resize sends SIGWINCH and not SIGINT [linux-window-tty]"`
+- [x] `test "a resize seen by two threads of one process is consumed once [linux-window-tty]"`
+- [x] `test "an interrupt that isn't a resize still sends SIGINT [linux-window-tty]"`
+- [x] `test "the window is back in cooked mode for rc after the program exits [linux-window-tty]"`
+- [x] `test "keys typed after the program exits reach rc whole [linux-window-tty]"`
+- [x] `test "a background Linux job doesn't take rc's input [linux-window-tty]"`
+- [x] `test "a plain rio window gets TERM=dumb and its size from wctl [linux-window-tty]"`
+- [x] `test "deleting the window sends SIGHUP to the foreground group [linux-window-tty]"`
 - [ ] Demo: in a 9/UX session, busybox vi in Run Command edits and saves a file, and htop draws, follows a resize of the window, and quits on `q`.
 
 ## Implementation
@@ -162,3 +162,14 @@ Integration cases on the headless screen, tagged `[linux-window-tty]`, with the 
 - **rio's margins.** Working out the character size from `wctl` and `$font` can be off by a column if rio's border width changes. Asking terminals to publish `LINES` and `COLS` avoids the guess.
 - **Two machines on one window.** A window served over 9P to a second machine would get a bridge in each machine. Only one can hold raw mode sensibly, and the second could fall back to `ENOTTY`.
 - **A guest tool for older h9 builds.** The spike's `wtty` is a usable stopgap where losing a few keys after each program is acceptable. It doesn't need to ship once the bridge exists.
+
+## Updates
+
+- 2026-12-02: Refinements made while implementing it:
+  - The pair's code is src/kern/dev/pty.zig, devpty's Zig port, not devpty.c. `h9_pty_wantinput` waits for a slave read or poll, a line being edited, canonical mode off, or the master closing. The pair is marked bridged, and `dumb` when the window has no `TERM`, through a new `bridge` field of the pty state.
+  - The bridge doesn't hold the window raw for its whole life. It writes `rawon` only while the pair wants input and `rawoff` otherwise. Held raw, rc's next read beside a background Linux job got raw keys, with Enter as `\r`. The cost is that a key typed while nothing wants input waits in the window's own cooked line, and Delete then posts the window's `interrupt` rather than reaching the pty as ^C.
+  - Resize notes are counted per thread, as `winch_seen` on each Linux thread, set for the whole group when it connects. The note reaches every thread of the note group, so a per-process count would drop the second thread's note but let the first thread's through.
+  - Nothing reads a deleted window while no program wants input, so the bridge stats `cons` once a second and ends on an error. vt also posts `interrupt` to its child's group as it exits, so the SIGHUP case ignores `SIGINT`.
+  - The first open issue wasn't a bug in the note path. `echo interrupt >/proc/N/notepg` posts `interrupt` with a newline, which matches no note and kills the process. The cases post it with `echo -n`, and a handled program runs its handler.
+  - rc runs a `&` job with stdin on `/dev/null`, so a background program connects through its stdout.
+  - The demo in 9/UX's Run Command isn't done yet. The cases run under rio and vt, headless.

@@ -65,6 +65,8 @@ const real = struct {
     extern fn h9_pty_bysid(sid: c_ulong) c_int;
     extern fn h9_pty_queued(fd: c_int, wr: c_int, flush: c_int) c_int;
     extern fn h9_pty_setsig(f: PtySig) void;
+    extern fn h9_pty_sidbridge(sid: c_ulong) c_int;
+    extern fn h9_pty_wantinput(fd: c_int, block: c_int) c_int;
 };
 
 /// devlinux's hook for its text files (src/kern/dev/linux.zig): the file's
@@ -223,13 +225,20 @@ const stub = struct {
         return -1;
     }
     fn h9_pty_setsig(_: PtySig) void {}
+    fn h9_pty_sidbridge(_: c_ulong) c_int {
+        return -1;
+    }
+    fn h9_pty_wantinput(_: c_int, _: c_int) c_int {
+        return -2;
+    }
 };
 
 /// A pty pair's state (src/kern/dev/pty.zig's Ptystate): the termios as
 /// the ABI keeps it, the window size (rows, cols, xpixel,
 /// ypixel), the foreground group and session (0 for none), the lock,
 /// and, read only, the pair's number, whether the fd is its master, and
-/// whether the slave is open.
+/// whether the slave is open; and the bridge bits a window console's
+/// bridge sets (design/linux-window-tty.md).
 pub const PtyState = extern struct {
     termios: [60]u8 = @splat(0),
     winsz: [4]u16 = @splat(0),
@@ -239,13 +248,40 @@ pub const PtyState = extern struct {
     n: c_int = 0,
     master: c_int = 0,
     slaveopen: c_int = 0,
+    bridge: c_int = 0,
 
     pub const termios_bit = 1 << 0;
     pub const winsz_bit = 1 << 1;
     pub const fg_bit = 1 << 2;
     pub const sid_bit = 1 << 3;
     pub const lock_bit = 1 << 4;
+    pub const bridge_bit = 1 << 5;
+
+    /// `bridge`'s bits: the pair is a window console's, and that console
+    /// has no TERM.
+    pub const bridged = 1 << 0;
+    pub const dumb = 1 << 1;
 };
+
+/// The bridge bits of the pair that is session sid's terminal, or null
+/// if it has none.
+pub fn ptySidBridge(sid: u32) ?u32 {
+    const r = c.h9_pty_sidbridge(sid);
+    return if (r < 0) null else @intCast(r);
+}
+
+/// On a bridge's master fd: whether a program on the slave wants input
+/// (src/kern/dev/pty.zig, h9_pty_wantinput), waiting until one does with
+/// `block`. `.interrupted` is a note or kern.interrupt; `.not_master` fd
+/// isn't a pair's master.
+pub fn ptyWantInput(fd: i32, block: bool) enum { want, no, not_master, interrupted } {
+    return switch (c.h9_pty_wantinput(fd, @intFromBool(block))) {
+        1 => .want,
+        0 => .no,
+        -2 => .not_master,
+        else => .interrupted,
+    };
+}
 
 /// devpty's signal hook: posts Linux signal `signo` to process group
 /// `pgrp` of the caller's machine: SIGHUP once a master's last close

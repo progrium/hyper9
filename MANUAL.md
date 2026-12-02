@@ -2268,6 +2268,21 @@ canonical mode or echo with `tcsetattr` changes the host terminal, so `vi`,
 `less`, `read -s`, `fzf`, and `htop` work, and `TIOCGWINSZ` gives the host
 terminal's size.
 
+**Terminals in 9front windows.** A Linux program run in a rio window, a vt
+window, or 9/UX's Run Command gets a terminal of its own, too
+([linux-window-tty](design/linux-window-tty.md)). On its first terminal
+call on the window's `/dev/cons` (`isatty` is one), h9 connects a pty to
+the window, so `tty` prints `/dev/pts/0`, and `vi`, `less`, `read -s`,
+`fzf`, and `htop` work with echo, line editing, and Ctrl-C as in any pty.
+The window is in raw mode only while a program on the pty is reading or
+has canonical mode off, so rc beside it, and rc after it exits, read whole
+lines as usual. `stty size` follows vt's `LINES` and `COLS`, and resizing
+the window sends `SIGWINCH`, not `SIGINT`. A plain rio window interprets
+no escape codes, so programs there get `TERM=dumb` and a size worked out
+from the window's rectangle and `$font`. Deleting the window sends
+`SIGHUP`. While a program isn't reading, Delete interrupts it as usual,
+and keys typed then wait for the next reader.
+
 **Signals and exit status.** Notes and signals map onto each other: Ctrl-C
 is `SIGINT`, a hangup `SIGHUP`, a fault `SIGSEGV`, and a Linux `kill` posts
 `linux: signal N`, which a 9front program sees as a note. A Linux program

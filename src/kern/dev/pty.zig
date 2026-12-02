@@ -36,6 +36,7 @@ const qio = @import("../qio.zig");
 const dev = @import("../dev.zig");
 const chan = @import("../chan.zig");
 const sysfile = @import("../sysfile.zig");
+const sync = @import("../sync.zig");
 const c = port.c;
 const up = port.up;
 const Error = port.Error;
@@ -141,7 +142,20 @@ const Pty = struct {
     nline: c_int = 0,
 
     watch: dev.rd.Watchers = .{}, // both queues' (design/file-interface.md)
+
+    // A window console's bridge (design/linux-window-tty.md), which
+    // reads the window only while a program on the slave wants input.
+    readers: c_int = 0, // slave reads waiting
+    polled: bool = false, // the slave was polled for input and hasn't been read since
+    wantr: c.Rendez = std.mem.zeroes(c.Rendez), // the bridge's input loop, in wantinput
+    bridge: c_int = 0, // Bbridged and Bdumb, set by the bridge
 };
+
+/// Ptystate.bridge's bits: the pair is a window console's bridge, and
+/// that console has no TERM, so programs exec'd on the slave get
+/// TERM=dumb.
+pub const Bbridged = 1 << 0;
+pub const Bdumb = 1 << 1;
 
 /// The pair state h9_pty_get and h9_pty_set copy; src/abi/linux/kc.zig's PtyState.
 pub const Ptystate = extern struct {
@@ -153,6 +167,7 @@ pub const Ptystate = extern struct {
     n: c_int,
     master: c_int,
     slaveopen: c_int,
+    bridge: c_int,
 };
 
 const Stermios = 1 << 0;
@@ -160,6 +175,7 @@ const Swinsz = 1 << 1;
 const Sfg = 1 << 2;
 const Ssid = 1 << 3;
 const Slock = 1 << 4;
+const Sbridge = 1 << 5;
 
 var ptys: struct {
     lk: c.Lock = std.mem.zeroes(c.Lock),
@@ -520,7 +536,15 @@ fn slavewrite(p: *Pty, a: [*]const u8, n: c_int) Error!c_int {
 fn slaveread(p: *Pty, va: [*]u8, n: c_int) Error!c_int {
     c.lock(&p.lk);
     const canon = (flag(p, 12) & ICANON) != 0;
+    p.readers += 1;
     c.unlock(&p.lk);
+    _ = sync.wakeup(&p.wantr);
+    defer {
+        c.lock(&p.lk);
+        p.readers -= 1;
+        p.polled = false;
+        c.unlock(&p.lk);
+    }
     if (!canon)
         return qio.qread(p.in, va, n);
     const b = (try qio.qbread(p.in, n)) orelse return 0;
@@ -688,6 +712,7 @@ fn ptyclose(ch: *Chan) Error!void {
             p.sid = 0;
             p.fg = 0;
         }
+        _ = sync.wakeup(&p.wantr);
     } else {
         p.sopen -= 1;
         if (p.sopen == 0)
@@ -751,7 +776,21 @@ pub const Device = dev.Native(Tau, "pty", .{
 fn ptyready(ch: *Chan, ev: c_int) c_int {
     if (ch.qid.type & c.QTDIR != 0) return dev.readydefault(ev);
     const rq = h9_ptyq(ch, 0) orelse return dev.readydefault(ev);
-    return qio.qready(rq, h9_ptyq(ch, 1).?, ev);
+    const r = qio.qready(rq, h9_ptyq(ch, 1).?, ev);
+    if (ev & dev.rd.In != 0 and r & dev.rd.In == 0) slavepolled(ch);
+    return r;
+}
+
+/// A poll of the slave for input that found none is a program waiting
+/// for it, as a read is, for the bridge's input loop.
+fn slavepolled(ch: *Chan) void {
+    if (QTYPE(ch.qid.path) != Qslave) return;
+    const p: *Pty = @ptrCast(@alignCast(dev.aux(ch).*.?));
+    c.lock(&p.lk);
+    const b = p.bridge;
+    if (b != 0) p.polled = true;
+    c.unlock(&p.lk);
+    if (b != 0) _ = sync.wakeup(&p.wantr);
 }
 
 fn ptywatchers(ch: *Chan) ?*dev.rd.Watchers {
@@ -761,10 +800,10 @@ fn ptywatchers(ch: *Chan) ?*dev.rd.Watchers {
 }
 
 fn ptywatch(ch: *Chan, ev: c_int, w: *dev.rd.Watch, wk: *dev.rd.Waker) void {
-    _ = ev;
     if (ch.qid.type & c.QTDIR != 0 or h9_ptyq(ch, 0) == null) return;
     const p: *Pty = @ptrCast(@alignCast(dev.aux(ch).*.?));
     dev.rd.add(&p.watch, w, wk);
+    if (ev & dev.rd.In != 0) slavepolled(ch);
 }
 
 /// The queue a read of ch takes from (wr == 0) or a write to ch adds
@@ -806,6 +845,7 @@ pub fn h9_pty_get(fd: c_int, s: *Ptystate) callconv(.c) c_int {
     s.n = p.n;
     s.master = @intFromBool(QTYPE(ch.qid.path) == Qmaster);
     s.slaveopen = @intFromBool(p.sopen > 0);
+    s.bridge = p.bridge;
     c.unlock(&p.lk);
     chan.cclose(ch);
     return 0;
@@ -840,8 +880,13 @@ pub fn h9_pty_set(fd: c_int, s: *const Ptystate, what: c_int, excl: c_int) callc
             p.sid = s.sid;
         if (what & Slock != 0)
             p.locked = s.locked;
+        if (what & Sbridge != 0)
+            p.bridge = s.bridge;
     }
     c.unlock(&p.lk);
+    // Canonical mode off is input wanted (wantsinput).
+    if (what & Stermios != 0)
+        _ = sync.wakeup(&p.wantr);
     chan.cclose(ch);
     return r;
 }
@@ -881,6 +926,55 @@ pub fn h9_pty_queued(fd: c_int, wr: c_int, flush: c_int) callconv(.c) c_int {
     return qio.qlen(q);
 }
 
+/// The bridge bits (Bbridged, Bdumb) of the caller's machine's pair that
+/// is session sid's terminal, or -1 if it has none.
+pub fn h9_pty_sidbridge(sid: c_uint) callconv(.c) c_int {
+    if (sid == 0)
+        return -1;
+    const m = upmach();
+    var r: c_int = -1;
+    c.lock(&ptys.lk);
+    var p = ptys.list;
+    while (p) |pp| : (p = pp.next) {
+        if (pp.mach == m and pp.sid == sid and pp.mopen > 0) {
+            r = pp.bridge;
+            break;
+        }
+    }
+    c.unlock(&ptys.lk);
+    return r;
+}
+
+fn wantsinput(a: ?*anyopaque) callconv(.c) c_int {
+    const p: *Pty = @ptrCast(@alignCast(a.?));
+    const canon = (flag(p, 12) & ICANON) != 0;
+    // A program that has turned canonical mode off owns the window, as
+    // a full-screen one does, and its ^C has to arrive while it computes.
+    return @intFromBool(!canon or p.readers > 0 or p.polled or p.nline > 0 or p.mopen == 0);
+}
+
+/// For a window console's bridge (design/linux-window-tty.md), on its
+/// master fd: whether a program on the slave wants input, which is a
+/// slave read waiting, a poll of the slave that found nothing to read
+/// (until the slave is next read), a canonical line being edited, or
+/// canonical mode off. With `block`, waits until one does. Returns 1 if
+/// one does, 0 if not (without `block`), -2 if fd isn't a master, and -1
+/// if a note (or kern.interrupt) ended the wait.
+pub fn h9_pty_wantinput(fd: c_int, block: c_int) callconv(.c) c_int {
+    var ch: *Chan = undefined;
+    const p = (fdpty(fd, &ch) catch return -2) orelse return -2;
+    defer chan.cclose(ch);
+    if (QTYPE(ch.qid.path) != Qmaster)
+        return -2;
+    if (block == 0)
+        return wantsinput(p);
+    // The lock is a spin lock, so it isn't held across the sleep: a
+    // wakeup that comes between the test and the sleep is caught by the
+    // sleep's own test.
+    sync.sleep(&p.wantr, &wantsinput, p) catch return -1;
+    return 1;
+}
+
 pub fn h9_pty_setsig(f: ?Ptysig) callconv(.c) void {
     h9_ptysig = f;
 }
@@ -893,6 +987,8 @@ pub fn exportC() void {
     @export(&h9_pty_bysid, .{ .name = "h9_pty_bysid" });
     @export(&h9_pty_queued, .{ .name = "h9_pty_queued" });
     @export(&h9_pty_setsig, .{ .name = "h9_pty_setsig" });
+    @export(&h9_pty_sidbridge, .{ .name = "h9_pty_sidbridge" });
+    @export(&h9_pty_wantinput, .{ .name = "h9_pty_wantinput" });
 }
 
 // Cases (zig build kern-test). The namespace kernel has no #τ in its
@@ -990,4 +1086,23 @@ test "pairs are numbered from 0 and their numbers reused [kernel-port]" {
     try testing.expectEqual(n, a2.n);
     drop(a2);
     drop(b);
+}
+
+test "a bridged pair wants input while the slave reads or polls, a line is edited, or canonical mode is off [linux-window-tty]" {
+    const p = try testPty();
+    defer drop(p);
+    try testing.expectEqual(0, wantsinput(p));
+    p.readers = 1;
+    try testing.expectEqual(1, wantsinput(p));
+    p.readers = 0;
+    p.polled = true;
+    try testing.expectEqual(1, wantsinput(p));
+    p.polled = false;
+    // A canonical line being edited.
+    try testing.expectEqual(2, try masterwrite(p, "ab", 2));
+    try testing.expectEqual(1, wantsinput(p));
+    p.nline = 0;
+    try testing.expectEqual(0, wantsinput(p));
+    std.mem.writeInt(u32, p.termios[12..16], 0, .little);
+    try testing.expectEqual(1, wantsinput(p));
 }
