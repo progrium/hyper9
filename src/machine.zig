@@ -2634,8 +2634,12 @@ pub const Machine = struct {
         st.bridge = kc.PtyState.bridged;
         var tb: [8]u8 = undefined;
         if (!bridgeEnv("TERM", &tb)) st.bridge |= kc.PtyState.dumb;
+        // 9front's terminals send Backspace as ^H, where Linux's default
+        // erase character is ^?: a line read in canonical mode, by `read`
+        // or `cat`, would get ^H in it rather than lose a character.
+        st.termios[17 + 2] = 0x08; // c_cc[VERASE]
         const S = kc.PtyState;
-        _ = kc.ptySet(b.master, &st, S.lock_bit | S.winsz_bit | S.bridge_bit, .set) catch return false;
+        _ = kc.ptySet(b.master, &st, S.lock_bit | S.winsz_bit | S.bridge_bit | S.termios_bit, .set) catch return false;
         b.n = @intCast(st.n);
         b.winch = lsys.envU32("WINCH") orelse 0;
         // The input and output processes, sharing these fds.
@@ -3428,11 +3432,22 @@ pub const Machine = struct {
     /// lifecycle scripts with rc's `. /bin` for PATH and failed to spawn
     /// them, in a varying share of runs. A 9front program the Linux one
     /// runs gets them back from /env (`nineEnv`).
+    ///
+    /// `LINES` is left out under a terminal that follows vt's protocol
+    /// (design/linux-window-tty.md), which keeps it in /env with `WINCH`:
+    /// it's the size the window had when the program started, and ncurses
+    /// and busybox take `LINES` over `TIOCGWINSZ`, so a program that kept
+    /// it would draw at that height after a resize. The pty's size is the
+    /// one that follows the window.
     fn linuxEnv(arena: std.mem.Allocator) error{OutOfMemory}![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         var have_path = false;
         var have_home = false;
         const skip = [_][]const u8{ "prompt", "status", "pid", "apid", "timezone", "ifs", "rcname", "cflag", "0", "*" } ++ nine_only;
+        const vt_size = if (kern.open("/env/WINCH", kern.OREAD)) |wfd| blk: {
+            kern.close(wfd) catch {};
+            break :blk true;
+        } else |_| false;
         const fd = kern.open("/env", kern.OREAD) catch return out.items;
         defer kern.close(fd) catch {};
         var buf: [8192]u8 = undefined;
@@ -3454,6 +3469,7 @@ pub const Machine = struct {
                     skipped = true;
                 };
                 if (skipped) continue;
+                if (vt_size and std.mem.eql(u8, name, "LINES")) continue;
                 var pbuf: [kern.ERRMAX + 8]u8 = undefined;
                 const path = std.fmt.bufPrintSentinel(&pbuf, "/env/{s}", .{name}, 0) catch continue;
                 const vfd = kern.open(path, kern.OREAD) catch continue;
