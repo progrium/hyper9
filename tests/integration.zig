@@ -8878,6 +8878,257 @@ test "Python's pty.spawn runs a command in a pty [linux-pty]" {
     try std.testing.expectEqual(0, r.code);
 }
 
+// Linux terminals in 9front windows (design/linux-window-tty.md), on the
+// headless screen: rio opens a vt window (or a plain one), and the case's
+// rc lines are typed into it through /dev/kbdin. tests/fixtures/linux/
+// wintty.c, copied into the cwd, logs what it sees to /mnt/term/cwd/log,
+// which the case reads back with the lines rc wrote there.
+
+const WindowKind = enum { vt, plain };
+
+/// The rc that drives a window case: `t LINE` types a line and waits,
+/// `k NAME` types the key file NAME (esc, ctlc, escup), and $new is the
+/// window's /dev/wsys number. The case's body runs, then rio ends.
+const window_prelude =
+    \\rfork e
+    \\c=/mnt/term/cwd
+    \\L=$c/log
+    \\W=$c/wintty
+    \\B='''#L/bin/busybox'''
+    \\fn t { echo $* >/dev/kbdin; sleep 2 }
+    \\fn k { cat $c/$1 >/dev/kbdin; sleep 1 }
+    \\ls /dev/wsys >/tmp/before
+    \\
+;
+
+/// Runs `body` (rc, after window_prelude) with rio on the headless screen
+/// on each engine, and returns the log the last one wrote, in `buf`.
+fn windowCase(le: *const LinuxEnv, kind: WindowKind, body: []const u8, buf: []u8) ![]const u8 {
+    if (le.nine == null) return skipNoNine(le);
+    var s: Scratch = undefined;
+    try s.init();
+    defer s.deinit();
+    const io = std.testing.io;
+    for ([_][2][]const u8{ .{ "esc", "\x1b" }, .{ "ctlc", "\x03" }, .{ "escup", "\x1b\x1b[A" } }) |f|
+        try s.tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    // In the cwd, so the Linux view has it too, for its execve of itself.
+    try std.Io.Dir.cwd().copyFile(try hostPath(le.fixtures, "wintty"), s.tmp.dir, "wintty", io, .{});
+    const open = switch (kind) {
+        .vt => "window -r 20 30 900 700 vt -x\n",
+        .plain => "window -r 20 30 800 600 rc\n",
+    };
+    const script = try std.mem.concat(gpa, u8, &.{ window_prelude, open, "sleep 3\nnew=`{ls /dev/wsys | sed 's,.*/,,' | sort -n | tail -1}\n", body, "\necho done >>$L\nkill rio | rc\n" });
+    defer gpa.free(script);
+    try s.tmp.dir.writeFile(io, .{ .sub_path = "test.rc", .data = script });
+    var tb: [16]u8 = undefined;
+    var log: []const u8 = "";
+    var it = std.mem.tokenizeScalar(u8, le.engines, ',');
+    while (it.next()) |engine| {
+        s.tmp.dir.deleteFile(io, "log") catch {};
+        const argv = [_][]const u8{ le.h9, "--engine", engine, "--arch", le.arch, "--dir", le.lmount, "--dir", le.nine.?, "--cwd", s.path, "--timeout", slowTimeout(&tb, 150_000), "--gfx=headless", "/9/bin/rio", "-i", "rc /mnt/term/cwd/test.rc" };
+        const p = try runProcessWith(&argv, null, null, 200_000);
+        defer gpa.free(p.stdout);
+        defer gpa.free(p.stderr);
+        if (p.term == .exited and p.term.exited == 125) return skip("h9 has no graphics", .{});
+        log = hostFile(&s, "log", buf) orelse "";
+        errdefer std.debug.print("engine {s}: log:\n{s}\nstderr: {s}\n", .{ engine, log, p.stderr });
+        try std.testing.expect(std.mem.endsWith(u8, log, "done\n"));
+    }
+    return log;
+}
+
+fn expectLine(log: []const u8, line: []const u8) !void {
+    var it = std.mem.splitScalar(u8, log, '\n');
+    while (it.next()) |l| if (std.mem.eql(u8, l, line)) return;
+    std.debug.print("no line \"{s}\" in the log:\n{s}", .{ line, log });
+    return error.TestExpectedEqual;
+}
+
+test "isatty is true on a vt window's cons, and tty prints /dev/pts/0 [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    const log = try windowCase(&le, .vt,
+        \\t $W' tty '$L
+        \\t $B' tty >>'$L
+    , &buf);
+    try expectLine(log, "ok tty /dev/pts/0 fg");
+    try expectLine(log, "/dev/pts/0");
+}
+
+test "cat and grep in a pipeline leave the window cooked [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    // head reads the window cooked: Enter ends its line with a newline,
+    // not the carriage return vt sends in raw mode.
+    const log = try windowCase(&le, .vt,
+        \\t $B' head -n 1 | '$B' cat | '$B' grep x >>'$L
+        \\t 'x1'
+        \\t 'echo cooked >>'$L
+    , &buf);
+    try std.testing.expectEqualStrings("x1\ncooked\ndone\n", log);
+}
+
+test "a Linux program in raw mode reads Esc and arrow keys as bytes [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    const log = try windowCase(&le, .vt,
+        \\t $W' keys '$L' 4'
+        \\k escup
+        \\sleep 1
+    , &buf);
+    try expectLine(log, "ok keys 1b 1b 5b 41");
+}
+
+test "read -s in ash reads a line without echoing it [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    // The pair's termios has ECHO off while it reads: the window shows
+    // nothing (vt echoes nothing in raw mode), and the line arrives whole.
+    const log = try windowCase(&le, .vt,
+        \\t $B' sh -c ''read -s x; echo got $x'' >>'$L
+        \\t 'secret'
+    , &buf);
+    try expectLine(log, "got secret");
+}
+
+test "Ctrl-C in raw mode sends SIGINT to the foreground group [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    const log = try windowCase(&le, .vt,
+        \\t $W' sigint '$L
+        \\k ctlc
+        \\sleep 2
+    , &buf);
+    try expectLine(log, "ok sigint");
+}
+
+test "stty size follows vt's LINES and COLS, and a resize sends SIGWINCH and not SIGINT [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    const log = try windowCase(&le, .vt,
+        \\t 'echo vt `{cat /env/LINES} `{cat /env/COLS} >>'$L
+        \\t $W' winch '$L' 8'
+        \\echo resize -r 20 30 600 500 >/dev/wsys/$new/wctl
+        \\sleep 8
+        \\t 'echo vt `{cat /env/LINES} `{cat /env/COLS} >>'$L
+    , &buf);
+    // vt's size before and after, as the program saw it.
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    const before = lines.next().?;
+    try std.testing.expect(std.mem.startsWith(u8, before, "vt "));
+    var rb: [64]u8 = undefined;
+    try expectLine(log, try std.fmt.bufPrint(&rb, "ready winch {s}", .{before[3..]}));
+    var after_line: []const u8 = "";
+    while (lines.next()) |l| if (std.mem.startsWith(u8, l, "vt ")) {
+        after_line = l;
+    };
+    try std.testing.expect(!std.mem.eql(u8, before, after_line));
+    try expectLine(log, try std.fmt.bufPrint(&rb, "winch {s}", .{after_line[3..]}));
+    try expectLine(log, "ok winch ints 0 winches 1");
+}
+
+test "a resize seen by two threads of one process is consumed once [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    const log = try windowCase(&le, .vt,
+        \\t $W' threads '$L' 8'
+        \\echo resize -r 20 30 600 500 >/dev/wsys/$new/wctl
+        \\sleep 8
+    , &buf);
+    try expectLine(log, "ok threads ints 0 winches 1");
+}
+
+test "an interrupt that isn't a resize still sends SIGINT [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    // As vt's Interrupt menu item does: WINCH stays as it was.
+    const log = try windowCase(&le, .vt,
+        \\t $W' winch '$L' 6'
+        \\for(p in `{ps | grep wintty | awk '{print $2}'}) echo -n interrupt >/proc/$p/notepg
+        \\sleep 6
+    , &buf);
+    try expectLine(log, "ok winch ints 1 winches 0");
+}
+
+test "the window is back in cooked mode for rc after the program exits [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    // In raw mode, rc would read Enter as a carriage return and run
+    // nothing.
+    const log = try windowCase(&le, .vt,
+        \\t $W' keys '$L' 1'
+        \\t -n x
+        \\t 'echo cooked >>'$L
+    , &buf);
+    try expectLine(log, "ok keys 78");
+    try expectLine(log, "cooked");
+}
+
+test "keys typed after the program exits reach rc whole [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    const log = try windowCase(&le, .vt,
+        \\t $W' keys '$L' 3'
+        \\echo -n abc >/dev/kbdin
+        \\sleep 1
+        \\t 'echo whole line >>'$L
+    , &buf);
+    try std.testing.expectEqualStrings("ok keys 61 62 63\nwhole line\ndone\n", log);
+}
+
+test "a background Linux job doesn't take rc's input [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    // rc gives a job it runs with & /dev/null for stdin: it connects
+    // through its stdout, and then reads nothing.
+    const log = try windowCase(&le, .vt,
+        \\t $W' sleep '$L' 6 &'
+        \\t 'echo rc got this >>'$L
+        \\sleep 6
+    , &buf);
+    try expectLine(log, "ready sleep");
+    try expectLine(log, "rc got this");
+    try expectLine(log, "ok sleep");
+}
+
+test "a plain rio window gets TERM=dumb and its size from wctl [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    const log = try windowCase(&le, .plain,
+        \\t $W' term '$L
+    , &buf);
+    try expectLine(log, "ok term dumb");
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    const size = lines.next().?;
+    try std.testing.expect(std.mem.startsWith(u8, size, "size "));
+    // Not the 80x24 of a window whose size couldn't be read.
+    try std.testing.expect(!std.mem.eql(u8, size, "size 24 80"));
+}
+
+test "deleting the window sends SIGHUP to the foreground group [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    const log = try windowCase(&le, .vt,
+        \\t $W' hup '$L
+        \\echo delete >/dev/wsys/$new/wctl
+        \\sleep 5
+    , &buf);
+    try expectLine(log, "ok hup");
+}
+
 // Readiness and sockets (design/epoch-0/linux-net.md), through
 // tests/fixtures/linux/net.c, which prints "ok NAME" per case.
 

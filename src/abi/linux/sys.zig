@@ -95,6 +95,27 @@ pub const Host = struct {
     pgidOf: *const fn (ctx: *anyopaque, pid: u32) ?u32,
     /// prlimit on another process: `Process.limit` on pid's, or -ESRCH.
     prlimitOf: *const fn (ctx: *anyopaque, pid: u32, res: u32, new: ?[2]u64, old: *[2]u64) i64,
+    /// Connects window console `key`, which the caller has open as
+    /// `path` (its fd2path), to a pty pair through the console's bridge
+    /// (design/linux-window-tty.md), making the bridge if there's none.
+    /// Returns the pair's number, or -errno.
+    bridge: ?*const fn (ctx: *anyopaque, from: *Process, key: ConsKey, path: []const u8) i64 = null,
+};
+
+/// A window console's identity (design/linux-window-tty.md): its
+/// channel's device, device instance (a mount's, for 'M'), and qid path.
+pub const ConsKey = struct {
+    dc: u21,
+    dev: u64,
+    qpath: u64,
+
+    pub fn of(info: kc.FdInfo) ConsKey {
+        return .{ .dc = info.dc, .dev = info.dev, .qpath = info.qpath };
+    }
+
+    pub fn eql(a: ConsKey, b: ConsKey) bool {
+        return a.dc == b.dc and a.dev == b.dev and a.qpath == b.qpath;
+    }
 };
 
 /// A process's user and group ids. h9 has no users: they change what the
@@ -429,6 +450,11 @@ pub const Process = struct {
     /// The machine's first process leads a session too, but the console
     /// is its terminal (design/epoch-0/linux-pty.md).
     new_session: bool = false,
+    /// The resize notes this thread has consumed, counted against its
+    /// window's `/env/WINCH` (design/linux-window-tty.md, "Resizes and
+    /// notes"). Each thread gets each of the group's notes once, so each
+    /// counts its own.
+    winch_seen: u32 = 0,
     /// The exe's guest path, for /proc/self/exe.
     exe: [256]u8 = undefined,
     exe_len: usize = 0,
@@ -555,6 +581,7 @@ pub const Process = struct {
             .ncpu = p.ncpu,
             .mem_limit = p.mem_limit,
             .console_tty = p.console_tty,
+            .winch_seen = p.winch_seen,
             .trace = p.trace,
             .trace_lock = p.trace_lock,
         };
@@ -3941,6 +3968,12 @@ fn ioctl(p: *Process, fd: i32, req: u32, arg: u64) Err!i64 {
     _ = kc.fdInfo(fd) catch return -E.BADF;
     if (req >= SIOCGIFNAME and req <= SIOCGIFINDEX and (sockOf(p, fd) != null or unixOf(p, fd) != null)) return ifIoctl(p, req, arg);
     if (kc.ptyGet(fd)) |st| return ptyIoctl(p, fd, st, req, arg);
+    // A window's cons gets a terminal on its first terminal call
+    // (design/linux-window-tty.md): fd is the pair's slave from then on.
+    if (connectsWindow(req)) if (windowConsole(fd)) |w| {
+        if (connectWindow(p, w.key, w.path_buf[0..w.path_len])) if (kc.ptyGet(fd)) |st| return ptyIoctl(p, fd, st, req, arg);
+        return -E.NOTTY;
+    };
     if (!isConsole(fd) or !p.console_tty) return -E.NOTTY;
     const con = &console_term;
     switch (req) {
@@ -3993,6 +4026,142 @@ fn ioctl(p: *Process, fd: i32, req: u32, arg: u64) Err!i64 {
         },
         else => return -E.NOTTY,
     }
+}
+
+// Window consoles (design/linux-window-tty.md): a 9front terminal's
+// `cons`, such as a rio, vt, or Run Command window's, that a Linux
+// program asks a terminal question of. The machine's bridge for it
+// (src/machine.zig) holds the window raw and copies bytes between it and
+// a pty pair's master; the program's fds for the window move to the
+// slave, whose line discipline then serves it as any pty's does.
+
+/// The terminal calls that connect a window console.
+fn connectsWindow(req: u32) bool {
+    return switch (req) {
+        TCGETS, TCSETS, TCSETSW, TCSETSF, TCGETS2, TCSETS2, TCSETSW2, TCSETSF2, TIOCGWINSZ, TIOCGPGRP, TIOCSPGRP, TIOCSCTTY => true,
+        else => false,
+    };
+}
+
+const WindowCons = struct {
+    key: ConsKey,
+    path_buf: [256]u8 = undefined,
+    path_len: usize = 0,
+};
+
+/// Whether fd is a window console: its path ends in /cons, a consctl is
+/// beside it in the 9front namespace, and it isn't h9's own console.
+fn windowConsole(fd: i32) ?WindowCons {
+    const info = kc.fdInfo(fd) catch return null;
+    if (info.dir or info.dc == 'c' or info.dc == 'y' or info.dc == pty_dc) return null;
+    var w: WindowCons = .{ .key = .of(info) };
+    kern.fd2path(@intCast(fd), &w.path_buf) catch return null;
+    const path = std.mem.sliceTo(&w.path_buf, 0);
+    if (!std.mem.endsWith(u8, path, "/cons")) return null;
+    w.path_len = path.len;
+    // The path is the 9front namespace's, where the window's terminal
+    // bound it.
+    var cb: [264]u8 = undefined;
+    const ctl = std.fmt.bufPrintSentinel(&cb, "{s}ctl", .{path}, 0) catch return null;
+    const swap = kc.inView();
+    if (swap) kc.setSlash(false) catch return null;
+    defer if (swap) kc.setSlash(true) catch {};
+    var sb: [512]u8 = undefined;
+    _ = kern.stat(ctl, &sb) catch return null;
+    return w;
+}
+
+/// Connects window console `key`, open as `path`, to its bridge's pair:
+/// every fd of the process open on the window becomes a dup of the
+/// slave, keeping its close-on-exec, and the slave becomes the caller's
+/// controlling terminal if it has none. False leaves everything as it
+/// was.
+fn connectWindow(p: *Process, key: ConsKey, path: []const u8) bool {
+    const f = p.host.bridge orelse return false;
+    const r = f(p.host.ctx, p, key, path);
+    if (r < 0) return false;
+    var nb: [32]u8 = undefined;
+    const spath = std.fmt.bufPrintSentinel(&nb, pty_dev ++ "/{d}", .{r}, 0) catch return false;
+    const sfd = kern.open(spath, kern.ORDWR) catch return false;
+    p.fdClosed(sfd);
+    defer {
+        p.fdClosed(sfd);
+        kern.close(sfd) catch {};
+    }
+    // The table may change under a thread sharing it: what's looked at
+    // is each fd as it is when its turn comes.
+    const hi = kc.maxFd();
+    var i: i32 = 0;
+    while (i <= hi) : (i += 1) {
+        if (i == sfd) continue;
+        const info = kc.fdInfo(i) catch continue;
+        if (!ConsKey.of(info).eql(key)) continue;
+        _ = kern.dup(sfd, i) catch continue;
+        kc.setCloexec(i, info.cexec) catch {};
+    }
+    if (kc.ptyBySid(p.sid) == null) {
+        const st: kc.PtyState = .{ .sid = p.sid, .fg = p.pgid };
+        _ = kc.ptySet(sfd, &st, kc.PtyState.sid_bit | kc.PtyState.fg_bit, .if_free) catch {};
+    }
+    // Resizes from before now aren't this process's to consume.
+    const w = envU32("WINCH") orelse 0;
+    p.g.lockSpin();
+    for (p.g.members.items) |q| @atomicStore(u32, &q.winch_seen, w, .release);
+    p.g.lock.unlock();
+    return true;
+}
+
+/// Environment variable `name` of the caller's environment group, as a
+/// decimal number, or null if it isn't set or isn't one.
+pub fn envU32(name: []const u8) ?u32 {
+    var pb: [64]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&pb, "#e/{s}", .{name}, 0) catch return null;
+    const efd = kern.open(path, kern.OREAD) catch return null;
+    defer kern.close(efd) catch {};
+    var b: [32]u8 = undefined;
+    const n = kern.pread(efd, &b, 0) catch return null;
+    const t = std.mem.trim(u8, std.mem.sliceTo(b[0..n], 0), " \t\n");
+    return std.fmt.parseUnsigned(u32, t, 10) catch null;
+}
+
+/// Whether an `interrupt` note reaching p stands for a window resize it
+/// hasn't consumed yet (design/linux-window-tty.md, "Resizes and notes"):
+/// its controlling terminal is a bridged pair, and its window's WINCH is
+/// ahead of the resize notes it has seen. If so, it consumes one, and
+/// the note is dropped instead of becoming SIGINT; the bridge sends the
+/// pair's foreground group SIGWINCH.
+pub fn resizeNote(p: *Process) bool {
+    const b = kc.ptySidBridge(p.sid) orelse return false;
+    if (b & kc.PtyState.bridged == 0) return false;
+    const w = envU32("WINCH") orelse return false;
+    const seen = @atomicLoad(u32, &p.winch_seen, .acquire);
+    if (w <= seen) return false;
+    @atomicStore(u32, &p.winch_seen, seen + 1, .release);
+    return true;
+}
+
+/// Whether a program exec'd with these fds should get TERM=dumb: one of
+/// fds 0, 1, and 2 is a bridged slave whose window has no TERM.
+fn wantsDumbTerm() bool {
+    for (0..3) |i| {
+        const st = kc.ptyGet(@intCast(i)) orelse continue;
+        if (st.master == 0 and st.bridge & kc.PtyState.dumb != 0) return true;
+    }
+    return false;
+}
+
+/// envp, with TERM=dumb added if it has no TERM and the program runs on a
+/// window that needs it (wantsDumbTerm).
+fn dumbTerm(p: *Process, envp: [][:0]u8) Err![][:0]u8 {
+    for (envp) |e| if (std.mem.startsWith(u8, e, "TERM=")) return envp;
+    if (!wantsDumbTerm()) return envp;
+    const t = p.gpa.dupeSentinel(u8, "TERM=dumb", 0) catch return error.NoMem;
+    const out = p.gpa.realloc(envp, envp.len + 1) catch {
+        p.gpa.free(t);
+        return error.NoMem;
+    };
+    out[out.len - 1] = t;
+    return out;
 }
 
 // The interface ioctls on a socket (linux/sockios.h), which Java's
@@ -4379,7 +4548,11 @@ fn execve(p: *Process, dirfd: i32, path_va: u64, argv_va: u64, envp_va: u64, fla
     errdefer p.gpa.free(owned);
     const argv = try strings(p, argv_va);
     errdefer freeStrings(p.gpa, argv);
-    const envp = try strings(p, envp_va);
+    const envp0 = try strings(p, envp_va);
+    const envp = dumbTerm(p, envp0) catch |e| {
+        freeStrings(p.gpa, envp0);
+        return e;
+    };
     return .{ .exec = .{ .path = owned, .argv = argv, .envp = envp } };
 }
 

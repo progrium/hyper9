@@ -1308,8 +1308,12 @@ pub const Machine = struct {
         /// The executors its processes run on (design/scheduler.md), or
         /// null on the web host, whose processes are tasks on its one.
         sched: ?*executor.Sched = null,
-        /// Guards `procs`, `next_pid` and each Proc's `kproc` and `lease`.
+        /// Guards `procs`, `next_pid` and each Proc's `kproc` and `lease`,
+        /// and `bridges`.
         lock: std.atomic.Mutex = .unlocked,
+        /// The window consoles' bridges (design/linux-window-tty.md), a
+        /// list through `Bridge.next`. Each takes itself off as it ends.
+        bridges: ?*Bridge = null,
         /// Live processes. A process is only made by a live one, so once
         /// this is empty it stays empty.
         procs: std.ArrayList(*Proc) = .empty,
@@ -1621,6 +1625,8 @@ pub const Machine = struct {
         /// (for the reader) the master's fd.
         pty: ?*Pty = null,
         pty_fd: u31 = 0,
+        /// For a window console bridge's processes, the bridge.
+        bridge: ?*Bridge = null,
         /// Set on the process's own thread; guarded by `job.lock`.
         kproc: ?*kern.Proc = null,
         /// How it runs guest code, while it does.
@@ -2377,6 +2383,508 @@ pub const Machine = struct {
         }
     }
 
+    // Window consoles (design/linux-window-tty.md). A Linux program's
+    // first terminal call on a 9front window's cons (src/abi/linux/sys.zig,
+    // connectWindow) connects it to a pty pair through the window's
+    // bridge: three kernel processes of the machine, which hold the
+    // window's consctl and copy bytes between the window and the pair's
+    // master. The note process makes the bridge and then handles the
+    // terminal's resize notes; it shares the program's note group, as the
+    // terminal's other processes do. The input and output processes have
+    // note groups of their own, so a resize doesn't interrupt their reads.
+    // The three share one fd table, which has only the bridge's fds.
+    //
+    // The window is raw, and read, only while a program on the slave wants
+    // input: a read or poll of the slave waiting, or canonical mode off
+    // (devpty's h9_pty_wantinput). Otherwise it's cooked and unread, so
+    // keys typed for rc while a Linux job runs in the background reach rc
+    // as rc reads them, and Delete interrupts a foreground program that
+    // isn't reading as it does a 9front one.
+
+    const Bridge = struct {
+        job: *Job,
+        key: lsys.ConsKey,
+        /// The window's cons, in the 9front namespace.
+        path_buf: [256]u8 = undefined,
+        path_len: usize = 0,
+        /// Set by `linuxBridge`, which waits on it, until the bridge is
+        /// made or fails; the note process sets `setup.n` and then
+        /// `setup.done`, and doesn't touch it again.
+        setup: ?*Setup = null,
+        /// The pair's number, once it's made.
+        n: u32 = 0,
+        master: u31 = 0,
+        cons: u31 = 0,
+        ctl: u31 = 0,
+        /// The WINCH value the note process last acted on.
+        winch: u32 = 0,
+        /// Whether the window is raw (the input process's), and whether
+        /// the input process is reading it.
+        raw: std.atomic.Value(bool) = .init(false),
+        reading: std.atomic.Value(bool) = .init(false),
+        /// Set when the bridge is ending: the slave's last fd closed, the
+        /// window went, or the machine is stopping.
+        closing: std.atomic.Value(bool) = .init(false),
+        /// The window's cons failed: it isn't put back in cooked mode.
+        gone: std.atomic.Value(bool) = .init(false),
+        /// The input and output processes still running.
+        loops: std.atomic.Value(u32) = .init(0),
+        /// Guards the kernel processes below, for `end` to interrupt.
+        mu: std.atomic.Mutex = .unlocked,
+        note_proc: ?*kern.Proc = null,
+        in_proc: ?*kern.Proc = null,
+        out_proc: ?*kern.Proc = null,
+        /// The next in `Job.bridges`.
+        next: ?*Bridge = null,
+
+        const Setup = struct {
+            done: executor.Event = .{},
+            n: i64 = -attr.E.NOTTY,
+        };
+
+        fn lock(b: *Bridge) void {
+            while (!b.mu.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn path(b: *const Bridge) []const u8 {
+            return b.path_buf[0..b.path_len];
+        }
+
+        /// Records (or forgets, with null) one of the bridge's processes.
+        /// Returns false if the bridge is already ending.
+        fn setProc(b: *Bridge, slot: *?*kern.Proc, k: ?*kern.Proc) bool {
+            b.lock();
+            defer b.mu.unlock();
+            slot.* = k;
+            return k == null or !b.closing.load(.acquire);
+        }
+
+        /// Ends the bridge: every process of it is interrupted, and the
+        /// note process tears it down. `gone` says the window went.
+        fn end(b: *Bridge, gone: bool) void {
+            if (gone) b.gone.store(true, .release);
+            b.closing.store(true, .release);
+            b.lock();
+            defer b.mu.unlock();
+            for ([_]?*kern.Proc{ b.note_proc, b.in_proc, b.out_proc }) |k| if (k) |kp| {
+                if (kp != kern.self()) kern.interrupt(kp);
+            };
+        }
+
+        fn ending(b: *Bridge) bool {
+            return b.closing.load(.acquire) or b.job.stopping.load(.acquire);
+        }
+    };
+
+    /// lsys.Host.bridge: the pair of window console `key`'s bridge,
+    /// making the bridge if there's none.
+    fn linuxBridge(ctx: *anyopaque, from: *lsys.Process, key: lsys.ConsKey, path: []const u8) i64 {
+        _ = from;
+        const j: *Job = @ptrCast(@alignCast(ctx));
+        const m = j.m;
+        if (path.len > 255) return -attr.E.NOTTY;
+        {
+            j.lockSpin();
+            defer j.lock.unlock();
+            var it = j.bridges;
+            while (it) |b| : (it = b.next) {
+                if (b.key.eql(key) and !b.closing.load(.acquire)) return b.n;
+            }
+        }
+        const b = m.gpa.create(Bridge) catch return -attr.E.NOMEM;
+        b.* = .{ .job = j, .key = key };
+        @memcpy(b.path_buf[0..path.len], path);
+        b.path_len = path.len;
+        var setup: Bridge.Setup = .{};
+        b.setup = &setup;
+        const p = j.newProc(.serving) catch {
+            m.gpa.destroy(b);
+            return -attr.E.AGAIN;
+        };
+        p.bridge = b;
+        // A clean fd table: the bridge's own fds only, so it holds none
+        // of the program's pipes or files open.
+        kern.fork(kern.RF.PROC | kern.RF.CFDG | kern.RF.NOWAIT, p.pid, Proc, bridgeMain, p) catch {
+            j.dropProc(p);
+            m.gpa.destroy(b);
+            return -attr.E.AGAIN;
+        };
+        setup.done.wait(m.io);
+        return setup.n;
+    }
+
+    fn bridgeProcInit(p: *Proc) void {
+        const m = p.job.m;
+        kern.setPlan(&m.plan);
+        kern.setPages(&p.job.pages);
+        kern.setCpus(p.job.ncpu);
+        p.setKproc();
+    }
+
+    /// A bridge's note process: makes the bridge, then handles resizes
+    /// until it ends, and tears it down.
+    fn bridgeMain(p: *Proc) void {
+        const j = p.job;
+        const m = j.m;
+        bridgeProcInit(p);
+        kern.setText("wtty");
+        defer p.exit();
+        const b = p.bridge.?;
+        const setup = b.setup.?;
+        _ = b.setProc(&b.note_proc, kern.self());
+        if (!bridgeOpen(p, b)) {
+            setup.done.set(m.io);
+            m.gpa.destroy(b);
+            return;
+        }
+        {
+            j.lockSpin();
+            defer j.lock.unlock();
+            b.next = j.bridges;
+            j.bridges = b;
+        }
+        setup.n = b.n;
+        b.setup = null;
+        setup.done.set(m.io);
+
+        kern.setNotify(true);
+        var tick: u32 = 0;
+        while (!b.ending()) : (tick += 1) {
+            kern.sleep(100) catch {};
+            bridgeNotes(j, b);
+            if (b.ending()) break;
+            // A read of the window that nothing on the slave waits for
+            // any more is flushed, so the window goes cooked again.
+            if (b.reading.load(.acquire) and kc.ptyWantInput(b.master, false) == .no) {
+                b.lock();
+                if (b.in_proc) |k| kern.interrupt(k);
+                b.mu.unlock();
+            }
+            // A window that's gone while nothing reads it (its terminal
+            // exited, or rio deleted it) is noticed here: its stat fails.
+            if (tick % 10 == 9) {
+                var sb: [512]u8 = undefined;
+                _ = kern.fstat(b.cons, &sb) catch {
+                    if (std.mem.eql(u8, kern.errstr(), "interrupted")) continue;
+                    b.end(true);
+                };
+            }
+        }
+        bridgeClose(j, b);
+    }
+
+    /// The note process's notes: an `interrupt` is a resize when WINCH
+    /// has moved past the last one acted on, and a hangup ends the bridge.
+    fn bridgeNotes(j: *Job, b: *Bridge) void {
+        var msg: [kern.ERRMAX]u8 = undefined;
+        while (true) {
+            switch (kern.popNote(&msg, 0)) {
+                .none => return,
+                .kill, .kill_debug => return b.end(false),
+                .handle => {},
+            }
+            var tmp: [kern.ERRMAX]u8 = undefined;
+            _ = kern.noted(.cont, &tmp) catch {};
+            const text = std.mem.sliceTo(&msg, 0);
+            if (std.mem.eql(u8, text, "interrupt")) {
+                const w = lsys.envU32("WINCH") orelse continue;
+                if (w <= b.winch) continue;
+                b.winch = w;
+                ptyResize(j, b.master, bridgeSize(b));
+            } else if (std.mem.eql(u8, text, "hangup")) {
+                b.end(true);
+            }
+        }
+    }
+
+    /// Opens the window, puts it raw, and makes the pair. False if any
+    /// of it fails, with everything it opened closed again.
+    fn bridgeOpen(p: *Proc, b: *Bridge) bool {
+        const j = p.job;
+        // The path is the 9front namespace's.
+        kc.setSlash(false) catch {};
+        var pb: [264]u8 = undefined;
+        const cons_path = std.fmt.bufPrintSentinel(&pb, "{s}", .{b.path()}, 0) catch return false;
+        b.cons = kern.open(cons_path, kern.ORDWR) catch return false;
+        var ok = false;
+        defer if (!ok) kern.close(b.cons) catch {};
+        // The same window the program has open, or none.
+        const info = kc.fdInfo(b.cons) catch return false;
+        if (!lsys.ConsKey.of(info).eql(b.key)) return false;
+        const ctl_path = std.fmt.bufPrintSentinel(&pb, "{s}ctl", .{b.path()}, 0) catch return false;
+        // rio lets one process at a time open a window's consctl: a
+        // bridge that's ending may still hold it.
+        var tries: u32 = 0;
+        b.ctl = while (true) : (tries += 1) {
+            break kern.open(ctl_path, kern.OWRITE) catch {
+                if (tries == 20 or j.stopping.load(.acquire)) return false;
+                kern.sleep(50) catch return false;
+                continue;
+            };
+        };
+        defer if (!ok) kern.close(b.ctl) catch {};
+        // Only terminals that follow vt's protocol take it.
+        _ = kern.pwrite(b.ctl, "winchon", -1) catch {};
+        b.master = kern.open("#τ/ptmx", kern.ORDWR) catch return false;
+        defer if (!ok) kern.close(b.master) catch {};
+        var st = kc.ptyGet(b.master) orelse return false;
+        const sz = bridgeSize(b);
+        st.locked = 0;
+        st.winsz = .{ sz.rows, sz.cols, sz.xpixel, sz.ypixel };
+        st.bridge = kc.PtyState.bridged;
+        var tb: [8]u8 = undefined;
+        if (!bridgeEnv("TERM", &tb)) st.bridge |= kc.PtyState.dumb;
+        const S = kc.PtyState;
+        _ = kc.ptySet(b.master, &st, S.lock_bit | S.winsz_bit | S.bridge_bit, .set) catch return false;
+        b.n = @intCast(st.n);
+        b.winch = lsys.envU32("WINCH") orelse 0;
+        // The input and output processes, sharing these fds.
+        b.loops.store(2, .release);
+        for ([_]*const fn (*Proc) void{ bridgeInMain, bridgeOutMain }) |f| {
+            const c = j.newProc(.serving) catch {
+                bridgeLoopDone(b);
+                b.end(false);
+                continue;
+            };
+            c.bridge = b;
+            const flags = kern.RF.PROC | kern.RF.NOTEG | kern.RF.NOWAIT;
+            const r = if (f == &bridgeInMain)
+                kern.fork(flags, c.pid, Proc, bridgeInMain, c)
+            else
+                kern.fork(flags, c.pid, Proc, bridgeOutMain, c);
+            r catch {
+                j.dropProc(c);
+                bridgeLoopDone(b);
+                b.end(false);
+            };
+        }
+        if (b.closing.load(.acquire)) {
+            bridgeWaitLoops(b);
+            _ = kern.pwrite(b.ctl, "winchoff", -1) catch {};
+            bridgeRaw(b, false);
+            return false;
+        }
+        ok = true;
+        return true;
+    }
+
+    fn bridgeLoopDone(b: *Bridge) void {
+        _ = b.loops.fetchSub(1, .acq_rel);
+    }
+
+    /// Waits for the input and output processes to finish, interrupting
+    /// them again while they don't.
+    fn bridgeWaitLoops(b: *Bridge) void {
+        var waited: u32 = 0;
+        while (b.loops.load(.acquire) > 0) : (waited += 1) {
+            if (waited % 20 == 0) b.end(false);
+            kern.sleep(5) catch {
+                var msg: [kern.ERRMAX]u8 = undefined;
+                while (kern.popNote(&msg, 0) == .handle) {
+                    var tmp: [kern.ERRMAX]u8 = undefined;
+                    _ = kern.noted(.cont, &tmp) catch {};
+                }
+            };
+        }
+    }
+
+    /// The note process's teardown: the window goes back to cooked mode
+    /// (unless it's gone), and the master closes, which hangs the slave
+    /// up if a program still has it.
+    fn bridgeClose(j: *Job, b: *Bridge) void {
+        {
+            j.lockSpin();
+            defer j.lock.unlock();
+            var l: *?*Bridge = &j.bridges;
+            while (l.*) |q| : (l = &q.next) {
+                if (q == b) {
+                    l.* = b.next;
+                    break;
+                }
+            }
+        }
+        b.end(false);
+        bridgeWaitLoops(b);
+        if (!b.gone.load(.acquire)) {
+            _ = kern.pwrite(b.ctl, "winchoff", -1) catch {};
+            bridgeRaw(b, false);
+        }
+        kern.close(b.ctl) catch {};
+        kern.close(b.cons) catch {};
+        kern.close(b.master) catch {};
+        _ = b.setProc(&b.note_proc, null);
+        j.m.gpa.destroy(b);
+    }
+
+    /// Takes the notes an interrupted call left, so the next call blocks.
+    fn dropNotes() void {
+        var msg: [kern.ERRMAX]u8 = undefined;
+        while (true) switch (kern.popNote(&msg, 0)) {
+            .none, .kill, .kill_debug => return,
+            .handle => {
+                var tmp: [kern.ERRMAX]u8 = undefined;
+                _ = kern.noted(.cont, &tmp) catch {};
+            },
+        };
+    }
+
+    /// Puts the window in raw mode, or back in cooked mode.
+    fn bridgeRaw(b: *Bridge, on: bool) void {
+        if (b.raw.load(.acquire) == on) return;
+        _ = kern.pwrite(b.ctl, if (on) "rawon" else "rawoff", -1) catch return;
+        b.raw.store(on, .release);
+    }
+
+    /// A bridge's input process: reads the window, raw, while a program
+    /// on the slave wants input (devpty's h9_pty_wantinput), and writes
+    /// what it reads to the master. Otherwise the window is cooked and
+    /// unread, so keys typed for rc, or for a 9front program, stay theirs.
+    fn bridgeInMain(p: *Proc) void {
+        bridgeProcInit(p);
+        kern.setText("wtty");
+        defer p.exit();
+        const b = p.bridge.?;
+        defer bridgeLoopDone(b);
+        if (!b.setProc(&b.in_proc, kern.self())) return;
+        defer _ = b.setProc(&b.in_proc, null);
+        var buf: [1024]u8 = undefined;
+        while (!b.ending()) {
+            var want = kc.ptyWantInput(b.master, false);
+            if (want == .no) {
+                bridgeRaw(b, false);
+                want = kc.ptyWantInput(b.master, true);
+            }
+            switch (want) {
+                .want => {},
+                .no => continue,
+                .not_master => return b.end(false),
+                .interrupted => {
+                    dropNotes();
+                    continue;
+                },
+            }
+            bridgeRaw(b, true);
+            b.reading.store(true, .release);
+            const r = kern.pread(b.cons, &buf, -1);
+            b.reading.store(false, .release);
+            const n = r catch {
+                if (b.ending()) return;
+                if (std.mem.eql(u8, kern.errstr(), "interrupted")) {
+                    dropNotes();
+                    continue;
+                }
+                return b.end(true);
+            };
+            if (n == 0) return b.end(true);
+            var rest = buf[0..n];
+            while (rest.len > 0) {
+                const w = kern.pwrite(b.master, rest, -1) catch return b.end(false);
+                rest = rest[w..];
+            }
+        }
+    }
+
+    /// A bridge's output process: writes what the master reads to the
+    /// window, until the slave's last fd closes (an end of file, or EIO)
+    /// or the window goes.
+    fn bridgeOutMain(p: *Proc) void {
+        bridgeProcInit(p);
+        kern.setText("wtty");
+        defer p.exit();
+        const b = p.bridge.?;
+        defer bridgeLoopDone(b);
+        if (!b.setProc(&b.out_proc, kern.self())) return;
+        defer _ = b.setProc(&b.out_proc, null);
+        var buf: [8192]u8 = undefined;
+        while (!b.ending()) {
+            const n = kern.pread(b.master, &buf, -1) catch {
+                if (b.ending()) return;
+                if (std.mem.eql(u8, kern.errstr(), "interrupted")) {
+                    dropNotes();
+                    continue;
+                }
+                return b.end(false);
+            };
+            if (n == 0) return b.end(false);
+            _ = kern.pwrite(b.cons, buf[0..n], -1) catch return b.end(true);
+        }
+    }
+
+    /// Environment variable `name` of the bridge's environment group,
+    /// into buf; false if it isn't set.
+    fn bridgeEnv(name: []const u8, buf: []u8) bool {
+        var pb: [64]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&pb, "#e/{s}", .{name}, 0) catch return false;
+        const fd = kern.open(path, kern.OREAD) catch return false;
+        defer kern.close(fd) catch {};
+        _ = kern.pread(fd, buf, 0) catch return false;
+        return true;
+    }
+
+    /// The window's size: LINES and COLS (with XPIXELS and YPIXELS) from
+    /// the terminal's environment, as vt and Run Command keep them;
+    /// otherwise the window's rectangle from the wctl beside its cons
+    /// over the font's character size, less rio's border, scroll bar and
+    /// margin; otherwise 80x24.
+    fn bridgeSize(b: *Bridge) hostpty.Winsize {
+        const E = lsys.envU32;
+        if (E("LINES")) |rows| if (E("COLS")) |cols| return .{
+            .rows = @intCast(@min(rows, std.math.maxInt(u16))),
+            .cols = @intCast(@min(cols, std.math.maxInt(u16))),
+            .xpixel = @intCast(@min(E("XPIXELS") orelse 0, std.math.maxInt(u16))),
+            .ypixel = @intCast(@min(E("YPIXELS") orelse 0, std.math.maxInt(u16))),
+        };
+        return wctlSize(b) orelse .{ .rows = 24, .cols = 80 };
+    }
+
+    fn wctlSize(b: *Bridge) ?hostpty.Winsize {
+        const dir = b.path()[0 .. b.path().len - "cons".len];
+        var pb: [264]u8 = undefined;
+        const wpath = std.fmt.bufPrintSentinel(&pb, "{s}wctl", .{dir}, 0) catch return null;
+        // rio lets one fd at a time read wctl, and a second read waits
+        // for a change: one read, and closed again.
+        const fd = kern.open(wpath, kern.OREAD) catch return null;
+        var wb: [128]u8 = undefined;
+        const n = kern.pread(fd, &wb, -1) catch 0;
+        kern.close(fd) catch {};
+        var it = std.mem.tokenizeAny(u8, wb[0..n], " \t\n");
+        var r: [4]i32 = undefined;
+        for (&r) |*v| v.* = std.fmt.parseInt(i32, it.next() orelse return null, 10) catch return null;
+        const ch = fontHeight() orelse 16;
+        const cw = @max(1, @divTrunc(ch, 2));
+        // rio's Selborder (4) on each side, and its scroll bar and gap
+        // (12 and 4) on the left.
+        const w = r[2] - r[0] - 2 * 4 - 12 - 4;
+        const h = r[3] - r[1] - 2 * 4;
+        if (w <= 0 or h <= 0) return null;
+        return .{
+            .rows = @intCast(@max(1, @min(@divTrunc(h, ch), std.math.maxInt(u16)))),
+            .cols = @intCast(@max(1, @min(@divTrunc(w, cw), std.math.maxInt(u16)))),
+            .xpixel = @intCast(@min(w, std.math.maxInt(u16))),
+            .ypixel = @intCast(@min(h, std.math.maxInt(u16))),
+        };
+    }
+
+    /// The height of $font's characters: the first number in its font
+    /// file. Their width is taken as half of it, as for the fixed fonts
+    /// a terminal uses (design/linux-window-tty.md, "rio's margins").
+    fn fontHeight() ?i32 {
+        var fb: [256]u8 = undefined;
+        @memset(&fb, 0);
+        if (!bridgeEnv("font", fb[0 .. fb.len - 1])) return null;
+        const name = std.mem.trim(u8, std.mem.sliceTo(&fb, 0), " \t\n");
+        if (name.len == 0) return null;
+        var pb: [264]u8 = undefined;
+        const fpath = std.fmt.bufPrintSentinel(&pb, "{s}", .{name}, 0) catch return null;
+        const fd = kern.open(fpath, kern.OREAD) catch return null;
+        defer kern.close(fd) catch {};
+        var hb: [64]u8 = undefined;
+        const n = kern.pread(fd, &hb, 0) catch return null;
+        var it = std.mem.tokenizeAny(u8, hb[0..n], " \t\n");
+        const h = std.fmt.parseInt(i32, it.next() orelse return null, 10) catch return null;
+        return if (h > 0) h else null;
+    }
+
     /// A kserve connection has ended: its slot is free.
     fn serveEnded(arg: ?*anyopaque) callconv(.c) void {
         const srv: *serve.Server = @ptrCast(@alignCast(arg.?));
@@ -3035,7 +3543,7 @@ pub const Machine = struct {
                 .arch = m.arch,
                 .pid = p.pid,
                 .mm = prog.mm,
-                .host = .{ .ctx = j, .kill = linuxKill, .pgidOf = linuxPgid, .prlimitOf = linuxPrlimit },
+                .host = .{ .ctx = j, .kill = linuxKill, .pgidOf = linuxPgid, .prlimitOf = linuxPrlimit, .bridge = linuxBridge },
                 .pgid = p.pid,
                 .sid = p.pid,
                 .hwcap = lexec.hwcap(m.arch, m.engine),
@@ -3640,6 +4148,9 @@ pub const Machine = struct {
                     }
                     continue;
                 }
+                // A window's resize, not a keyboard's interrupt
+                // (design/linux-window-tty.md): its bridge sends SIGWINCH.
+                if (std.mem.eql(u8, text, "interrupt") and lsys.resizeNote(l)) continue;
                 // A note no signal stands for kills, as it does a 9front
                 // process without a handler.
                 const ns = lsig.noteSignal(text) orelse return p.keepNote(&msg);
