@@ -149,7 +149,7 @@ there isn't (chapter 27).
 | macOS on Apple Silicon | ✓ (Hypervisor.framework) | The emulator, for amd64 and 386 programs |
 | Linux arm64 | ✓ (KVM) | The emulator |
 | Linux x86\_64 | ✓ (KVM), with an amd64 root tree (`zig build mkroot` on x86\_64) | The emulator, or `--engine sud` for a trusted guest |
-| Windows on ARM | *Not yet available ([whp](design/epoch-0/whp.md))* | The emulator |
+| Windows on ARM | *Not yet available ([whp](design/epoch-0/whp.md))* | *Not yet available: h9 doesn't build for it yet* |
 | Windows x86\_64 | ✓ (WHP, with the Windows Hypervisor Platform feature), with an amd64 root tree | The emulator |
 
 (Earlier releases shipped a GPL-licensed emulator as a separate program,
@@ -3127,9 +3127,9 @@ guest code that gets past the dispatch and seccomp gates reaches the h9
 process. So `auto` never picks it, and you choose it with `--engine sud`
 only for a program you trust (chapter 23).
 
-**The emulator.** Use it where there's no hypervisor (Windows on ARM,
-Windows without the Windows Hypervisor Platform, and arm64 Linux VMs
-without nested virtualization), where there's no KVM and you won't opt into
+**The emulator.** Use it where there's no hypervisor (Windows without the
+Windows Hypervisor Platform, and arm64 Linux VMs without nested
+virtualization), where there's no KVM and you won't opt into
 the sud engine, for Go programs on Apple Silicon, and for programs of
 another architecture on any host. It's hcpu, h9's own CPUs: ha64 runs arm64
 programs, h86 runs 386 programs, and hx64 runs amd64 programs

@@ -424,12 +424,20 @@ release passes plain semver, `make dist VERSION=0.1.0`, which `h9
 
 | Asset | License | Contents |
 | --- | --- | --- |
-| `h9-<version>-<target>` | MIT | `h9`, with the hypervisor engines and hcpu, for macOS arm64 (a `.zip`, signed and notarized), Linux arm64 and x86_64 (musl, static), and Windows arm64 and x86_64 (a `.zip`) |
+| `h9-<version>-<target>` | MIT | `h9`, with the hypervisor engines and hcpu, for macOS arm64 (a `.zip`, signed and notarized), Linux arm64 and x86_64 (musl, static), and Windows x86_64 (a `.zip`; there's no Windows arm64 build until the kernel's stack switch has one) |
 | `h9-web-<version>.tar.gz` | MIT | the web host: `h9.wasm`, `h9-web.js`, `h9-node`, the demo page, and its root archive |
 | `h9ns-<version>.tar.gz` | MIT | the namespace kernel for the web: `h9ns.wasm`, `h9ns.js`, `h9ns-worker.js`, and the JS files they import |
 | `h9ns-<version>-<target>.tar.gz` | MIT | the namespace kernel as a static library, `libh9ns.a` and `h9ns.h`, for the targets above but Windows |
 | `libh9-<version>-<target>` | MIT | h9's C ABI as a shared library (`libh9.so`, `libh9.dylib`, or `h9.dll`) and `h9.h`, for Linux amd64 and arm64 (glibc), macOS arm64, and Windows amd64; go-libh9 fetches these |
 | `SHA256SUMS` | | checksums |
+
+Every h9 and libh9 embeds the [built-in root](design/epoch-0/builtin-root.md)'s
+trees for arm64, amd64, and 386, so make them first, with `zig build slim
+-Darch=arm64`, `-Darch=amd64`, and `-Darch=386`. Each needs `/sys/src` and
+that architecture's libraries in the root tree, and the image's tree is
+arm64 only, so run `zig build mkroot -- --arch 386,amd64` once first. The script builds from a copy of the commit, which has no
+`.local`, so it takes the trees from the checkout's `.local/9front`, builds
+with `-Drelease`, and stops before building anything if one is missing.
 
 Releases used to include `h9-emu`, a GPLv2 build of h9 for hosts without
 a usable hypervisor. hcpu replaced it, so it isn't released anymore, and
