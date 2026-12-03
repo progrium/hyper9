@@ -53,6 +53,9 @@ extern "c" fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u16, value: *u64) hv_return_t;
 // hv_simd_fp_uchar16_t is a 16-byte vector, passed in a SIMD register.
 extern "c" fn hv_vcpu_get_simd_fp_reg(vcpu: u64, reg: u32, value: *@Vector(16, u8)) hv_return_t;
 extern "c" fn hv_vcpu_set_simd_fp_reg(vcpu: u64, reg: u32, value: @Vector(16, u8)) hv_return_t;
+extern "c" fn hv_vcpu_config_create() ?*anyopaque;
+extern "c" fn hv_vcpu_config_get_feature_reg(config: *anyopaque, reg: u32, value: *u64) hv_return_t;
+extern "c" fn os_release(object: *anyopaque) void;
 extern "c" fn hv_vcpus_exit(vcpus: [*]const u64, count: u32) hv_return_t;
 
 fn check(r: hv_return_t) engine.Error!void {
@@ -70,6 +73,8 @@ pub const Engine = struct {
     kernel_root: u64 = 0,
     slots: pt.Slots = .{},
     next_as_id: std.atomic.Value(u64) = .init(1),
+    /// The CPU features Linux programs are told about (engine.Engine.hwcaps).
+    hwcaps: engine.arm64_hwcap.Hwcaps = .{},
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, opts: engine.Options) engine.CreateError!*Engine {
         if (opts.arch != .arm64) return error.WrongArch;
@@ -85,6 +90,7 @@ pub const Engine = struct {
         b.* = .{ .gpa = gpa, .io = io, .ram = ram };
         b.ram.release = .{ .custom = .{ .ctx = b, .f = releaseRam } };
         b.kernel_root = try pt.kernelRoot(&b.ram, doorbell_ipa);
+        b.hwcaps = guestHwcaps();
         return b;
     }
 
@@ -101,6 +107,34 @@ pub const Engine = struct {
         // Mapped over or not, the range is back in the VM as it was.
         if (hv_vm_map(p, ipa, len, 0b111) != HV_SUCCESS) return .lost;
         return if (r == std.c.MAP_FAILED) .kept else .released;
+    }
+
+    /// The host's features (its hw.optional sysctls) that a vCPU has too,
+    /// as the ID registers HVF gives it say: HVF hides some of the
+    /// host's from its guests, such as SME. A feature whose register HVF
+    /// doesn't say (ID_AA64ISAR2's) is left out.
+    fn guestHwcaps() engine.arm64_hwcap.Hwcaps {
+        const hw = engine.arm64_hwcap;
+        const config = hv_vcpu_config_create() orelse return .{};
+        defer os_release(config);
+        const Read = struct {
+            fn read(c: *anyopaque, r: hw.Reg) ?u64 {
+                // hv_feature_reg_t
+                const which: u32 = switch (r) {
+                    .isar0 => 2,
+                    .isar1 => 3,
+                    .mmfr1 => 5,
+                    .mmfr2 => 6,
+                    .pfr0 => 7,
+                    .pfr1 => 8,
+                    else => return null,
+                };
+                var v: u64 = 0;
+                if (hv_vcpu_config_get_feature_reg(c, which, &v) != HV_SUCCESS) return null;
+                return v;
+            }
+        };
+        return hw.host().both(hw.fromIdRegs(config, Read.read));
     }
 
     pub fn destroy(b: *Engine) void {

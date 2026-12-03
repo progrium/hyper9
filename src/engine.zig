@@ -440,6 +440,8 @@ fn createKind(gpa: std.mem.Allocator, io: std.Io, k: Kind, opts: Options) Create
     };
 }
 
+pub const arm64_hwcap = @import("engine/arm64_hwcap.zig");
+
 /// arm64 AT_HWCAP bits (Linux's arch/arm64/include/uapi/asm/hwcap.h).
 pub const hwcap_arm64_aes: u64 = 1 << 3;
 pub const hwcap_arm64_pmull: u64 = 1 << 4;
@@ -540,17 +542,18 @@ pub const Engine = struct {
         }
     }
     /// The optional CPU features beyond `arch`'s baseline that this
-    /// engine runs, as Linux's AT_HWCAP bits for that arch: on arm64, the
-    /// emulator's Armv8.1 atomics, CRC32, AES with PMULL, SHA1, and
-    /// SHA256. Hardware engines say none, and a program
-    /// finds what the CPU has by trying.
-    pub fn hwcaps(b: Engine, arch: Arch) u64 {
+    /// engine runs, as Linux's AT_HWCAP and AT_HWCAP2 bits for that arch
+    /// (arm64_hwcap.zig): on arm64, the emulator's Armv8.1 atomics,
+    /// CRC32, AES with PMULL, SHA1, and SHA256, and on HVF and KVM the
+    /// host CPU's own, among those a guest can use. x86 programs ask
+    /// cpuid instead.
+    pub fn hwcaps(b: Engine, arch: Arch) arm64_hwcap.Hwcaps {
+        if (arch != .arm64) return .{};
         return switch (b.impl) {
-            .hcpu => if (!have_hcpu) 0 else switch (arch) {
-                .arm64 => hwcap_arm64_aes | hwcap_arm64_pmull | hwcap_arm64_sha1 | hwcap_arm64_sha2 | hwcap_arm64_crc32 | hwcap_arm64_atomics,
-                else => 0,
-            },
-            else => 0,
+            .hcpu => if (!have_hcpu) .{} else .{ .hwcap = hwcap_arm64_aes | hwcap_arm64_pmull | hwcap_arm64_sha1 | hwcap_arm64_sha2 | hwcap_arm64_crc32 | hwcap_arm64_atomics },
+            .hvf => |p| if (have_hvf) p.hwcaps else .{},
+            .kvm => if (have_kvm and builtin.cpu.arch == .aarch64) arm64_hwcap.host() else .{},
+            else => .{},
         };
     }
     /// Whether a guest's `rdtsc` reads the host's own time stamp count,
@@ -741,6 +744,7 @@ test {
     _ = ia32;
     _ = hcpu_engine;
     _ = @import("engine/gphys.zig");
+    _ = arm64_hwcap;
 }
 
 pub const Vcpu = union(Kind) {

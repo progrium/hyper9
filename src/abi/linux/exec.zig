@@ -8,6 +8,8 @@ const engine = @import("../../engine.zig");
 const mm = @import("mm.zig");
 const elf = @import("elf.zig");
 const vclock = @import("vclock.zig");
+const hw = engine.arm64_hwcap;
+pub const Hwcaps = hw.Hwcaps;
 
 pub const Error = elf.Error || mm.Error || engine.CreateError;
 
@@ -33,26 +35,22 @@ pub const Args = struct {
     path: []const u8,
     argv: []const []const u8,
     envp: []const []const u8,
-    hwcap: u64 = 0,
-    hwcap2: u64 = 0,
+    /// The program's AT_HWCAP and AT_HWCAP2; null for `hwcap`'s.
+    hwcaps: ?Hwcaps = null,
     random: [16]u8,
 };
 
-/// The CPU features a Linux program is told about (AT_HWCAP): on arm64,
-/// FP and ASIMD, which every engine has, and CPUID, the emulated ID
-/// registers that say the same; the rest are left for the program to
-/// discover by trying (design/0018, "Loading"). On amd64 and i386,
-/// AT_HWCAP is CPUID.1:EDX, the baseline x86-64 features, which both the
-/// emulator has (design/epoch-0/linux-i386.md). `engine` adds the
-/// optional features it runs (engine.Engine.hwcaps).
-pub fn hwcap(arch: engine.Arch, eng: engine.Engine) u64 {
-    return baseHwcap(arch) | eng.hwcaps(arch);
-}
-
-fn baseHwcap(arch: engine.Arch) u64 {
+/// The CPU features a Linux program is told about (AT_HWCAP and
+/// AT_HWCAP2): on arm64, FP and ASIMD, which every engine has, and CPUID,
+/// the emulated ID registers that say the same, and the optional
+/// features `engine` runs (engine.Engine.hwcaps): the emulator's, or on
+/// HVF and KVM the host CPU's. On amd64 and i386, AT_HWCAP is
+/// CPUID.1:EDX, the baseline x86-64 features, which both the emulator has
+/// (design/epoch-0/linux-i386.md).
+pub fn hwcap(arch: engine.Arch, eng: engine.Engine) Hwcaps {
     return switch (arch) {
-        .arm64 => (1 << 0) | (1 << 1) | hwcap_cpuid, // HWCAP_FP | HWCAP_ASIMD | HWCAP_CPUID
-        else => 0x078bfbff,
+        .arm64 => hw.base.either(eng.hwcaps(arch)),
+        else => .{ .hwcap = 0x078bfbff },
     };
 }
 
@@ -92,14 +90,15 @@ pub fn build(gpa: std.mem.Allocator, eng: engine.Engine, a: Args) Error!Program 
         interp_base = l.bias + ii.lo;
         entry = l.entry;
     }
+    const caps = a.hwcaps orelse hwcap(a.arch, eng);
     const sp = try elf.buildStack(m, a.argv, a.envp, .{
         .exe = exe,
         .phnum = a.exe.ehdr.phnum,
         .phent = a.exe.ehdr.phentsize,
         .interp_base = interp_base,
         .vdso = vdso,
-        .hwcap = if (a.hwcap != 0) a.hwcap else hwcap(a.arch, eng),
-        .hwcap2 = a.hwcap2,
+        .hwcap = caps.hwcap,
+        .hwcap2 = caps.hwcap2,
         .random = a.random,
         .execfn = a.path,
         .arch = a.arch,
@@ -131,12 +130,13 @@ pub const hwcap_cpuid: u64 = 1 << 11;
 /// ID_AA64 registers to pick the host CPU's features, and an unhandled
 /// read was a fault.
 ///
-/// The values say what `hwcap`, the program's AT_HWCAP, says: MIDR is an
-/// implementer-0 Armv8 part (as /proc/cpuinfo's), MPIDR has only its RES1
-/// bit, ID_AA64ISAR0 has the fields of the optional features `hwcap`
-/// names, and every other feature register reads 0, which is Armv8.0
-/// with FP and Advanced SIMD (their fields are 0 when implemented).
-pub fn emulateIdRead(insn: u32, hwcap_bits: u64) ?struct { rt: u5, value: u64 } {
+/// The values say what `hwcap`, the program's AT_HWCAP and AT_HWCAP2,
+/// say: MIDR is an implementer-0 Armv8 part (as /proc/cpuinfo's), MPIDR
+/// has only its RES1 bit, the feature registers have the fields of the
+/// features `caps` names (arm64_hwcap.idReg), and every other field
+/// reads 0, which is Armv8.0 with FP and Advanced SIMD (their fields are
+/// 0 when implemented).
+pub fn emulateIdRead(insn: u32, caps: Hwcaps) ?struct { rt: u5, value: u64 } {
     // MRS Xt, (op0 3, op1 0, CRn 0, CRm, op2): the ID space Linux emulates.
     if (insn & 0xffff_f000 != 0xd538_0000) return null;
     const crm: u4 = @truncate(insn >> 8);
@@ -149,41 +149,36 @@ pub fn emulateIdRead(insn: u32, hwcap_bits: u64) ?struct { rt: u5, value: u64 } 
             6 => 0, // REVIDR_EL1
             else => return null,
         },
-        6 => if (op2 == 0) isar0(hwcap_bits) else 0,
         // ID_AA64PFR0 and up, and the AArch32 ones, which read as 0 on an
         // AArch64-only CPU's EL0 as Linux sanitizes them.
-        1...5, 7 => 0,
+        1...7 => if (hw.Reg.of(crm, op2)) |r| hw.idReg(r, caps) else 0,
         else => return null,
     };
     return .{ .rt = rt, .value = value };
 }
 
-/// ID_AA64ISAR0_EL1 for the AT_HWCAP bits `h`: AES (bits 7:4) 1, or 2
-/// with PMULL; SHA1 (11:8) 1; SHA2 (15:12) 1; CRC32 (19:16) 1; and Atomic
-/// (23:20) 2.
-fn isar0(h: u64) u64 {
-    var v: u64 = 0;
-    if (h & engine.hwcap_arm64_aes != 0) v |= @as(u64, if (h & engine.hwcap_arm64_pmull != 0) 2 else 1) << 4;
-    if (h & engine.hwcap_arm64_sha1 != 0) v |= 1 << 8;
-    if (h & engine.hwcap_arm64_sha2 != 0) v |= 1 << 12;
-    if (h & engine.hwcap_arm64_crc32 != 0) v |= 1 << 16;
-    if (h & engine.hwcap_arm64_atomics != 0) v |= 2 << 20;
-    return v;
+fn caps1(h: u64) Hwcaps {
+    return .{ .hwcap = h };
 }
 
 test "emulateIdRead decodes mrs of the ID registers" {
     // mrs x3, midr_el1
-    const midr = emulateIdRead(0xd5380003, 0).?;
+    const midr = emulateIdRead(0xd5380003, .{}).?;
     try std.testing.expectEqual(@as(u5, 3), midr.rt);
     try std.testing.expectEqual(@as(u64, 0x000f_0000), midr.value);
     // mrs x0, id_aa64isar0_el1 (CRm 6, op2 0)
-    try std.testing.expectEqual(@as(u64, 0), emulateIdRead(0xd5380600, 0).?.value);
+    try std.testing.expectEqual(@as(u64, 0), emulateIdRead(0xd5380600, .{}).?.value);
     // ID_AA64ISAR0 says what AT_HWCAP does.
-    try std.testing.expectEqual(@as(u64, 0x21_0000), emulateIdRead(0xd5380600, engine.hwcap_arm64_crc32 | engine.hwcap_arm64_atomics).?.value);
-    try std.testing.expectEqual(@as(u64, 0x21_1120), emulateIdRead(0xd5380600, 0x1f8).?.value);
+    try std.testing.expectEqual(@as(u64, 0x21_0000), emulateIdRead(0xd5380600, caps1(engine.hwcap_arm64_crc32 | engine.hwcap_arm64_atomics)).?.value);
+    try std.testing.expectEqual(@as(u64, 0x21_1120), emulateIdRead(0xd5380600, caps1(0x1f8)).?.value);
+    // ID_AA64ISAR1 says ILRCPC and AT_HWCAP2's DCPODP and BF16, and
+    // ID_AA64PFR0 half precision.
+    const h: Hwcaps = .{ .hwcap = 1 << 26, .hwcap2 = (1 << 0) | (1 << 14) };
+    try std.testing.expectEqual(@as(u64, 0x0000_1000_0020_0002), emulateIdRead(0xd5380620, h).?.value);
+    try std.testing.expectEqual(@as(u64, 0x11_0000), emulateIdRead(0xd5380400, caps1(3 << 9)).?.value);
     // mrs x1, mpidr_el1
-    try std.testing.expectEqual(@as(u64, 0x8000_0000), emulateIdRead(0xd53800a1, 0).?.value);
+    try std.testing.expectEqual(@as(u64, 0x8000_0000), emulateIdRead(0xd53800a1, .{}).?.value);
     // mrs x0, tpidr_el0 isn't one; nor is a nop.
-    try std.testing.expect(emulateIdRead(0xd53bd040, 0) == null);
-    try std.testing.expect(emulateIdRead(0xd503201f, 0) == null);
+    try std.testing.expect(emulateIdRead(0xd53bd040, .{}) == null);
+    try std.testing.expect(emulateIdRead(0xd503201f, .{}) == null);
 }

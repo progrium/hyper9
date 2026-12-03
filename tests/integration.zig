@@ -8665,6 +8665,12 @@ test "an arm64 Linux program can read the ID registers, as HWCAP_CPUID says [lin
     try netCase(&le, &.{ "/mnt/term/cwd/files", "id_regs" }, "ok id_regs\n");
 }
 
+test "an arm64 Linux program runs every feature AT_HWCAP names, and the ID registers and /proc/cpuinfo say the same" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/files", "hwcaps" }, "ok hwcaps\n");
+}
+
 test "madvise MADV_FREE is EINVAL, and MADV_DONTNEED zeroes [linux-personality]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
