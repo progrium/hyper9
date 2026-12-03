@@ -8348,6 +8348,37 @@ test "9front and Linux programs share pipelines both ways (demo) [linux-personal
     try std.testing.expect(std.mem.indexOf(u8, nine.out, "linux: signal 15") != null);
 }
 
+// A Linux program running 9front programs as Go's os/exec does, through
+// tests/fixtures/linux/runnine.c, which prints "ok NAME" per case.
+
+fn runNine(le: *const LinuxEnv, case: []const u8, want: []const u8) !void {
+    const r = try runLinux(le, true, &.{ "/mnt/term/cwd/runnine", case });
+    defer r.deinit();
+    errdefer std.debug.print("stdout: {s}\nstderr: {s}\n", .{ r.out, r.err });
+    try std.testing.expect(std.mem.endsWith(u8, r.out, want));
+    try std.testing.expectEqual(0, r.code);
+}
+
+test "a vfork parent goes on when its child execs a 9front program, not when the program exits [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runNine(&le, "vfork", "parent back\nline\ngot\nok vfork\n");
+}
+
+test "SIGKILL and SIGTERM from a Linux program stop the 9front program it runs [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runNine(&le, "kill", "ok kill\n");
+    try runNine(&le, "term", "ok term\n");
+}
+
+test "a 9front program stays in its Linux parent's process group, with its own children, for a signal to the group [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runNine(&le, "group", "ok group\n");
+    try runNine(&le, "groupterm", "ok groupterm\n");
+}
+
 test "a Linux program runs a #!/bin/rc script with 9front's rc [linux-personality]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
