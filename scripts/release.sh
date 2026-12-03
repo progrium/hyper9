@@ -145,9 +145,10 @@ done
 # The web host (design/epoch-0/browser-host.md): one archive for every
 # platform.
 name="h9-web-$version"
+# ${a[@]+...}: macOS's bash 3.2 calls an empty array unbound under set -u.
 web_root=()
 [ -f "$H9_LOCAL/9front/root386/386/bin/rc" ] && web_root=(-Dweb-root="$H9_LOCAL/9front/root386")
-(cd "$src" && zig build web -p "$work/build-web" -Dversion="$version" -Dbuiltin-root="$builtin_root" "${web_root[@]}")
+(cd "$src" && zig build web -p "$work/build-web" -Dversion="$version" -Dbuiltin-root="$builtin_root" ${web_root[@]+"${web_root[@]}"})
 cp -R "$work/build-web/web" "$work/$name"
 cp "$src/LICENSE" "$work/$name/LICENSE"
 cp "$src/third_party/drawterm/LICENSE" "$work/$name/LICENSE.drawterm"
