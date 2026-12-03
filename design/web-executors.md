@@ -6,7 +6,7 @@ created: 2026-12-03
 authors: [progrium]
 depends: [scheduler]
 areas: [web, kern, build, tests]
-branch: []
+branch: [web-executors]
 ---
 
 # Proposal: The web host on several Workers, with a host Worker and executors
@@ -210,3 +210,7 @@ None for the guest's reach: the policy, the namespace, and the WebSocket and por
 - **JIT drops under pressure.** If one executor is slow to acknowledge drops, slots aren't reused; the table may need to grow more than it does today.
 - **Browsers.** JSPI is the existing requirement. Chromium has `Atomics.waitAsync`; where an engine with JSPI lacks it, an executor can fall back to a synchronous wait with a short timeout and turn its event loop between waits.
 - **The demo.** Whether the GitHub Pages demo should take a header-adding service worker, or move to a host that sets the headers.
+
+## Updates
+
+**Dec 3, 2026.** Step 1, split mode on today's build, is on `web-executors`. The executor posts the dirty rectangle from `gfx_flush`, from a timer, and from `idle`, which a busy guest calls every `turn_ms`, rather than from hcpu's budget check, so h9.wasm doesn't change; a guest that draws once and then spins has its change posted within about 10 ms of the 16 ms mark. `h9-node` keeps the host side and the executor in one thread by default, joined by calls through the same `HostLink`, and runs the executor in a `worker_threads` Worker with `H9_NODE_SPLIT=1` (`zig build integration -Dweb -Dweb-split`), so the integration suite covers the messages before shared mode lands.

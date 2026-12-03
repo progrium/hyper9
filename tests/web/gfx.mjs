@@ -178,6 +178,21 @@ try {
     await page.close();
   });
 
+  // The executor posts what changed while guest code runs, and the host
+  // Worker paints it on its own frames (design/web-executors.md, split mode).
+  await test('the canvas repaints while a guest process spins [web-executors]', async () => {
+    const { page, until } = await machine({ scale: 1 }, ['rc', '-c', '{ while(){} } & sleep 2; /tmp/draw']);
+    await until('the draw', (s) => s.out.includes('drawn'));
+    let px;
+    for (let i = 0; i < 50; i++) {
+      await page.waitForTimeout(100);
+      px = await canvasPixels(page);
+      if (px.at(10, 10) === 0xff0000) break;
+    }
+    if (px.at(10, 10) !== 0xff0000) throw new Error(`pixel 10,10 is ${px.at(10, 10).toString(16)}`);
+    await page.close();
+  });
+
   await test('rio starts, and a window\'s rc runs a command typed into it [browser-gfx]', async () => {
     const { page, until } = await machine({ scale: 1 }, ['rio', '-i', 'window rc']);
     await page.evaluate(() => navigator.clipboard.writeText(''));

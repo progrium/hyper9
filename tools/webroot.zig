@@ -6,7 +6,7 @@
 //! Each line of LIST is a path relative to ROOT: a file, or a directory
 //! taken whole. A path ending in `/` is a directory taken empty, such as a
 //! mount point, and `#` starts a comment. Directories above each path are
-//! added too. src/web/worker.js reads the archive:
+//! added too. src/web/executor.js reads the archive:
 //!
 //!     "h9root1\n"
 //!     entries, each: u32 path length, path, u32 mode, u32 size, data
