@@ -67,7 +67,7 @@ notary_profile=${NOTARY_PROFILE:-}
 builtin_root="$H9_LOCAL/9front"
 for arch in arm64 amd64 386; do
 	[ -d "$builtin_root/slim-$NINEFRONT_RELEASE-$arch" ] ||
-		die "no $builtin_root/slim-$NINEFRONT_RELEASE-$arch for the built-in root; run zig build slim -Darch=$arch"
+		die "no $builtin_root/slim-$NINEFRONT_RELEASE-$arch for the built-in root; run zig build slim -Darch=$arch (after zig build mkroot -- --arch $arch if the root has no /$arch)"
 done
 
 version=${1:-$(git describe --tags --always)}

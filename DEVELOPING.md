@@ -433,9 +433,9 @@ release passes plain semver, `make dist VERSION=0.1.0`, which `h9
 
 Every h9 and libh9 embeds the [built-in root](design/epoch-0/builtin-root.md)'s
 trees for arm64, amd64, and 386, so make them first, with `zig build slim
--Darch=arm64`, `-Darch=amd64`, and `-Darch=386` (each needs that
-architecture's root tree and `/sys/src`, as `zig build slim` above
-describes). The script builds from a copy of the commit, which has no
+-Darch=arm64`, `-Darch=amd64`, and `-Darch=386`. Each needs `/sys/src` and
+that architecture's libraries in the root tree, and the image's tree is
+arm64 only, so run `zig build mkroot -- --arch 386,amd64` once first. The script builds from a copy of the commit, which has no
 `.local`, so it takes the trees from the checkout's `.local/9front`, builds
 with `-Drelease`, and stops before building anything if one is missing.
 

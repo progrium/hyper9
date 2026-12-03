@@ -184,6 +184,12 @@ fn build9box(arena: std.mem.Allocator, io: std.Io, h9: []const u8, root: []const
     const own_src = if (root_dir.access(io, "sys/src/cmd/mkfile", .{})) true else |_| false;
     if (!own_src) cwd.access(io, try std.fs.path.join(arena, &.{ syssrc, "cmd/mkfile" }), .{}) catch
         fail("the root has no /sys/src and there's no checkout at {s}; run scripts/fetch.sh, or zig build mkroot -- --src", .{syssrc});
+    // 9box links against the root's libraries for arch, which an arm64 root
+    // (the image's) has only once mkroot has cross-compiled them.
+    for ([_][]const u8{ "libc.a", "libbio.a" }) |lib| {
+        root_dir.access(io, try std.fmt.allocPrint(arena, "{s}/lib/{s}", .{ arch, lib }), .{}) catch
+            fail("the root has no /{s}/lib/{s}; run zig build mkroot -- --arch {s} to build {s}'s binaries and libraries into it", .{ arch, lib, arch, arch });
+    }
 
     // A fresh build directory holding a copy of src/9box.
     cwd.deleteTree(io, build) catch {};
