@@ -7438,9 +7438,6 @@ test "/proc/self/stat and status describe a Linux process [linux-personality]" {
     try std.testing.expectEqual(0, r.code);
 }
 
-test "ln -s makes links a Linux program follows, renames and removes, and sh waits on a background job [linux-personality]" {
-    var le: LinuxEnv = undefined;
-    try linuxEnv(@src(), &le);
 test "a 9front process's own /proc/N/args name it in Linux's cmdline, comm, stat, and status [linux-personality]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
@@ -7457,6 +7454,9 @@ test "a 9front process's own /proc/N/args name it in Linux's cmdline, comm, stat
     try std.testing.expectEqual(0, r.code);
 }
 
+test "ln -s makes links a Linux program follows, renames and removes, and sh waits on a background job [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
     // /usr/lib is in the root's overlay; a relative link resolves from its
     // directory, an absolute one from the root, and a dangling one is still
     // a link to lstat, readlink, rename and remove.
