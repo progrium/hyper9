@@ -49,8 +49,9 @@ set -euo pipefail
 cd "$H9_ROOT"
 
 # Targets for h9. Each runs on its host's hypervisor where there is one,
-# and on hcpu where there isn't.
-H9_TARGETS="aarch64-macos aarch64-linux-musl x86_64-linux-musl aarch64-windows-gnu x86_64-windows-gnu"
+# and on hcpu where there isn't. Not Windows on ARM: the kernel's stack
+# switch (src/kern/sched/cont.zig) has no Windows arm64 version yet.
+H9_TARGETS="aarch64-macos aarch64-linux-musl x86_64-linux-musl x86_64-windows-gnu"
 
 die() { echo "release: $*" >&2; exit 1; }
 

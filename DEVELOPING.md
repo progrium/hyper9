@@ -424,7 +424,7 @@ release passes plain semver, `make dist VERSION=0.1.0`, which `h9
 
 | Asset | License | Contents |
 | --- | --- | --- |
-| `h9-<version>-<target>` | MIT | `h9`, with the hypervisor engines and hcpu, for macOS arm64 (a `.zip`, signed and notarized), Linux arm64 and x86_64 (musl, static), and Windows arm64 and x86_64 (a `.zip`) |
+| `h9-<version>-<target>` | MIT | `h9`, with the hypervisor engines and hcpu, for macOS arm64 (a `.zip`, signed and notarized), Linux arm64 and x86_64 (musl, static), and Windows x86_64 (a `.zip`; there's no Windows arm64 build until the kernel's stack switch has one) |
 | `h9-web-<version>.tar.gz` | MIT | the web host: `h9.wasm`, `h9-web.js`, `h9-node`, the demo page, and its root archive |
 | `h9ns-<version>.tar.gz` | MIT | the namespace kernel for the web: `h9ns.wasm`, `h9ns.js`, `h9ns-worker.js`, and the JS files they import |
 | `h9ns-<version>-<target>.tar.gz` | MIT | the namespace kernel as a static library, `libh9ns.a` and `h9ns.h`, for the targets above but Windows |
