@@ -25,6 +25,7 @@ Every proposal at the top of [design/](README.md), in the order they were writte
 | [linux-window-tty](linux-window-tty.md) |  | draft | stalled: claude/project-thread-y513dt not found | Linux terminals in 9front windows |
 | [checkpoint](checkpoint.md) |  | draft |  | Machine checkpoint and restore |
 | [host-metadata](host-metadata.md) |  | draft |  | Owners and names for Linux trees on host directories |
+| [self-entitle](self-entitle.md) |  | draft | needs libh9 | Self-entitling for embedded h9 on macOS |
 | [web-executors](web-executors.md) |  | draft |  | The web host on several Workers, with a host Worker and executors |
 
 ```mermaid
@@ -52,6 +53,7 @@ flowchart LR
   p_linux_window_tty["linux-window-tty<br/>draft"]:::draft
   p_checkpoint["checkpoint<br/>draft"]:::draft
   p_host_metadata["host-metadata<br/>draft"]:::draft
+  p_self_entitle["self-entitle<br/>draft"]:::draft
   p_web_executors["web-executors<br/>draft"]:::draft
   p_host_handles --> p_host_sandbox
   p_kernel_port --> p_file_interface
@@ -66,6 +68,7 @@ flowchart LR
   p_kernel_port --> p_checkpoint
   p_host_handles --> p_checkpoint
   p_plan_format --> p_checkpoint
+  p_libh9 --> p_self_entitle
   p_scheduler --> p_web_executors
 ```
 
