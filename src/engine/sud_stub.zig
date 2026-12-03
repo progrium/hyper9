@@ -55,6 +55,11 @@ var starting: [abi.max_threads]bool = @splat(true);
 var fs_bases: [abi.max_threads]u64 = @splat(0);
 var gs_bases: [abi.max_threads]u64 = @splat(0);
 var parent: usize = 0;
+/// Whether the kernel lets user code read and write the FS and GS bases
+/// itself (FSGSBASE, Linux 5.9 and later on CPUs that have it), which
+/// saves the handler an arch_prctl for each at every exit, and one at a
+/// resume that changes either.
+var fsgsbase = false;
 
 /// CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
 /// CLONE_SYSVSEM: the only clone the filter lets through.
@@ -62,6 +67,7 @@ const clone_flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000;
 
 pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
+        \\ movq %%rsp, %%rdi
         \\ leaq stub_stack+16384(%%rip), %%rsp
         \\ xorl %%ebp, %%ebp
         \\ call stubMain
@@ -108,8 +114,10 @@ export fn stubRestore() callconv(.naked) noreturn {
     );
 }
 
-export fn stubMain() callconv(.c) noreturn {
+export fn stubMain(sp: [*]const usize) callconv(.c) noreturn {
     parent = sys(.getppid, 0, 0, 0, 0, 0, 0);
+    // The aux vector, on the kernel's stack, before that goes below.
+    fsgsbase = hwcap2(sp) & HWCAP2_FSGSBASE != 0;
     // Everything but the stub's own range: the kernel's stack, vDSO and
     // vvar, wherever ASLR put them.
     check(sys(.munmap, 0, abi.stub_base, 0, 0, 0, 0), 10);
@@ -149,6 +157,63 @@ export fn stubMain() callconv(.c) noreturn {
         doOps(c);
         exited(c, .ops_done);
     }
+}
+
+const AT_HWCAP2 = 26;
+const HWCAP2_FSGSBASE = 1 << 1;
+
+/// AT_HWCAP2 from the aux vector after argv and envp, at the entry `sp`.
+fn hwcap2(sp: [*]const usize) usize {
+    var i: usize = 1 + sp[0] + 1;
+    while (sp[i] != 0) i += 1;
+    i += 1;
+    while (sp[i] != 0) : (i += 2) {
+        if (sp[i] == AT_HWCAP2) return sp[i + 1];
+    }
+    return 0;
+}
+
+fn getFs() u64 {
+    if (fsgsbase) return asm volatile ("rdfsbase %[r]"
+        : [r] "=r" (-> u64),
+    );
+    var fs: u64 = 0;
+    _ = sys(.arch_prctl, ARCH_GET_FS, @intFromPtr(&fs), 0, 0, 0, 0);
+    return fs;
+}
+
+fn getGs() u64 {
+    if (fsgsbase) return asm volatile ("rdgsbase %[r]"
+        : [r] "=r" (-> u64),
+    );
+    var gs: u64 = 0;
+    _ = sys(.arch_prctl, ARCH_GET_GS, @intFromPtr(&gs), 0, 0, 0, 0);
+    return gs;
+}
+
+/// arch_prctl takes only bases below TASK_SIZE, and fails on others,
+/// where WRFSBASE would fault on a non-canonical one or take a kernel
+/// address, so those still go to arch_prctl, to fail as before.
+fn setFs(v: u64) void {
+    if (fsgsbase and userBase(v)) {
+        asm volatile ("wrfsbase %[v]"
+            :
+            : [v] "r" (v),
+        );
+    } else _ = sys(.arch_prctl, ARCH_SET_FS, v, 0, 0, 0, 0);
+}
+
+fn setGs(v: u64) void {
+    if (fsgsbase and userBase(v)) {
+        asm volatile ("wrgsbase %[v]"
+            :
+            : [v] "r" (v),
+        );
+    } else _ = sys(.arch_prctl, ARCH_SET_GS, v, 0, 0, 0, 0);
+}
+
+fn userBase(v: u64) bool {
+    return v < abi.user_top;
 }
 
 fn altStack(k: usize) void {
@@ -458,12 +523,10 @@ fn saveRegs(ctl: *volatile abi.Ctl, k: usize, mc: *const Mcontext) void {
             }
         }
     }
-    var fs: u64 = 0;
-    _ = sys(.arch_prctl, ARCH_GET_FS, @intFromPtr(&fs), 0, 0, 0, 0);
+    const fs = getFs();
     fs_bases[k] = fs;
     ctl.fs_base = fs;
-    var gs: u64 = 0;
-    _ = sys(.arch_prctl, ARCH_GET_GS, @intFromPtr(&gs), 0, 0, 0, 0);
+    const gs = getGs();
     gs_bases[k] = gs;
     ctl.gs_base = gs;
 }
@@ -512,11 +575,11 @@ fn loadRegs(ctl: *volatile abi.Ctl, k: usize, mc: *Mcontext) void {
     }
     if (ctl.fs_base != fs_bases[k]) {
         fs_bases[k] = ctl.fs_base;
-        _ = sys(.arch_prctl, ARCH_SET_FS, fs_bases[k], 0, 0, 0, 0);
+        setFs(fs_bases[k]);
     }
     if (ctl.gs_base != gs_bases[k]) {
         gs_bases[k] = ctl.gs_base;
-        _ = sys(.arch_prctl, ARCH_SET_GS, gs_bases[k], 0, 0, 0, 0);
+        setGs(gs_bases[k]);
     }
 }
 
