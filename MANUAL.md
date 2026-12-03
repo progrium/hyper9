@@ -2285,8 +2285,11 @@ and keys typed then wait for the next reader.
 
 **Signals and exit status.** Notes and signals map onto each other: Ctrl-C
 is `SIGINT`, a hangup `SIGHUP`, a fault `SIGSEGV`, and a Linux `kill` posts
-`linux: signal N`, which a 9front program sees as a note. A Linux program
-killed by a signal exits as a host shell would report it, 128 plus the
+`linux: signal N`, which a 9front program sees as a note. `SIGKILL`, and
+`SIGTERM` to a 9front program, post `kill`, as 9front's kill(1) does. A
+9front program a Linux program runs stays in its process group, with the
+programs it starts, so a timeout that kills the group (`kill(-pgid,
+SIGKILL)`) stops them all. A Linux program killed by a signal exits as a host shell would report it, 128 plus the
 host's number for the signal:
 
 ```sh

@@ -1682,6 +1682,12 @@ pub const Machine = struct {
         /// Set in a vfork child: its parent waits on it until the child
         /// execs or exits.
         vfork_done: ?*executor.Event = null,
+        /// A 9front process's Linux process group, kept from the Linux
+        /// program that exec'd it (or its rfork parent), so that a signal
+        /// to the group reaches it and the 9front processes it starts, and
+        /// a Linux program it execs stays in the group. 0 when it has
+        /// none: its group is then its own pid, as linuxPgid says.
+        pgid: u32 = 0,
         /// Set by the stop kick hook when a debugger asks the process to
         /// stop, so the exit loop asks the kernel at its next stop point.
         stop_flag: std.atomic.Value(bool) = .init(false),
@@ -3562,7 +3568,7 @@ pub const Machine = struct {
                 .pid = p.pid,
                 .mm = prog.mm,
                 .host = .{ .ctx = j, .kill = linuxKill, .pgidOf = linuxPgid, .prlimitOf = linuxPrlimit, .bridge = linuxBridge },
-                .pgid = p.pid,
+                .pgid = if (p.pgid != 0) p.pgid else p.pid,
                 .sid = p.pid,
                 .hwcap = caps.hwcap,
                 .hwcap2 = caps.hwcap2,
@@ -4363,7 +4369,7 @@ pub const Machine = struct {
             defer j.lock.unlock();
             for (j.procs.items) |q| {
                 const ql = q.lx;
-                const qg: ?u32 = if (ql) |x| x.pgid else null;
+                const qg: u32 = if (ql) |x| x.pgid else if (q.pgid != 0) q.pgid else q.pid;
                 // Only a group's leader stands for the process.
                 const leader = if (ql) |x| x.isLeader() else true;
                 const want = if (thread) |t|
@@ -4373,9 +4379,9 @@ pub const Machine = struct {
                 else if (pid == -1)
                     leader and q.pid != from_in.?.tgid()
                 else if (pid == 0)
-                    leader and qg != null and qg.? == from_in.?.pgid
+                    leader and qg == from_in.?.pgid
                 else
-                    leader and qg != null and qg.? == @as(u64, @intCast(-pid));
+                    leader and qg == @as(u64, @intCast(-pid));
                 // A child that hasn't run yet counts: on the executors a
                 // fork's child may wait a while for its first turn, and
                 // its parent can signal it meanwhile (a SIGKILL then
@@ -4398,7 +4404,11 @@ pub const Machine = struct {
                 .stop, .cont => continue,
                 else => {},
             };
-            _ = kern.postNote(t.pid, note, .user) catch {};
+            // A 9front process is asked to stop as 9front's kill(1) asks
+            // it: SIGTERM is a `kill` note too, which rc and other 9front
+            // programs know, where `linux: signal 15` means nothing to them.
+            const n9 = if (!t.linux and signo == lsig.SIGTERM) "kill" else note;
+            _ = kern.postNote(t.pid, n9, .user) catch {};
         }
         return 0;
     }
@@ -4417,7 +4427,7 @@ pub const Machine = struct {
         const j: *Job = @ptrCast(@alignCast(ctx));
         j.lockSpin();
         defer j.lock.unlock();
-        for (j.procs.items) |q| if (q.pid == pid) return if (q.lx) |ql| ql.pgid else q.pid;
+        for (j.procs.items) |q| if (q.pid == pid) return if (q.lx) |ql| ql.pgid else if (q.pgid != 0) q.pgid else q.pid;
         return null;
     }
 
@@ -4465,6 +4475,7 @@ pub const Machine = struct {
         c.noteMem();
         // The handler is inherited; queued notes and handler state aren't.
         c.sys.notify = p.sys.notify;
+        c.pgid = p.pgid;
         c.fork_hold = true;
         // The child may run, exit and free itself before kern.fork returns.
         const pid = c.pid;
@@ -4535,6 +4546,7 @@ pub const Machine = struct {
 
         // Committed.
         const was_linux = p.lx != null;
+        if (p.lx) |l| p.pgid = l.pgid;
         // /proc/n/mem and segment may be reading through the old space.
         p.dbgLock();
         if (was_linux) {
@@ -4571,6 +4583,11 @@ pub const Machine = struct {
         kern.setTextPath(arena.dupeSentinel(u8, prog.path, 0) catch null);
         // With ctl hang, it stops before its first instruction.
         if (kern.execHang()) p.stop_flag.store(true, .release);
+        // A Linux vfork child that execs a 9front program no longer uses
+        // its parent's memory (exec copied argv and envp out of it), so
+        // the parent goes on, as it does when the child execs a Linux
+        // program (execLinux), not only when the 9front program exits.
+        p.vforkRelease();
     }
 
     /// A loaded program: the binary's bytes, the path it was read from
