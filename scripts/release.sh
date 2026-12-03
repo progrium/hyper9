@@ -2,7 +2,8 @@
 # Builds release assets into .local/dist/<version>/ for a GitHub release:
 #
 #   h9-<version>-<target>.tar.gz|zip      MIT: h9, with hcpu, h9's own CPUs,
-#                                         as the hcpu engine
+#                                         as the hcpu engine (a .zip for
+#                                         macOS and Windows)
 #   h9-web-<version>.tar.gz               MIT: the web host
 #                                         (h9.wasm, h9-web.js, h9-node,
 #                                         the demo page and its root archive)
@@ -28,6 +29,13 @@
 #
 # H9_DIST overrides the .local/dist directory the version's folder goes in.
 #
+# SIGN_IDENTITY signs the macOS h9 and libh9 as that identity, such as
+# "Developer ID Application: Name (TEAMID)", with the hardened runtime and a
+# secure timestamp; without it they're signed ad hoc. NOTARY_PROFILE, a
+# keychain profile saved with `xcrun notarytool store-credentials`, then
+# notarizes the macOS h9 zip. A bare binary can't have a ticket stapled to
+# it, so Gatekeeper checks it online the first time it runs.
+#
 # Needs a clean checkout (tracked files). The web host's root archive
 # comes from the 386 root tree (scripts/mkroot.py --arch 386), when there
 # is one. Runs on macOS, which can build every target.
@@ -41,6 +49,14 @@ cd "$H9_ROOT"
 H9_TARGETS="aarch64-macos aarch64-linux-musl x86_64-linux-musl aarch64-windows-gnu x86_64-windows-gnu"
 
 die() { echo "release: $*" >&2; exit 1; }
+
+# "-" is codesign's ad hoc identity.
+sign_identity=${SIGN_IDENTITY:--}
+notary_profile=${NOTARY_PROFILE:-}
+[ -z "$notary_profile" ] || [ "$sign_identity" != - ] ||
+	die "NOTARY_PROFILE needs SIGN_IDENTITY (a Developer ID identity)"
+[ "$sign_identity" = - ] || [ "$(uname)" = Darwin ] ||
+	die "SIGN_IDENTITY needs macOS, for codesign"
 
 version=${1:-$(git describe --tags --always)}
 version=${version#v}
@@ -59,19 +75,32 @@ git archive HEAD | tar -x -C "$src"
 build() {
 	local prefix=$1 target=$2
 	shift 2
-	(cd "$src" && zig build -p "$prefix" -Doptimize=ReleaseSafe -Dtarget="$target" -Dversion="$version" "$@")
+	(cd "$src" && zig build -p "$prefix" -Doptimize=ReleaseSafe -Dtarget="$target" -Dversion="$version" -Dsign-identity="$sign_identity" "$@")
 }
 
-# archive <dir> <name>: <out>/<name>.zip for Windows, else .tar.gz.
+# archive <dir> <name>: <out>/<name>.zip for Windows and the macOS h9
+# (which notarytool takes as a zip), else .tar.gz. libh9's stays a
+# .tar.gz, which go-libh9 fetches.
 archive() {
 	local dir=$1 name=$2
 	case "$name" in
-	*windows*) (cd "$(dirname "$dir")" && zip -qr "$out/$name.zip" "$(basename "$dir")") ;;
+	*windows* | "h9-$version-"*macos) (cd "$(dirname "$dir")" && zip -qr "$out/$name.zip" "$(basename "$dir")") ;;
 	*) tar -czf "$out/$name.tar.gz" -C "$(dirname "$dir")" "$(basename "$dir")" ;;
 	esac
 }
 
 exe() { case "$1" in *windows*) echo "$2.exe" ;; *) echo "$2" ;; esac; }
+
+# notarize <zip>: submits it with NOTARY_PROFILE and waits for Apple's
+# verdict, failing the release unless it's accepted.
+notarize() {
+	local zip=$1 log="$work/notary.log"
+	echo "release: notarizing $(basename "$zip")"
+	xcrun notarytool submit "$zip" --keychain-profile "$notary_profile" --wait >"$log" 2>&1 || true
+	cat "$log"
+	grep -q 'status: Accepted' "$log" ||
+		die "notarization failed; see xcrun notarytool log <submission id> --keychain-profile \"$notary_profile\""
+}
 
 for t in $H9_TARGETS; do
 	name="h9-$version-$t"
@@ -81,6 +110,7 @@ for t in $H9_TARGETS; do
 	cp "$src/LICENSE" "$work/$name/LICENSE"
 	cp "$src/third_party/drawterm/LICENSE" "$work/$name/LICENSE.drawterm"
 	archive "$work/$name" "$name"
+	case "$t" in *macos) [ -z "$notary_profile" ] || notarize "$out/$name.zip" ;; esac
 done
 
 # The web host (design/epoch-0/browser-host.md): one archive for every

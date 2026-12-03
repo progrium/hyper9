@@ -9,6 +9,13 @@ VERSION 	?= 0.1-$(shell git rev-parse --short HEAD)
 ZIGARGS		?=
 BIN 		?= /usr/local/bin
 DIST_DIR	?= .local/dist
+# macOS signing. Empty SIGN_IDENTITY signs ad hoc, which runs on the Mac
+# that built it but which Gatekeeper blocks for browser downloads. A
+# "Developer ID Application: ..." identity signs for distribution, and
+# NOTARY_PROFILE (a keychain profile saved with `xcrun notarytool
+# store-credentials`) has `make dist` notarize the macOS h9 zip.
+SIGN_IDENTITY	?=
+NOTARY_PROFILE	?=
 
 # What scripts/env.sh sets up, so the tasks work without sourcing it.
 export H9_ROOT			:= $(CURDIR)
@@ -24,9 +31,9 @@ link: build
 	ln -fs "$(CURDIR)/zig-out/bin/$(NAME)" "$(BIN)/$(NAME)"
 .PHONY: link
 
-## Build h9 into zig-out/bin (signed on macOS)
+## Build h9 into zig-out/bin (signed on macOS, as SIGN_IDENTITY if set)
 build:
-	zig build $(ZIGARGS)
+	zig build $(if $(SIGN_IDENTITY),-Dsign-identity="$(SIGN_IDENTITY)") $(ZIGARGS)
 .PHONY: build
 
 ## Fetch the pinned 9front release and other sources
@@ -54,9 +61,11 @@ web:
 	zig build web $(ZIGARGS)
 .PHONY: web
 
-## Build the release archives and SHA256SUMS into .local/dist/VERSION (on macOS)
+## Build the release archives and SHA256SUMS into .local/dist/VERSION (on macOS;
+## SIGN_IDENTITY signs the macOS binaries, and NOTARY_PROFILE notarizes h9's zip)
 dist:
-	H9_DIST="$(abspath $(DIST_DIR))" ./scripts/release.sh $(VERSION)
+	H9_DIST="$(abspath $(DIST_DIR))" SIGN_IDENTITY="$(SIGN_IDENTITY)" NOTARY_PROFILE="$(NOTARY_PROFILE)" \
+		./scripts/release.sh $(VERSION)
 	ls -lah "$(DIST_DIR)/$(VERSION)"
 .PHONY: dist
 

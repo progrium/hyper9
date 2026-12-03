@@ -1264,6 +1264,9 @@ pub fn build(b: *std.Build) void {
     // For --version: scripts/release.sh passes -Dversion; otherwise git
     // describe, or build.zig.zon's version where there's no git checkout.
     const version = b.option([]const u8, "version", "Version h9 --version reports (default: git describe, else build.zig.zon's)") orelse gitVersion(b);
+    // What h9 and libh9 are signed as on macOS (the Makefile's SIGN_IDENTITY):
+    // ad hoc by default, which runs on the Mac that built them.
+    const sign_identity = b.option([]const u8, "sign-identity", "macOS codesign identity for h9 and libh9, such as \"Developer ID Application: ...\", which adds the hardened runtime and a secure timestamp for notarization (default: -, ad hoc)") orelse "-";
     const pins = b.root.root_dir.handle.readFileAlloc(b.graph.io, "scripts/pins.sh", b.allocator, .limited(1 << 16)) catch "";
 
     // The built-in root (design/epoch-0/builtin-root.md): multicall's trees for
@@ -1453,9 +1456,7 @@ pub fn build(b: *std.Build) void {
     // HVF refuses hv_vm_create without the hypervisor entitlement.
     var signed_step = &install_exe.step;
     if (os == .macos and b.graph.host.result.os.tag == .macos) {
-        const sign = b.addSystemCommand(&.{ "codesign", "--force", "--sign", "-", "--entitlements" });
-        sign.addFileArg(b.path("h9.entitlements"));
-        sign.addFileArg(h9);
+        const sign = codesign(b, sign_identity, true, h9);
         sign.step.dependOn(&install_exe.step);
         b.getInstallStep().dependOn(&sign.step);
         signed_step = &sign.step;
@@ -2087,11 +2088,19 @@ pub fn build(b: *std.Build) void {
     if (target.result.ofmt == .elf) libh9.setVersionScript(b.path("src/capi/libh9.map"));
     const libh9_dir: std.Build.InstallDir = .{ .custom = "libh9" };
     const libh9_step = b.step("libh9", "Build libh9, h9 behind a C ABI (src/capi/h9.h), into zig-out/libh9");
-    libh9_step.dependOn(&b.addInstallArtifact(libh9, .{
+    const install_libh9 = b.addInstallArtifact(libh9, .{
         .dest_dir = .{ .override = libh9_dir },
         .implib_dir = if (os == .windows) .{ .override = libh9_dir } else .disabled,
         .pdb_dir = .disabled,
-    }).step);
+    });
+    libh9_step.dependOn(&install_libh9.step);
+    // Signed like h9, so a Developer ID release's dylib passes notarization.
+    // Entitlements belong to the program that loads it, not the library.
+    if (os == .macos and b.graph.host.result.os.tag == .macos) {
+        const sign = codesign(b, sign_identity, false, b.graph.path(.install_prefix, b.fmt("libh9/{s}", .{libh9.out_filename})));
+        sign.step.dependOn(&install_libh9.step);
+        libh9_step.dependOn(&sign.step);
+    }
     libh9_step.dependOn(&b.addInstallFileWithDir(b.path("src/capi/h9.h"), libh9_dir, "h9.h").step);
 
     // docs/embedding/embed.zig, docs/embedding.md's example of embedding h9.
@@ -2210,6 +2219,22 @@ pub fn build(b: *std.Build) void {
     const install_tests_step = b.step("install-tests", "Install the engine and integration tests as zig-out/bin/engine-tests and integration-tests");
     install_tests_step.dependOn(&b.addInstallArtifact(engine_tests, .{ .dest_sub_path = b.fmt("engine-tests{s}", .{target.result.exeFileExt()}) }).step);
     install_tests_step.dependOn(&b.addInstallArtifact(integrationTests(b, target, optimize, &.{}, b.addOptions()), .{ .dest_sub_path = b.fmt("integration-tests{s}", .{target.result.exeFileExt()}) }).step);
+}
+
+/// codesign for a macOS binary, as `identity`: "-" signs ad hoc, and
+/// anything else (a Developer ID) also turns on the hardened runtime and a
+/// secure timestamp, which notarization requires. With `entitle`, it gets
+/// h9.entitlements: the hypervisor entitlement, which HVF needs, and
+/// allow-jit, which hcpu's MAP_JIT code needs under the hardened runtime.
+fn codesign(b: *std.Build, identity: []const u8, entitle: bool, file: std.Build.LazyPath) *std.Build.Step.Run {
+    const sign = b.addSystemCommand(&.{ "codesign", "--force", "--sign", identity });
+    if (!std.mem.eql(u8, identity, "-")) sign.addArgs(&.{ "--options", "runtime", "--timestamp" });
+    if (entitle) {
+        sign.addArg("--entitlements");
+        sign.addFileArg(b.path("h9.entitlements"));
+    }
+    sign.addFileArg(file);
+    return sign;
 }
 
 /// Whether this Mac can run HVF: a macOS VM reports kern.hv_support 0.

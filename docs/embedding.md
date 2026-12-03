@@ -112,7 +112,8 @@ On a Mac your build also has to sign the binary with the entitlement, as
 above, and set `SDKROOT` if Zig can't find the SDK (`scripts/env.sh` does).
 hcpu generates code in a `MAP_JIT` mapping, so a program signed with the
 hardened runtime, as notarization requires, also needs the
-`com.apple.security.cs.allow-jit` entitlement for the emulator to run.
+`com.apple.security.cs.allow-jit` entitlement for the emulator to run;
+`h9.entitlements` has both.
 
 A fetched dependency works too, pinned to a commit:
 
