@@ -36,7 +36,11 @@
 # notarizes the macOS h9 zip. A bare binary can't have a ticket stapled to
 # it, so Gatekeeper checks it online the first time it runs.
 #
-# Needs a clean checkout (tracked files). The web host's root archive
+# Needs a clean checkout (tracked files), and the built-in root's trees
+# from `zig build slim -Darch=arm64`, `-Darch=amd64`, and `-Darch=386`
+# (.local/9front/slim-<release>-<arch>), which every h9 and libh9 embeds.
+# The source copy has no .local, so the builds take them from the
+# checkout's, and fail without them. The web host's root archive
 # comes from the 386 root tree (scripts/mkroot.py --arch 386), when there
 # is one. Runs on macOS, which can build every target.
 set -euo pipefail
@@ -58,6 +62,14 @@ notary_profile=${NOTARY_PROFILE:-}
 [ "$sign_identity" = - ] || [ "$(uname)" = Darwin ] ||
 	die "SIGN_IDENTITY needs macOS, for codesign"
 
+# The built-in root (design/epoch-0/builtin-root.md): hcpu runs all three
+# architectures, so every build embeds all three trees.
+builtin_root="$H9_LOCAL/9front"
+for arch in arm64 amd64 386; do
+	[ -d "$builtin_root/slim-$NINEFRONT_RELEASE-$arch" ] ||
+		die "no $builtin_root/slim-$NINEFRONT_RELEASE-$arch for the built-in root; run zig build slim -Darch=$arch"
+done
+
 version=${1:-$(git describe --tags --always)}
 version=${version#v}
 [ -z "$(git status --porcelain --untracked-files=no)" ] ||
@@ -75,7 +87,8 @@ git archive HEAD | tar -x -C "$src"
 build() {
 	local prefix=$1 target=$2
 	shift 2
-	(cd "$src" && zig build -p "$prefix" -Doptimize=ReleaseSafe -Dtarget="$target" -Dversion="$version" -Dsign-identity="$sign_identity" "$@")
+	(cd "$src" && zig build -p "$prefix" -Doptimize=ReleaseSafe -Dtarget="$target" -Dversion="$version" -Dsign-identity="$sign_identity" \
+		-Dbuiltin-root="$builtin_root" -Drelease=true "$@")
 }
 
 # archive <dir> <name>: <out>/<name>.zip for Windows and the macOS h9
@@ -118,7 +131,7 @@ done
 name="h9-web-$version"
 web_root=()
 [ -f "$H9_LOCAL/9front/root386/386/bin/rc" ] && web_root=(-Dweb-root="$H9_LOCAL/9front/root386")
-(cd "$src" && zig build web -p "$work/build-web" -Dversion="$version" "${web_root[@]}")
+(cd "$src" && zig build web -p "$work/build-web" -Dversion="$version" -Dbuiltin-root="$builtin_root" "${web_root[@]}")
 cp -R "$work/build-web/web" "$work/$name"
 cp "$src/LICENSE" "$work/$name/LICENSE"
 cp "$src/third_party/drawterm/LICENSE" "$work/$name/LICENSE.drawterm"

@@ -431,6 +431,14 @@ release passes plain semver, `make dist VERSION=0.1.0`, which `h9
 | `libh9-<version>-<target>` | MIT | h9's C ABI as a shared library (`libh9.so`, `libh9.dylib`, or `h9.dll`) and `h9.h`, for Linux amd64 and arm64 (glibc), macOS arm64, and Windows amd64; go-libh9 fetches these |
 | `SHA256SUMS` | | checksums |
 
+Every h9 and libh9 embeds the [built-in root](design/epoch-0/builtin-root.md)'s
+trees for arm64, amd64, and 386, so make them first, with `zig build slim
+-Darch=arm64`, `-Darch=amd64`, and `-Darch=386` (each needs that
+architecture's root tree and `/sys/src`, as `zig build slim` above
+describes). The script builds from a copy of the commit, which has no
+`.local`, so it takes the trees from the checkout's `.local/9front`, builds
+with `-Drelease`, and stops before building anything if one is missing.
+
 Releases used to include `h9-emu`, a GPLv2 build of h9 for hosts without
 a usable hypervisor. hcpu replaced it, so it isn't released anymore, and
 every release asset is MIT. The script builds every binary from an unpacked `git archive` of
