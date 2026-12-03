@@ -217,7 +217,7 @@ What's left:
 
 - Whether WHP works inside an AppContainer, if the lowered token turns out not to be enough.
 - Which host threads exist when the sandbox is applied, and whether Landlock's thread sync is common enough on target kernels to rely on. The fallback, each thread making the call in turn, works everywhere, so this decides only which path is tested most. `--check` reports which one a host has.
-- Whether h9 should kill itself on the calls only an attack makes when it shares a process with someone else's program. In libh9 and go-h9, `h9.host.sandbox.apply` confines the embedder too, and a kill on `execve` takes down a program that may have had a reason to try it; the prior art returns `EPERM` for those calls for that reason. `EPERM` for embedders and a kill for the `h9` CLI is one answer.
+- Whether h9 should kill itself on the calls only an attack makes when it shares a process with someone else's program. In libh9 and go-libh9, `h9.host.sandbox.apply` confines the embedder too, and a kill on `execve` takes down a program that may have had a reason to try it; the prior art returns `EPERM` for those calls for that reason. `EPERM` for embedders and a kill for the `h9` CLI is one answer.
 - Whether `auto` should warn when no layer applies at all, or only say so in `--print`.
 - Whether `--profile=tight` should imply `require`.
 - How much of the macOS research note's "no `mach-lookup` for HVF" holds for `--gfx` and the resolver, which need some.

@@ -1,6 +1,6 @@
 //! libh9: h9.Machine behind a C ABI (src/capi/h9.h), built as a shared
 //! library by `zig build libh9`, for hosts in other languages, such as
-//! Go's github.com/progrium/go-h9. A machine is configured with the h9
+//! Go's github.com/progrium/go-libh9. A machine is configured with the h9
 //! command's flags, parsed by src/cli.zig, so the ABI stays small while
 //! the options grow. What the command does with its environment (H9ROOT,
 //! TMPDIR, proxies, the host cwd) the library leaves out, as

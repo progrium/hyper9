@@ -17,7 +17,7 @@ On macOS, HVF refuses to create a VM unless the executable is signed with the hy
 
 ## Background
 
-The `h9` command is signed by its build with [h9.entitlements](../h9.entitlements). A program that embeds h9 has to do the same in its own build, as [docs/embedding.md](../docs/embedding.md) says under "Depending on h9 from your project". When it doesn't, `hv_vm_create` returns `HV_DENIED`, and `.auto` falls back to the emulator ([src/engine/hvf.zig](../src/engine/hvf.zig)). The CLI prints a warning when that happens, but the library doesn't, so an embedder only notices that machines are slow. The same fallback is described for libh9 at the end of docs/embedding.md and in go-h9's README.
+The `h9` command is signed by its build with [h9.entitlements](../h9.entitlements). A program that embeds h9 has to do the same in its own build, as [docs/embedding.md](../docs/embedding.md) says under "Depending on h9 from your project". When it doesn't, `hv_vm_create` returns `HV_DENIED`, and `.auto` falls back to the emulator ([src/engine/hvf.zig](../src/engine/hvf.zig)). The CLI prints a warning when that happens, but the library doesn't, so an embedder only notices that machines are slow. The same fallback is described for libh9 at the end of docs/embedding.md and in go-libh9's README.
 
 Signing in the build works for Zig programs that own their `build.zig`. It doesn't work for `go run` and `go test`, which build a fresh binary in a temporary directory and run it at once, with no step in between to sign it. A Go program that loads libh9 ([libh9](libh9.md)) has no way to get HVF during development, short of `go build` followed by a manual `codesign`.
 
@@ -42,9 +42,9 @@ In the signed copy, the call returns `.entitled` at step 2, after removing the t
 
 The call is documented in docs/embedding.md next to the codesign step, as the alternative for programs whose build can't sign them, and in the section for C and other languages.
 
-go-h9 follows in its own repository, as a thin wrapper over the C call:
+go-libh9 follows in its own repository, as a thin wrapper over the C call:
 
-- An `entitle` subpackage whose `init` makes the call, so a blank import (`import _ "github.com/progrium/go-h9/entitle"`) in a `main` package or a test makes `go run` and `go test` use HVF. Go runs imported packages' `init` before `main` and before any test, so nothing of the program's has run yet.
+- An `entitle` subpackage whose `init` makes the call, so a blank import (`import _ "github.com/progrium/go-libh9/entitle"`) in a `main` package or a test makes `go run` and `go test` use HVF. Go runs imported packages' `init` before `main` and before any test, so nothing of the program's has run yet.
 - `scripts/codesign-exec.sh`, for `go test -exec`, which signs the test binary before it runs, for those who'd rather not re-exec.
 - A test that makes an HTTPS request after the re-exec, to catch the Security.framework problem above. Go's `crypto/x509` verifies certificates through Security.framework on macOS, so Go programs are the likeliest to hit it.
 
@@ -54,7 +54,7 @@ The call is explicit, rather than made inside `Machine.init` when HVF is denied.
 
 Signing in the build stays the recommended way, and the call doesn't replace it. A signed program returns at step 2 and never copies itself. The call is for builds that can't sign, which today means `go run`, `go test`, and anything else that runs a binary straight after building it.
 
-`go test -exec` with a signing script alone was considered. It works, but every `go test` needs the flag, and it does nothing for `go run`. go-h9 ships the script as well, for those who prefer it.
+`go test -exec` with a signing script alone was considered. It works, but every `go test` needs the flag, and it does nothing for `go run`. go-libh9 ships the script as well, for those who prefer it.
 
 Running machines in a signed helper process, such as the `h9` command, was rejected. It would give up what libh9 is for: machines in the program's own process, with no process per run.
 
@@ -84,7 +84,7 @@ The guest can reach nothing new. The call gives the host program the hypervisor 
 1. Add the call to the Zig module, with the entitlements built in, and to the C ABI.
 2. Add the cases above to `zig build test` on the macOS runner.
 3. Document it in docs/embedding.md.
-4. In go-h9, add the `entitle` subpackage, `scripts/codesign-exec.sh`, and the HTTPS test, and update its README.
+4. In go-libh9, add the `entitle` subpackage, `scripts/codesign-exec.sh`, and the HTTPS test, and update its README.
 
 ## Open issues
 

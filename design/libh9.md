@@ -13,7 +13,7 @@ branch: [claude/project-thread-prxykq]
 
 ## Abstract
 
-h9's machines are a Zig library, so only Zig programs can embed them. This proposal adds libh9: a shared library with a small C ABI over `Machine`, in which a machine is configured with the `h9` command's own flags. Releases ship it for Linux (glibc) on amd64 and arm64, macOS on arm64, and Windows on amd64. Its first user is go-h9, a Go package that loads it without cgo.
+h9's machines are a Zig library, so only Zig programs can embed them. This proposal adds libh9: a shared library with a small C ABI over `Machine`, in which a machine is configured with the `h9` command's own flags. Releases ship it for Linux (glibc) on amd64 and arm64, macOS on arm64, and Windows on amd64. Its first user is go-libh9, a Go package that loads it without cgo.
 
 ## Background
 
@@ -46,7 +46,7 @@ On ELF hosts, a version script exports only these names. Drawterm's C is built w
 
 **Standard I/O per run.** The proof of concept took the console's descriptors when the machine was made. A host that copies output through a pipe, as Go's `io.Writer` needs, then can't tell when a run's output is all through. Per run, the host closes its end when the run returns and waits for the copy to finish, as `os/exec` does.
 
-**A shared library, not a static one.** A static `libh9.a` would need cgo in Go, and the host's C toolchain to link Zig's output and drawterm's C, on each platform. A shared library loads into a Go program built without cgo, and cross-compiles. go-h9 fetches it from releases, since `go get` can't run the Zig build.
+**A shared library, not a static one.** A static `libh9.a` would need cgo in Go, and the host's C toolchain to link Zig's output and drawterm's C, on each platform. A shared library loads into a Go program built without cgo, and cross-compiles. go-libh9 fetches it from releases, since `go get` can't run the Zig build.
 
 **Its own library, not part of libh9ns.** The namespace kernel is built without the engines on purpose, so a namespace host stays small.
 
@@ -65,15 +65,15 @@ None new. A machine made through libh9 has the policy its flags give, compiled a
 - [x] `zig build libh9` builds libh9 and installs h9.h on Linux, macOS, and Windows.
 - [x] `zig build test` runs docs/embedding/hello.c on the hello fixture.
 - [x] `scripts/release.sh` builds the libh9 archives.
-- [ ] go-h9's tests pass against libh9 on Linux (amd64 and arm64), macOS, and Windows.
-- [ ] A release has the libh9 archives, and go-h9 is pinned to it.
+- [ ] go-libh9's tests pass against libh9 on Linux (amd64 and arm64), macOS, and Windows.
+- [ ] A release has the libh9 archives, and go-libh9 is pinned to it.
 
 ## Implementation
 
 1. src/capi.zig, src/capi/h9.h, and `zig build libh9`.
 2. docs/embedding/hello.c, and the "From C and other languages" section of docs/embedding.md.
 3. The release archives.
-4. go-h9, in its own repository, with CI that builds libh9 from this repository.
+4. go-libh9, in its own repository, with CI that builds libh9 from this repository.
 
 ## Open issues
 
