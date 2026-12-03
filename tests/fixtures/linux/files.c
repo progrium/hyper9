@@ -686,6 +686,154 @@ static void id_regs(void) {
 	printf("ok id_regs\n");
 }
 
+/* On arm64, each feature AT_HWCAP and AT_HWCAP2 name runs at EL0, and
+ * the ID registers say the same features, field by field, as Linux's do:
+ * on HVF and KVM, they're the host CPU's. A feature the CPU hasn't is
+ * SIGILL here, which names it. */
+#if defined(__aarch64__)
+#include <setjmp.h>
+static sigjmp_buf hw_jb;
+static void hw_ill(int sig) {
+	(void)sig;
+	siglongjmp(hw_jb, 1);
+}
+struct hwfeat {
+	const char *name;
+	int word, bit;
+	int reg; /* index into regs below, or -1 */
+	int shift, min, sgn;
+	unsigned insn; /* run with x9 at a zeroed, aligned buffer; 0 for none */
+};
+static const struct hwfeat hwfeats[] = {
+	{"fp", 0, 0, 0, 16, 0, 1, 0},
+	{"asimd", 0, 1, 0, 20, 0, 1, 0},
+	{"aes", 0, 3, 2, 4, 1, 0, 0x4e284820},
+	{"pmull", 0, 4, 2, 4, 2, 0, 0x0ee2e020},
+	{"sha1", 0, 5, 2, 8, 1, 0, 0x5e280820},
+	{"sha2", 0, 6, 2, 12, 1, 0, 0x5e024020},
+	{"crc32", 0, 7, 2, 16, 1, 0, 0x1acb514a},
+	{"atomics", 0, 8, 2, 20, 2, 0, 0xb8ea012b},
+	{"fphp", 0, 9, 0, 16, 1, 1, 0x1ee22820},
+	{"asimdhp", 0, 10, 0, 20, 1, 1, 0x4e421420},
+	{"asimdrdm", 0, 12, 2, 28, 1, 0, 0x6e828420},
+	{"jscvt", 0, 13, 3, 12, 1, 0, 0x1e7e000a},
+	{"fcma", 0, 14, 3, 16, 1, 0, 0x6e82c420},
+	{"lrcpc", 0, 15, 3, 20, 1, 0, 0x38bfc12a},
+	{"dcpop", 0, 16, 3, 0, 1, 0, 0xd50b7c29},
+	{"sha3", 0, 17, 2, 32, 1, 0, 0xce020c20},
+	{"sm3", 0, 18, 2, 36, 1, 0, 0xce420c20},
+	{"sm4", 0, 19, 2, 40, 1, 0, 0xcec08420},
+	{"asimddp", 0, 20, 2, 44, 1, 0, 0x4e829420},
+	{"sha512", 0, 21, 2, 12, 2, 0, 0xce628020},
+	{"asimdfhm", 0, 23, 2, 48, 1, 0, 0x0e22ec20},
+	{"dit", 0, 24, 0, 48, 1, 0, 0xd503405f},
+	{"uscat", 0, 25, 6, 32, 1, 0, 0},
+	{"ilrcpc", 0, 26, 3, 20, 2, 0, 0x9940012a},
+	{"flagm", 0, 27, 2, 52, 1, 0, 0xd500401f},
+	{"ssbs", 0, 28, 1, 4, 2, 0, 0xd503403f},
+	{"sb", 0, 29, 3, 36, 1, 0, 0xd50330ff},
+	{"dcpodp", 1, 0, 3, 0, 2, 0, 0xd50b7d29},
+	{"flagm2", 1, 7, 2, 52, 2, 0, 0xd500405f},
+	{"frint", 1, 8, 3, 32, 1, 0, 0x1e284020},
+	{"i8mm", 1, 13, 3, 52, 1, 0, 0x4e82a420},
+	{"bf16", 1, 14, 3, 44, 1, 0, 0x6e42fc20},
+	{"dgh", 1, 15, 3, 48, 1, 0, 0xd50320df},
+	{"rng", 1, 16, 2, 60, 1, 0, 0xd53b240a},
+	{"afp", 1, 20, 5, 44, 1, 0, 0},
+	{"rpres", 1, 21, 4, 4, 1, 0, 0},
+	{"ebf16", 1, 32, 3, 44, 2, 0, 0},
+	{"cssc", 1, 34, 4, 52, 1, 0, 0xdac0214a},
+	{"rprfm", 1, 35, 4, 48, 1, 0, 0xf8aa4938},
+	{"hbc", 1, 44, 4, 20, 1, 0, 0x54000030},
+	{"lrcpc3", 1, 46, 3, 20, 3, 0, 0x994b192a},
+	{"lse128", 1, 47, 2, 20, 3, 0, 0x192b112a},
+};
+/* Runs one instruction, from a page of its own, as the CPU decodes it. */
+static int hw_run(unsigned insn, void *buf) {
+	static unsigned *code;
+	if (!code) {
+		code = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (code == MAP_FAILED) return -1;
+	}
+	code[0] = insn;
+	code[1] = 0xd65f03c0; /* ret */
+	__builtin___clear_cache((char *)code, (char *)(code + 2));
+	register void *x9 __asm__("x9") = buf;
+	__asm__ volatile("blr %1" : "+r"(x9) : "r"(code) : "x10", "x11", "x30", "v0", "v1", "v2", "v3", "cc", "memory");
+	return 0;
+}
+#endif
+
+static void hwcaps(void) {
+#if defined(__aarch64__)
+	unsigned long caps[2] = {getauxval(AT_HWCAP), getauxval(AT_HWCAP2)};
+	unsigned long regs[7];
+	/* PFR0, PFR1, ISAR0, ISAR1, ISAR2, MMFR1, MMFR2 */
+	__asm__ volatile("mrs %0, s3_0_c0_c4_0" : "=r"(regs[0]));
+	__asm__ volatile("mrs %0, s3_0_c0_c4_1" : "=r"(regs[1]));
+	__asm__ volatile("mrs %0, s3_0_c0_c6_0" : "=r"(regs[2]));
+	__asm__ volatile("mrs %0, s3_0_c0_c6_1" : "=r"(regs[3]));
+	__asm__ volatile("mrs %0, s3_0_c0_c6_2" : "=r"(regs[4]));
+	__asm__ volatile("mrs %0, s3_0_c0_c7_1" : "=r"(regs[5]));
+	__asm__ volatile("mrs %0, s3_0_c0_c7_2" : "=r"(regs[6]));
+	static unsigned long buf[8] __attribute__((aligned(16)));
+	int bad = 0;
+	struct sigaction sa = {.sa_handler = hw_ill}, old;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGILL, &sa, &old);
+	for (unsigned i = 0; i < sizeof hwfeats / sizeof hwfeats[0]; i++) {
+		const struct hwfeat *f = &hwfeats[i];
+		int has = (caps[f->word] >> f->bit) & 1;
+		int field = (regs[f->reg] >> f->shift) & 0xf;
+		if (f->sgn && field >= 8) field -= 16;
+		if (has != (field >= f->min)) {
+			printf("FAIL hwcaps: %s is %d in AT_HWCAP%s but its ID field is %d\n", f->name, has, f->word ? "2" : "", field);
+			failed = bad = 1;
+			break;
+		}
+		if (!has || !f->insn) continue;
+		memset(buf, 0, sizeof buf);
+		if (sigsetjmp(hw_jb, 1)) {
+			printf("FAIL hwcaps: %s is in AT_HWCAP%s but SIGILL\n", f->name, f->word ? "2" : "");
+			failed = bad = 1;
+			break;
+		}
+		hw_run(f->insn, buf);
+	}
+	sigaction(SIGILL, &old, 0);
+	if (bad) return;
+	/* /proc/cpuinfo names the same features. */
+	FILE *fp = fopen("/proc/cpuinfo", "r");
+	CHECK("hwcaps", fp != NULL);
+	char line[1024];
+	int seen = 0;
+	while (fgets(line, sizeof line, fp)) {
+		if (strncmp(line, "Features", 8)) continue;
+		seen = 1;
+		for (unsigned i = 0; i < sizeof hwfeats / sizeof hwfeats[0]; i++) {
+			const struct hwfeat *f = &hwfeats[i];
+			char want[32];
+			snprintf(want, sizeof want, " %s ", f->name);
+			char *nl = strchr(line, '\n');
+			if (nl) *nl = ' ';
+			char *colon = strchr(line, ':');
+			int named = colon && strstr(colon, want) != NULL;
+			int has = (caps[f->word] >> f->bit) & 1;
+			if (named != has) {
+				printf("FAIL hwcaps: cpuinfo %s %s\n", named ? "names" : "leaves out", f->name);
+				failed = 1;
+				fclose(fp);
+				return;
+			}
+		}
+		break;
+	}
+	fclose(fp);
+	CHECK("hwcaps", seen);
+#endif
+	printf("ok hwcaps\n");
+}
+
 /* On x86-64, CPUID shows no AVX feature, in any leaf, when it shows no
  * AVX: KVM and the emulator hide AVX, and Zig takes AVX10 (leaf 0x24)
  * on its own. The sud engine runs on the host's CPU, which has it or
@@ -1416,6 +1564,7 @@ int main(int argc, char **argv) {
 		if (all || !strcmp(n, "madv_free")) madv_free();
 		if (all || !strcmp(n, "madv_release")) madv_release();
 		if (all || !strcmp(n, "id_regs")) id_regs();
+		if (all || !strcmp(n, "hwcaps")) hwcaps();
 		if (all || !strcmp(n, "sysv_shm")) sysv_shm();
 		if (all || !strcmp(n, "map_exit")) map_exit();
 		if (all || !strcmp(n, "shared_sem")) shared_sem();

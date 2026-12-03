@@ -3060,7 +3060,7 @@ pub const Machine = struct {
                     if (m.arch == .arm64 and f.access == .exec and f.addr == u.pc() and l.mm.touched(f.addr)) {
                         var w: [4]u8 = undefined;
                         if (l.readMem(f.addr, &w)) |_| {
-                            if (lexec.emulateIdRead(std.mem.readInt(u32, &w, .little), l.hwcap)) |r| {
+                            if (lexec.emulateIdRead(std.mem.readInt(u32, &w, .little), .{ .hwcap = l.hwcap, .hwcap2 = l.hwcap2 })) |r| {
                                 if (r.rt != 31) u.arm64.r[r.rt] = r.value;
                                 u.arm64.pc += 4;
                                 vcpu.setUreg(&u);
@@ -3499,6 +3499,7 @@ pub const Machine = struct {
         defer if (interp_src) |s| s.put();
         var random: [16]u8 = undefined;
         m.entropy(&random);
+        const caps = lexec.hwcap(m.arch, m.engine);
         const prog = lexec.build(m.gpa, m.engine, .{
             .arch = m.arch,
             .exe = &exe,
@@ -3508,6 +3509,7 @@ pub const Machine = struct {
             .path = path,
             .argv = argv,
             .envp = envp,
+            .hwcaps = caps,
             .random = random,
         }) catch |err| return failWith(switch (err) {
             error.BadElf, error.NotElf => ebadexec,
@@ -3546,7 +3548,8 @@ pub const Machine = struct {
                 .host = .{ .ctx = j, .kill = linuxKill, .pgidOf = linuxPgid, .prlimitOf = linuxPrlimit, .bridge = linuxBridge },
                 .pgid = p.pid,
                 .sid = p.pid,
-                .hwcap = lexec.hwcap(m.arch, m.engine),
+                .hwcap = caps.hwcap,
+                .hwcap2 = caps.hwcap2,
                 .vdso = prog.vdso,
                 .ncpu = j.ncpu,
                 .mem_limit = m.plan.memory orelse engine.default_memory,
@@ -4253,7 +4256,10 @@ pub const Machine = struct {
         if (eq(u8, name, "cpuinfo")) {
             for (0..ncpu) |i| {
                 if (arm) {
-                    w.print("processor\t: {d}\nBogoMIPS\t: 48.00\nFeatures\t: fp asimd cpuid\nCPU implementer\t: 0x00\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n\n", .{i}) catch {};
+                    // Features names what AT_HWCAP does (lexec.hwcap).
+                    w.print("processor\t: {d}\nBogoMIPS\t: 48.00\nFeatures\t: ", .{i}) catch {};
+                    engine.arm64_hwcap.writeNames(&w, lexec.hwcap(.arm64, j.m.engine)) catch {};
+                    w.writeAll("\nCPU implementer\t: 0x00\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n\n") catch {};
                 } else if (j.m.arch == .amd64) {
                     // x86-64-v2, which hx64 has, and every host the other
                     // engines run amd64 on.
