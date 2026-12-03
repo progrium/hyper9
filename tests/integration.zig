@@ -9298,6 +9298,16 @@ test "a thread spinning on sched_yield lets the epoll_wait its write woke return
     try netCase(&le, &.{ "--cpus", "1", "/mnt/term/cwd/net", "eventfd_waker" }, "ok eventfd_waker\n");
 }
 
+// Go's netpoller registers a command's output pipe edge-triggered for IN,
+// OUT, and RDHUP; once the command exits and the hangup is reported, a
+// wait sleeps until something changes rather than asking again at once,
+// which held the browser host's one executor until the timeout (#418).
+test "an edge-triggered epoll entry for a hung-up pipe sleeps after its hangup is reported [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/net", "hup_et" }, "ok hup_et\n");
+}
+
 test "F_DUPFD in several threads takes a free fd without replacing one another thread just opened [linux-net]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
