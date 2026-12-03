@@ -6,7 +6,7 @@ created: 2026-11-26
 authors: [progrium]
 depends: [linux-pty, linux-threads]
 areas: [linux, kern]
-branch: [claude/project-thread-y513dt]
+branch: [claude/project-thread-y513dt, claude/project-thread-1zgg16]
 ---
 
 # Proposal: Linux terminals in 9front windows
@@ -138,6 +138,8 @@ Integration cases on the headless screen, tagged `[linux-window-tty]`, with the 
 - [x] `test "read -s in ash reads a line without echoing it [linux-window-tty]"`
 - [x] `test "Ctrl-C in raw mode sends SIGINT to the foreground group [linux-window-tty]"`
 - [x] `test "stty size follows vt's LINES and COLS, and a resize sends SIGWINCH and not SIGINT [linux-window-tty]"`
+- [x] `test "Backspace, which 9front's terminals send as ^H, erases in a canonical read [linux-window-tty]"`
+- [x] `test "a Linux program under vt doesn't inherit LINES, which would outlast a resize [linux-window-tty]"`
 - [x] `test "a resize seen by two threads of one process is consumed once [linux-window-tty]"`
 - [x] `test "an interrupt that isn't a resize still sends SIGINT [linux-window-tty]"`
 - [x] `test "the window is back in cooked mode for rc after the program exits [linux-window-tty]"`

@@ -4183,7 +4183,8 @@ const IFREQ = 40;
 fn ifIoctl(p: *Process, req: u32, arg: u64) Err!i64 {
     var ab: [32]netlink.Addr = undefined;
     var lb: [2]netlink.Addr = undefined;
-    const addrs = ifAddrs(&ab, &lb);
+    var hb: [32]kc.IfAddr = undefined;
+    const addrs = ifAddrs(&ab, &lb, &hb);
     // The guest's struct ifreq: 32 bytes on i386, whose ifmap's longs are
     // 4 bytes each. Reading or writing 40 there runs past the struct.
     const size: usize = if (p.is32()) 32 else IFREQ;
@@ -7109,13 +7110,13 @@ fn netlinkSocket(p: *Process, type_in: u32, protocol: u32) i64 {
 
 /// The interface addresses a machine's programs see: the host's where the
 /// machine has a network (#I isn't masked) and the host lists them;
-/// loopback otherwise. `ab` and `lb` hold them.
-fn ifAddrs(ab: *[32]netlink.Addr, lb: *[2]netlink.Addr) []const netlink.Addr {
-    var hb: [32]kc.IfAddr = undefined;
+/// loopback otherwise. `ab` and `lb` hold them, and `hb` the host's
+/// list, which their names point into, so it has to outlive them too.
+fn ifAddrs(ab: *[32]netlink.Addr, lb: *[2]netlink.Addr, hb: *[32]kc.IfAddr) []const netlink.Addr {
     var addrs: []const netlink.Addr = netlink.loopback(kc.hostHasV6(), lb);
     if (kern.open("#I", kern.OREAD)) |ip| {
         kern.close(ip) catch {};
-        const host = kc.hostIfAddrs(&hb);
+        const host = kc.hostIfAddrs(hb);
         for (host, 0..) |*h, i| ab[i] = .{
             // Linux calls loopback lo, where macOS and the BSDs say lo0
             // and Windows a long description; programs look for lo.
@@ -7135,7 +7136,8 @@ fn ifAddrs(ab: *[32]netlink.Addr, lb: *[2]netlink.Addr) []const netlink.Addr {
 fn netlinkSend(p: *Process, fd: i32, req: []const u8) Err!i64 {
     var ab: [32]netlink.Addr = undefined;
     var lb: [2]netlink.Addr = undefined;
-    const addrs = ifAddrs(&ab, &lb);
+    var hb: [32]kc.IfAddr = undefined;
+    const addrs = ifAddrs(&ab, &lb, &hb);
     var out: std.ArrayList([]u8) = .empty;
     defer {
         for (out.items) |m| p.gpa.free(m);

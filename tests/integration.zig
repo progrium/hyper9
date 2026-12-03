@@ -8915,7 +8915,7 @@ fn windowCase(le: *const LinuxEnv, kind: WindowKind, body: []const u8, buf: []u8
     try s.init();
     defer s.deinit();
     const io = std.testing.io;
-    for ([_][2][]const u8{ .{ "esc", "\x1b" }, .{ "ctlc", "\x03" }, .{ "escup", "\x1b\x1b[A" } }) |f|
+    for ([_][2][]const u8{ .{ "esc", "\x1b" }, .{ "ctlc", "\x03" }, .{ "escup", "\x1b\x1b[A" }, .{ "bs", "\x08" } }) |f|
         try s.tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
     // In the cwd, so the Linux view has it too, for its execve of itself.
     try std.Io.Dir.cwd().copyFile(try hostPath(le.fixtures, "wintty"), s.tmp.dir, "wintty", io, .{});
@@ -9037,6 +9037,32 @@ test "stty size follows vt's LINES and COLS, and a resize sends SIGWINCH and not
     try std.testing.expect(!std.mem.eql(u8, before, after_line));
     try expectLine(log, try std.fmt.bufPrint(&rb, "winch {s}", .{after_line[3..]}));
     try expectLine(log, "ok winch ints 0 winches 1");
+}
+
+test "Backspace, which 9front's terminals send as ^H, erases in a canonical read [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    const log = try windowCase(&le, .vt,
+        \\t $B' sh -c ''read x; echo got $x'' >>'$L
+        \\echo -n abcX >/dev/kbdin; sleep 1
+        \\k bs
+        \\t ''
+    , &buf);
+    try expectLine(log, "got abc");
+}
+
+test "a Linux program under vt doesn't inherit LINES, which would outlast a resize [linux-window-tty]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    var buf: [4096]u8 = undefined;
+    // ncurses and busybox take LINES over TIOCGWINSZ.
+    const log = try windowCase(&le, .vt,
+        \\t 'test -e /env/LINES && echo vt has LINES >>'$L
+        \\t $B' sh -c ''echo lines ${LINES-unset}'' >>'$L
+    , &buf);
+    try expectLine(log, "vt has LINES");
+    try expectLine(log, "lines unset");
 }
 
 test "a resize seen by two threads of one process is consumed once [linux-window-tty]" {
@@ -9345,6 +9371,17 @@ test "netlink lists loopback for getifaddrs, and a listener on 127.0.0.1 reports
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
     try netCase(&le, &.{ "--net=enable", "/mnt/term/cwd/net", "ifaddrs" }, "ok ifaddrs\n");
+}
+
+// The host's interfaces keep their names: btop reads
+// /sys/class/net/NAME/statistics for each link, and died on an empty one.
+test "netlink names every link, the host's as well as lo [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    const r = try runLinux(&le, false, &.{ "--net=enable", "/bin/sh", "-c", "ip -o link 2>/dev/null | awk -F': ' '{ n++ } $2 == \"\" { bad++ } END { print (n > 0 && !bad) ? \"named\" : \"nameless \" bad }'" });
+    defer r.deinit();
+    errdefer std.debug.print("stdout: {s}\nstderr: {s}\n", .{ r.out, r.err });
+    try std.testing.expectEqualStrings("named\n", r.out);
 }
 
 test "a netlink MSG_PEEK|MSG_TRUNC read sizes the next message and leaves it queued [linux-net]" {
