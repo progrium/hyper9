@@ -672,7 +672,14 @@ export class GfxHost {
     this.pastes = [];   // pasted texts, as UTF-8
     this.waiter = null;
     this.memory = null;
-    this.raf = typeof requestAnimationFrame === 'function' ? (f) => requestAnimationFrame(f) : (f) => setTimeout(f, 16);
+    // An animation frame or a timer, whichever is first. Frames stop while
+    // the machine is busy; timers don't.
+    this.raf = (f) => {
+      let ran = false;
+      const run = () => { if (!ran) { ran = true; f(); } };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+      setTimeout(run, 32);
+    };
   }
 
   #push(...ev) {
