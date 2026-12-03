@@ -192,6 +192,10 @@ pub const Engine = struct {
     ram_fd: i32,
     stub_fd: i32,
     watch: Watch = .{},
+    /// Guards which stub thread each vCPU owns, across spaces and vCPUs
+    /// that come and go: `State.owned_in`, and `AddressSpace.Thread.owner`
+    /// as it's set or cleared. Taken before a space's `lock`.
+    own_lock: std.atomic.Mutex = .unlocked,
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, opts: engine.Options) engine.CreateError!*Engine {
         if (opts.arch != .amd64) return error.WrongArch;
@@ -665,7 +669,7 @@ pub const AddressSpace = struct {
     /// one and keeps the FP state `Extra` doesn't carry (AVX's upper
     /// halves), and whether it's running now.
     const Thread = struct {
-        owner: ?*const State = null,
+        owner: ?*State = null,
         busy: bool = false,
         /// Started and ready; false while starting, and for good if
         /// starting it failed.
@@ -772,6 +776,16 @@ pub const AddressSpace = struct {
     }
 
     pub fn destroy(as: *AddressSpace) void {
+        // The vCPUs that own threads here forget it, so none reaches back
+        // into the space once it's freed. Owners are live: a vCPU gives
+        // up its thread before it's destroyed (`State.disown`).
+        {
+            lockSlow(&as.engine.own_lock);
+            defer as.engine.own_lock.unlock();
+            for (as.threads[1..as.nthreads]) |t| if (t.owner) |o| {
+                if (o.owned_in == as) o.owned_in = null;
+            };
+        }
         as.engine.watch.remove(as);
         if (as.stub) |*s| s.stop(as.nthreads);
         const gpa = as.engine.gpa;
@@ -831,40 +845,71 @@ pub const AddressSpace = struct {
     /// The stub thread for vCPU `v` to run on: the one it ran last if
     /// that's free, else an unowned one, a new one, or any free one, in
     /// that order.
+    ///
+    /// A vCPU owns at most one thread, in one space, and gives it up when
+    /// it leaves the space or is destroyed (`State.disown`), so the next
+    /// vCPU takes it. A vfork child runs in its parent's space on a vCPU
+    /// of its own, and without that each one left its thread owned by a
+    /// vCPU that was gone, and the next started another, up to the limit.
     fn takeThread(as: *AddressSpace, s: *Stub, v: *State) engine.Error!usize {
-        as.lockSpin();
-        const k = pick: {
+        {
+            as.lockSpin();
+            defer as.lock.unlock();
             const last = v.thread;
             if (last > 0 and last < as.nthreads) {
                 const t = &as.threads[last];
-                if (t.owner == v and t.ready and !t.busy) break :pick last;
+                if (t.owner == v and t.ready and !t.busy) {
+                    t.busy = true;
+                    return last;
+                }
             }
+        }
+        const ol = &as.engine.own_lock;
+        lockSlow(ol);
+        // It owns one elsewhere only if it moved here without
+        // `setAddressSpace`, which never happens; but if so, it goes.
+        if (v.owned_in) |o| if (o != as) v.disownLocked();
+        as.lockSpin();
+        const k = pick: {
             for (as.threads[1..as.nthreads], 1..) |t, i| {
-                if (t.owner == null and t.ready) break :pick i;
+                if (t.owner == null and t.ready and !t.busy) break :pick i;
             }
             if (as.nthreads < abi.max_threads) {
                 const i = as.nthreads;
                 as.nthreads += 1;
-                as.threads[i] = .{ .owner = v, .busy = true };
+                as.threads[i] = .{ .busy = true };
+                as.own(v, i);
                 as.lock.unlock();
+                ol.unlock();
                 try as.startThread(s, i);
                 as.lockSpin();
                 as.threads[i].ready = true;
                 as.lock.unlock();
-                v.thread = i;
                 return i;
             }
             for (as.threads[1..as.nthreads], 1..) |t, i| {
                 if (t.ready and !t.busy) break :pick i;
             }
             as.lock.unlock();
+            ol.unlock();
             return error.HypervisorFailed;
         };
-        as.threads[k].owner = v;
         as.threads[k].busy = true;
+        as.own(v, k);
         as.lock.unlock();
-        v.thread = k;
+        ol.unlock();
         return k;
+    }
+
+    /// Makes `v` thread `k`'s owner, and its last thread here no longer
+    /// its. Called with the engine's `own_lock` and `lock` held.
+    fn own(as: *AddressSpace, v: *State, k: usize) void {
+        const last = v.thread;
+        if (v.owned_in == as and last > 0 and last < as.nthreads and as.threads[last].owner == v)
+            as.threads[last].owner = null;
+        as.threads[k].owner = v;
+        v.owned_in = as;
+        v.thread = k;
     }
 
     fn putThread(as: *AddressSpace, k: usize) void {
@@ -899,6 +944,9 @@ const State = struct {
     extra: engine.X86Extra = .init,
     /// The stub thread it last ran on, in whichever space; 0 for none.
     thread: usize = 0,
+    /// The space where it owns `thread`, while it's live; under the
+    /// engine's `own_lock`.
+    owned_in: ?*AddressSpace = null,
     /// Guards `kicked` and `running` between `run` and `kick`.
     lock: std.atomic.Mutex = .unlocked,
     kicked: bool = false,
@@ -910,16 +958,39 @@ const State = struct {
     fn lockSpin(s: *State) void {
         while (!s.lock.tryLock()) std.atomic.spinLoopHint();
     }
+
+    /// Gives up the thread it owns, if any, so another vCPU can take it.
+    fn disown(s: *State) void {
+        const own = &s.engine.own_lock;
+        lockSlow(own);
+        defer own.unlock();
+        s.disownLocked();
+    }
+
+    /// `disown`, with the engine's `own_lock` held.
+    fn disownLocked(s: *State) void {
+        const as = s.owned_in orelse return;
+        s.owned_in = null;
+        as.lockSpin();
+        defer as.lock.unlock();
+        const k = s.thread;
+        if (k > 0 and k < as.nthreads and as.threads[k].owner == s) as.threads[k].owner = null;
+    }
 };
 
 pub const Vcpu = struct {
     s: *State,
 
     pub fn destroy(v: *Vcpu) void {
+        v.s.disown();
         v.s.engine.gpa.destroy(v.s);
     }
 
+    /// The space it leaves may be gone already (an exec destroys the old
+    /// one before the next run sets the new), so only `owned_in`, which
+    /// the space clears as it goes, is followed back to it.
     pub fn setAddressSpace(v: *Vcpu, as: *AddressSpace) engine.Error!void {
+        if (v.s.as != as) v.s.disown();
         v.s.as = as;
     }
 

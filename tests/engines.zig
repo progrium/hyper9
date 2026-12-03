@@ -280,6 +280,70 @@ test "a stub killed from outside is noticed with no run waiting on it [native-ba
     try std.testing.expectError(error.HypervisorFailed, v.run());
 }
 
+test "a vfork child's stub thread goes to the next child [native-backend]" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var b = engine.create(gpa, io, .sud, .{ .arch = .amd64 }) catch |e| switch (e) {
+        error.HypervisorUnavailable, error.EngineNotBuilt, error.WrongArch => return error.SkipZigTest,
+        else => return e,
+    };
+    defer b.destroy();
+    const code = [_]u8{
+        0x0f, 0x05, // 1: syscall
+        0xeb, 0xfc, // jmp   1b
+    };
+    const page = try b.allocPages(1);
+    defer b.freePages(page);
+    @memcpy(page[0..code.len], &code);
+    const as = try b.newAddressSpace();
+    defer as.destroy();
+    try as.map(0x200000, page, .{ .exec = true });
+    defer as.unmap(0x200000);
+    const u: engine.Ureg = .{ .amd64 = .{ .pc = 0x200000, .flags = 0x202 } };
+    var parent = try b.createVcpu();
+    defer parent.destroy();
+    try parent.setAddressSpace(as);
+    parent.setUreg(&u);
+    try std.testing.expect(try parent.run() == .syscall);
+    const stub = try onlyChild();
+    // Each child runs in the parent's space on a vCPU of its own, then
+    // exits there, or execs: moves to a space of its own, which goes
+    // first, before the vCPU.
+    for (0..8) |i| {
+        var child = try b.createVcpu();
+        try child.setAddressSpace(as);
+        child.setUreg(&u);
+        try std.testing.expect(try child.run() == .syscall);
+        if (i % 2 == 1) {
+            const nas = try b.newAddressSpace();
+            try nas.map(0x200000, page, .{ .exec = true });
+            try child.setAddressSpace(nas);
+            child.setUreg(&u);
+            try std.testing.expect(try child.run() == .syscall);
+            nas.unmap(0x200000);
+            nas.destroy();
+        }
+        child.destroy();
+        try std.testing.expect(try parent.run() == .syscall);
+    }
+    // The control thread, the parent's, and the one the children took
+    // in turn.
+    try std.testing.expectEqual(3, try taskCount(stub));
+}
+
+/// How many threads process `pid` has.
+fn taskCount(pid: i32) !usize {
+    const io = std.testing.io;
+    var pb: [64]u8 = undefined;
+    var dir = try std.Io.Dir.openDirAbsolute(io, try std.fmt.bufPrint(&pb, "/proc/{d}/task", .{pid}), .{ .iterate = true });
+    defer dir.close(io);
+    var n: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |_| n += 1;
+    return n;
+}
+
 /// The pid of this process's one child, from /proc's stat files.
 fn onlyChild() !i32 {
     const io = std.testing.io;
