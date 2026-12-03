@@ -178,6 +178,9 @@ const Integration = struct {
     /// cases' 9P servers (H9_TEST_SERVER), since the web host can't listen.
     server: ?std.Build.LazyPath = null,
     server_step: *std.Build.Step = undefined,
+    /// With `web`: h9-node runs its executor in a worker_threads Worker,
+    /// with ops as messages (design/web-executors.md, split mode).
+    split: bool = false,
 };
 
 /// Runs tests/integration.zig against the h9 binary. `filters` selects
@@ -227,6 +230,7 @@ fn addIntegrationRun(b: *std.Build, tests: *std.Build.Step.Compile, it: Integrat
     if (guest_test) run.setEnvironmentVariable("H9_TEST_GUEST_TOOLS", "1");
     if (it.arch) |a| run.setEnvironmentVariable("H9_TEST_ARCH", a);
     if (it.web) run.setEnvironmentVariable("H9_TEST_WEB", "1");
+    if (it.split) run.setEnvironmentVariable("H9_NODE_SPLIT", "1");
     run.setEnvironmentVariable("H9_TEST_ROOT", root);
     run.setEnvironmentVariable("H9_TEST_ENGINES", engines);
     // The Linux fixtures and the Alpine roots from scripts/fetch.sh
@@ -823,7 +827,7 @@ fn addWeb(b: *std.Build, optimize: std.lang.Optimize, parts: ModuleParts, gfx: G
     const dir: std.Build.InstallDir = .{ .custom = "web" };
     const all = b.step("web-install", "");
     all.dependOn(&b.addInstallFileWithDir(asyncifyWasm(b, exe, optimize, true), dir, "h9.wasm").step);
-    for ([_][]const u8{ "h9-web.js", "h9-node", "worker.js", "wasi-mem.js", "statictree.js", "index.html", "package.json" }) |f|
+    for ([_][]const u8{ "h9-web.js", "h9-node", "worker.js", "executor.js", "wasi-mem.js", "statictree.js", "index.html", "package.json" }) |f|
         all.dependOn(&b.addInstallFileWithDir(b.path(b.pathJoin(&.{ "src/web", f })), dir, f).step);
     return .{ .exe = exe, .install = all };
 }
@@ -1654,6 +1658,9 @@ pub fn build(b: *std.Build) void {
     // own 386 CPU (h86), with the root's 386 binaries
     // (design/epoch-0/browser-host.md), or with -Darch=arm64 on ha64.
     const test_web = b.option(bool, "web", "Run the integration cases on the web host under Node (386, or arm64 with -Darch=arm64)") orelse false;
+    // -Dweb-split runs them with h9-node's executor in its own Worker
+    // (design/web-executors.md, split mode).
+    const test_web_split = b.option(bool, "web-split", "With -Dweb, run h9-node's executor in a worker_threads Worker (split mode)") orelse false;
     const engine_list = if (test_web) want_engines orelse "hcpu" else if (want_engines) |w| w else if (engines.items.len > 0) engines.items else "auto";
     const it: Integration = if (test_web) .{
         .bin = b.graph.path(.install_prefix, "web/h9-node"),
@@ -1664,6 +1671,7 @@ pub fn build(b: *std.Build) void {
         // emulator.
         .server = if (emu != .none) h9 else null,
         .server_step = signed_step,
+        .split = test_web_split,
     } else .{ .bin = h9, .arch = test_arch, .web = false, .step = signed_step };
 
     // Runs real binaries through the h9 CLI; skipped without a root tree.

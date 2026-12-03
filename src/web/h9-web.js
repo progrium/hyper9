@@ -1,9 +1,12 @@
 // h9's JS host (design/epoch-0/browser-host.md): instantiates h9.wasm, runs
 // its executor (src/kern/sched/web.zig) on JavaScript Promise Integration,
 // does the ops its tasks wait on, and compiles the modules its JIT builds
-// (wasmJit). The same code runs under Node
-// (h9-node) and in a Web Worker (worker.js), with the page's side of it in
-// createMachine.
+// (wasmJit). A machine's host side (MachineHost), which owns its
+// JavaScript objects, and its executor, which runs h9.wasm, are split
+// (design/web-executors.md): on a page, the host side is a Worker
+// (worker.js) and the executor a Worker it starts (executor.js); under
+// Node (h9-node) they share a thread, or with H9_NODE_SPLIT=1 the
+// executor is a worker_threads Worker. The page's side is createMachine.
 
 import { openStatic, StaticTree, Session } from './statictree.js';
 
@@ -142,8 +145,6 @@ export function wasmJit({ memory, table, exports, log = console.error }) {
   };
 }
 
-// Runs fn on a later turn of the event loop. setTimeout(0) is clamped to
-// 4 ms after a few nested calls, which would throttle every idle.
 /**
  * An import that waits on JavaScript, as an op (src/kern/sched/web.zig):
  * run() makes it start f and return the op's id at once, and the task
@@ -153,6 +154,8 @@ export function wasmJit({ memory, table, exports, log = console.error }) {
  */
 const asOp = (f) => ({ op: f });
 
+// Runs fn on a later turn of the event loop. setTimeout(0) is clamped to
+// 4 ms after a few nested calls, which would throttle every idle.
 const nextTask = (() => {
   if (typeof setImmediate === 'function') return (fn) => setImmediate(fn);
   const ch = new MessageChannel();
@@ -162,19 +165,25 @@ const nextTask = (() => {
 })();
 
 /**
- * Instantiates h9 and runs h9's main with `args`. Resolves to the
- * exit code.
+ * Instantiates h9 and runs h9's main with `args`, as an executor
+ * (design/web-executors.md). Resolves to the exit code.
  *
  * - h9: the module's bytes (or WebAssembly.Module).
  * - wasi(memory): the wasi_snapshot_preview1 imports, over `memory`.
+ * - stats({ maxStack }): called once h9 ends, with the deepest any
+ *   task's stack got at a park, in bytes.
+ * - maxMemory: a cap on h9's memory, in bytes.
+ *
+ * The machine's JavaScript objects (the console, sockets, ports,
+ * credentials, and the canvas) are the host side's, a MachineHost. In
+ * split mode that's in another Worker, and `link` is a HostLink whose
+ * messages go to it, with `conf` what the host side said at start:
+ * { serving, gfx: { width, height } or null }. Without `link`, the host
+ * side is made here, in the same thread, from:
+ *
  * - host: the console and signals, as functions:
  *   readStdin(n) -> Promise<Uint8Array|null|'cancelled'>, cancelStdin(),
  *   waitSignal() -> Promise<number>, stopSignals(), setRaw(on).
- * - stats({ maxStack }): called once h9 ends, with the deepest any
- *   task's stack got at a park, in bytes.
- * - gfx: a GfxHost, the page's canvas in a Worker
- *   (design/epoch-0/browser-gfx.md); without one, --gfx fails as on a build
- *   without graphics.
  * - credentials(url, failed, helper): called before each WebSocket
  *   handshake h9 makes, a root's or a namespace file's mount
  *   (design/epoch-0/credential-helpers.md, "Web host"). `failed` is null, or
@@ -188,9 +197,16 @@ const nextTask = (() => {
  * - ports: the machine's MessagePorts (design/epoch-0/port-streams.md), a Ports
  *   or an object from names to ports, which `port!NAME` and
  *   `port://NAME` name; and its served ports, from Ports.serve.
+ *
+ * There's no canvas then, so --gfx fails as on a build without graphics.
  */
-export async function run({ h9, wasi, host, log = console.error, stats, gfx, credentials, ports, maxMemory }) {
+export async function run({ h9, wasi, host, log = console.error, stats, credentials, ports, maxMemory, link, conf }) {
   if (!haveJSPI) throw new Error('this browser lacks JavaScript Promise Integration');
+  if (!link) {
+    const p = ports instanceof Ports ? ports : new Ports(ports);
+    link = loopback(new MachineHost({ host, credentials, ports: p, log }));
+    conf = { serving: (p.serving ? 1 : 0) | (p.serveNet ? 2 : 0), gfx: null };
+  }
   const h9mod = h9 instanceof WebAssembly.Module ? h9 : new WebAssembly.Module(h9);
   const h9pages = importedMemoryPages(h9 instanceof WebAssembly.Module ? new Uint8Array(0) : h9);
   // h9's own function table, which the JIT installs regions in.
@@ -223,11 +239,16 @@ export async function run({ h9, wasi, host, log = console.error, stats, gfx, cre
     fatal = e;
     finish(e instanceof Exit ? e.code : Promise.reject(e));
   };
+  link.onError = die;
   let hx;
   const h9table = h9tableSize === null ? null : new WebAssembly.Table({ element: 'anyfunc', initial: h9tableSize });
   const jit = h9table && wasmJit({ memory: mem, table: h9table, exports: () => hx, log });
+  const gfx = conf?.gfx ? new GfxExec({ link, ...conf.gfx }) : null;
   const h9imports = {
     idle: new WebAssembly.Suspending((ms) => {
+      // A busy guest idles with 0 every turn_ms, so the screen's changes
+      // go to the host side within a frame or so of being drawn.
+      gfx?.tick();
       if (opsDone.length) return 0;
       return new Promise((res) => {
         let t = null;
@@ -245,19 +266,7 @@ export async function run({ h9, wasi, host, log = console.error, stats, gfx, cre
     random: (p, n) => { crypto.getRandomValues(new Uint8Array(mem.buffer, p >>> 0, n >>> 0)); },
     now_ms: () => Date.now(),
     mono_ms: () => performance.now(),
-    read_stdin: asOp(async (p, n) => {
-      const got = await host.readStdin(n >>> 0);
-      if (got === 'cancelled') return -2;
-      if (got === null) return 0;
-      if (got === undefined) return -1;
-      new Uint8Array(mem.buffer, p >>> 0, got.length).set(got);
-      return got.length;
-    }),
-    cancel_stdin: () => host.cancelStdin(),
-    wait_signal: asOp(() => host.waitSignal()),
-    stop_signals: () => host.stopSignals(),
-    set_raw: (on) => host.setRaw(!!on),
-    ...wsImports(() => mem, str, credentials, ports instanceof Ports ? ports : new Ports(ports)),
+    ...hostImports(() => mem, str, link, conf?.serving ?? 0),
     ...(jit ? { jit_compile: jit.jit_compile, jit_drop: jit.jit_drop } : {}),
     ...(gfx ?? noGfx).imports(() => mem),
   };
@@ -276,6 +285,393 @@ export async function run({ h9, wasi, host, log = console.error, stats, gfx, cre
   WebAssembly.promising(hx._start)().then(() => finish(0), die);
   if (!stats) return done;
   return done.finally(() => stats({ maxStack: Number(hx.h9_task_maxdepth()) }));
+}
+
+// The host side and the executor (design/web-executors.md). An executor
+// runs h9.wasm; the host side owns the JavaScript objects a machine uses
+// and never runs guest code. Ops are messages between them:
+//
+// Executor to host side: { type: 'op', id, name, args } starts an op,
+// and { type: 'req', name, args } is a request that doesn't wait.
+// Host side to executor: { type: 'op-done', id, rep } or
+// { type: 'op-done', id, error } ends an op, and notes keep the
+// executor's copy of what the imports that answer at once read:
+// { type: 'sock', id, open, closed, code, reason } and
+// { type: 'port', name, state } (state null once it's removed).
+//
+// In split mode the two are in different Workers; in one thread (h9-node,
+// the namespace kernel) loopback joins them with calls.
+
+/**
+ * The executor's end of the messages to the host side: `send(m,
+ * transfer)` posts one, and the executor's message handler hands the
+ * host side's to `receive`. It keeps the executor's copy of the sockets'
+ * and ports' states.
+ */
+export class HostLink {
+  constructor(send) {
+    this.send = send;
+    this.waits = new Map();
+    this.next = 1;
+    this.socks = new Map(); // id -> { port, open, closed, code, reason, closing, aname }
+    this.ports = new Map(); // name -> 'ready', 'open', or 'done'
+    this.nextSock = 1;
+    this.onError = null;
+  }
+
+  /** Starts op `name`; resolves to the host side's reply. */
+  op(name, args, transfer = []) {
+    const id = this.next++;
+    return new Promise((resolve, reject) => {
+      this.waits.set(id, { resolve, reject });
+      this.send({ type: 'op', id, name, args }, transfer);
+    });
+  }
+
+  /** A request that doesn't wait. */
+  req(name, args = [], transfer = []) {
+    this.send({ type: 'req', name, args }, transfer);
+  }
+
+  /** A new socket's id, with its copy of the host side's state. */
+  sock(init) {
+    const id = this.nextSock++;
+    this.socks.set(id, { port: false, open: 0, closed: false, code: 0, reason: '', closing: false, aname: '', ...init });
+    return id;
+  }
+
+  /** A message from the host side. Returns whether it was one. */
+  receive(m) {
+    switch (m?.type) {
+      case 'op-done': {
+        const w = this.waits.get(m.id);
+        this.waits.delete(m.id);
+        if (m.error !== undefined) {
+          const e = new Error(m.error);
+          w?.reject(e);
+          this.onError?.(e);
+        } else w?.resolve(m.rep);
+        return true;
+      }
+      case 'sock': {
+        const s = this.socks.get(m.id);
+        if (s) Object.assign(s, { open: m.open, closed: m.closed, code: m.code, reason: m.reason });
+        return true;
+      }
+      case 'port':
+        if (m.state === null) this.ports.delete(m.name); else this.ports.set(m.name, m.state);
+        return true;
+    }
+    return false;
+  }
+}
+
+/**
+ * The host side's end: handles an executor's messages to `mh`, a
+ * MachineHost, and posts its replies with `post(m, transfer)`. Returns
+ * the handler, which returns whether a message was one of the
+ * executor's.
+ */
+export function hostEndpoint(mh, post) {
+  return (m) => {
+    switch (m?.type) {
+      case 'op':
+        mh.op(m.name, m.args).then((rep) => {
+          // Copies, so a transfer never detaches a buffer the host side
+          // still holds.
+          const t = [];
+          if (rep.b) { rep.b = rep.b.slice(); t.push(rep.b.buffer); }
+          post({ type: 'op-done', id: m.id, rep }, t);
+        }, (e) => post({ type: 'op-done', id: m.id, error: String(e?.message ?? e) }));
+        return true;
+      case 'req':
+        mh.req(m.name, m.args);
+        return true;
+    }
+    return false;
+  };
+}
+
+// The executor and a MachineHost in one thread.
+function loopback(mh) {
+  const link = new HostLink(null);
+  mh.notify = (m) => link.receive(m);
+  link.send = hostEndpoint(mh, (m) => link.receive(m));
+  mh.start();
+  return link;
+}
+
+/**
+ * The host side of a machine (design/web-executors.md): its JavaScript
+ * objects, and the ops and requests on them that an executor's imports
+ * send. `host` is the console (as run's), `gfx` a GfxHost or null,
+ * `credentials` the credentials callback, and `ports` a Ports. `notify`
+ * (set before start) sends the executor its notes.
+ */
+export class MachineHost {
+  constructor({ host, gfx = null, credentials, ports = new Ports(), log = console.error, notify = null }) {
+    this.host = host;
+    this.gfx = gfx;
+    this.credentials = credentials;
+    this.ports = ports;
+    this.log = log;
+    this.notify = notify;
+    this.socks = new Map();
+  }
+
+  /** Sends the executor the ports' states, and every change from here on. */
+  start() {
+    this.ports.onChange = (name, state) => this.notify({ type: 'port', name, state });
+    for (const [name, e] of this.ports.map) this.notify({ type: 'port', name, state: e.state });
+  }
+
+  // Resolves the socket's waiter, if an op is waiting on it, after
+  // telling the executor what changed, so its copy is current by the
+  // time the op's reply reaches it.
+  poke(id, s) {
+    const st = [s.open, s.closed, s.code, s.reason];
+    if (!s.sent || st.some((v, i) => v !== s.sent[i])) {
+      s.sent = st;
+      this.notify({ type: 'sock', id, open: s.open, closed: s.closed, code: s.code, reason: s.reason });
+    }
+    const w = s.waiter;
+    s.waiter = null;
+    w?.();
+  }
+
+  // A socket that failed before it started.
+  dead(id, reason) {
+    const s = { q: [], cur: null, off: 0, open: -1, closed: true, code: 1006, reason, err: '', waiter: null, session: null, protocol: '' };
+    this.socks.set(id, s);
+    this.poke(id, s);
+  }
+
+  /** Does op `name`; resolves to { r, b, ... }: its result and bytes. */
+  async op(name, a) {
+    const enc = new TextEncoder();
+    const until = (s, ready) => (ready() ? null : new Promise((res) => { s.waiter = res; }));
+    switch (name) {
+      case 'read_stdin': {
+        const got = await this.host.readStdin(a[0]);
+        if (got === 'cancelled') return { r: -2 };
+        if (got === null) return { r: 0 };
+        if (got === undefined) return { r: -1 };
+        return { r: got.length, b: got };
+      }
+      case 'wait_signal': return { r: await this.host.waitSignal() };
+      // The next port the page serves the machine on, opened as socket
+      // a[0]; -1 once the machine stops serving.
+      case 'port_accept': {
+        const id = a[0], ports = this.ports;
+        for (;;) {
+          if (ports.stopped) return { r: -1 };
+          const e = ports.served.shift();
+          if (e) {
+            const s = portSock(e.port, () => this.poke(id, s));
+            s.aname = e.aname;
+            this.socks.set(id, s);
+            return { r: id, aname: e.aname };
+          }
+          await new Promise((res) => { ports.serveWait = res; });
+        }
+      }
+      case 'ws_cred': {
+        const [url, failed, helper, on] = a;
+        const put = (t) => {
+          const b = enc.encode(t);
+          return b.length >= on ? null : b;
+        };
+        const fail = (m) => ({ r: -2, b: put(`${m}\0`) ?? put('credentials: error\0') });
+        if (!this.credentials) return helper ? fail(`credential helper ${helper[0].split('/').pop()}: this host runs no helpers`) : { r: -1 };
+        let t;
+        try {
+          t = credText(await this.credentials(url, failed, helper));
+        } catch (e) {
+          return fail(e?.message ?? String(e));
+        }
+        if (t == null) return { r: -1 };
+        const b = put(t);
+        return b === null ? fail('credentials: answer too long') : { r: b.length, b };
+      }
+      case 'ws_opened': {
+        const [id, n] = a;
+        const s = this.socks.get(id);
+        if (!s) return { r: -1 };
+        await until(s, () => s.open !== 0);
+        if (s.open < 0) return { r: -1 };
+        const b = enc.encode(s.session ? s.protocol : s.w.protocol).subarray(0, n);
+        return { r: b.length, b };
+      }
+      case 'ws_recv': {
+        const [id, n] = a;
+        const s = this.socks.get(id);
+        if (!s) return { r: -1 };
+        for (;;) {
+          if (!s.cur && s.q.length) { s.cur = s.q.shift(); s.off = 0; }
+          if (s.cur?.text) {
+            const b = s.cur.b;
+            const take = Math.min(n, b.length - s.off);
+            const out = b.subarray(s.off, s.off + take);
+            s.off += take;
+            const fin = s.off >= b.length;
+            if (fin) s.cur = null;
+            return { r: take, b: out, info: 1 | (fin ? 2 : 0) };
+          }
+          if (s.cur) {
+            // Binary data is a byte stream: take as many queued binary
+            // messages as fit, since a server may send many small ones.
+            const out = new Uint8Array(n);
+            let got = 0;
+            while (s.cur && !s.cur.text && got < n) {
+              const b = s.cur.b;
+              const take = Math.min(n - got, b.length - s.off);
+              out.set(b.subarray(s.off, s.off + take), got);
+              s.off += take;
+              got += take;
+              if (s.off >= b.length) { s.cur = s.q.shift() ?? null; s.off = 0; }
+            }
+            return { r: got, b: out.subarray(0, got), info: 2 };
+          }
+          if (s.closed) return { r: -1 };
+          await until(s, () => s.q.length > 0 || s.closed);
+        }
+      }
+      case 'gfx_wait':
+        if (!this.gfx) return { r: 0 };
+        return this.gfx.wait(a[0]);
+    }
+    throw new Error(`no op ${name}`);
+  }
+
+  /** Does request `name`, which doesn't wait. */
+  req(name, a) {
+    const enc = new TextEncoder();
+    switch (name) {
+      case 'cancel_stdin': this.host.cancelStdin(); return;
+      case 'stop_signals': this.host.stopSignals(); return;
+      case 'set_raw': this.host.setRaw(!!a[0]); return;
+      case 'port_stop': this.ports.stop(); return;
+      // Opens port a[1] as socket a[0]. The executor checked its copy of
+      // the port's state; a port the page removed or replaced meanwhile
+      // fails it.
+      case 'port_open': {
+        const [id, name] = a;
+        const e = this.ports.map.get(name);
+        if (!e || e.state !== 'ready') return this.dead(id, 'no such port');
+        e.state = 'open';
+        const s = portSock(e.port, () => this.poke(id, s), () => { e.state = 'done'; e.sock = null; this.ports.changed(name); });
+        e.sock = s;
+        this.socks.set(id, s);
+        this.ports.changed(name);
+        this.poke(id, s);
+        return;
+      }
+      case 'ws_open': {
+        const [id, url, protocols, headers, st] = a;
+        let w;
+        try {
+          w = Object.keys(headers).length ? new WebSocket(url, { protocols, headers }) : new WebSocket(url, protocols);
+        } catch {
+          return this.dead(id, 'this host refuses the url');
+        }
+        w.binaryType = 'arraybuffer';
+        const s = { w, q: [], cur: null, off: 0, open: 0, closed: false, code: 0, reason: '', err: '', waiter: null, session: null, protocol: '' };
+        const poke = () => this.poke(id, s);
+        w.onopen = () => { s.open = 1; poke(); };
+        w.onerror = () => { s.err = 'connection failed'; };
+        w.onmessage = (e) => {
+          s.q.push(typeof e.data === 'string' ? { text: true, b: enc.encode(e.data) } : { text: false, b: new Uint8Array(e.data) });
+          poke();
+        };
+        w.onclose = (e) => {
+          // An http(s) URL whose server didn't upgrade may be a static
+          // tree, served here (src/web/statictree.js).
+          if (st && s.open === 0 && !s.session) {
+            s.session = 'probing';
+            const http = url.replace(/^ws(s?):/, 'http$1:');
+            openStatic(http).then((t) => {
+              if (t instanceof StaticTree) {
+                s.session = new Session(t);
+                s.protocol = '9p';
+                s.open = 1;
+              } else {
+                s.closed = true;
+                s.code = 1006;
+                s.reason = `no WebSocket and no static tree (${t.message})`;
+                s.open = -1;
+              }
+              poke();
+            });
+            return;
+          }
+          s.closed = true;
+          s.code = e.wasClean ? e.code : 1006;
+          s.reason = e.wasClean ? e.reason : (s.err || e.reason || 'connection failed');
+          if (s.open === 0) s.open = -1;
+          poke();
+        };
+        this.socks.set(id, s);
+        return;
+      }
+      case 'ws_send': {
+        const [id, kind, b] = a;
+        const s = this.socks.get(id);
+        if (!s || s.closed) return;
+        if (s.port) {
+          // Its own buffer, transferred: one 9P message per message.
+          try { s.port.postMessage(b.buffer, [b.buffer]); } catch {}
+          return;
+        }
+        if (s.session instanceof Session) {
+          s.session.feed(b, (r) => { s.q.push({ text: false, b: r }); this.poke(id, s); });
+          return;
+        }
+        if (s.w?.readyState === 1) s.w.send(kind ? new TextDecoder().decode(b) : b);
+        return;
+      }
+      case 'ws_close': {
+        const [id, code, reason] = a;
+        const s = this.socks.get(id);
+        if (s?.port) { s.end(1000, '', true); return; }
+        if (s?.session instanceof Session) {
+          s.closed = true;
+          s.code = 1000;
+          this.poke(id, s);
+          return;
+        }
+        if (!s?.w || s.w.readyState >= 2) return;
+        // A page may only send 1000 or 3000 to 4999.
+        try { s.w.close(code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000, reason); } catch { s.w.close(); }
+        return;
+      }
+      case 'ws_free': {
+        const id = a[0];
+        const s = this.socks.get(id);
+        if (!s) return;
+        this.socks.delete(id);
+        if (s.port) s.end(1000, '', true);
+        else if (s.w && s.w.readyState < 2) s.w.close();
+        return;
+      }
+      case 'gfx_screen': this.gfx?.screen(a[0], a[1]); return;
+      case 'gfx_paint': this.gfx?.paint(...a); return;
+      case 'gfx_snarf': this.gfx?.post({ type: 'snarf', text: a[0] }); return;
+      case 'gfx_cursor': this.gfx?.post({ type: 'cursor', data: a[0] }); return;
+    }
+    this.log(`h9: no request ${name}`);
+  }
+}
+
+// What a browser's WebSocket constructor takes: a ws, wss, http, or https
+// URL without a fragment, and subprotocols that are distinct tokens. The
+// executor checks so ws_open can refuse a URL at once, as it did when the
+// constructor was called there.
+const wsToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+function wsAcceptable(url, protocols) {
+  let u;
+  try { u = new URL(url); } catch { return false; }
+  if (!/^(wss?|https?):$/.test(u.protocol) || u.hash) return false;
+  return protocols.every((p) => wsToken.test(p)) && new Set(protocols).size === protocols.length;
 }
 
 // WebSockets for src/hstream.zig (design/epoch-0/websocket-9p.md, "On the
@@ -319,6 +715,10 @@ export class Ports {
     // starts (createMachine's serve and serveNet).
     this.serving = false;
     this.serveNet = false;
+    // Called with a name and its state ('ready', 'open', 'done', or null
+    // once it's gone) when either changes: the MachineHost's, which tells
+    // the executor.
+    this.onChange = null;
     if (init instanceof Map) for (const [k, v] of init) this.add(k, v);
     else for (const [k, v] of Object.entries(init ?? {})) this.add(k, v);
   }
@@ -329,6 +729,12 @@ export class Ports {
     if (!port || typeof port.postMessage !== 'function') throw new Error(`port ${name}: not a MessagePort`);
     if (this.map.get(name)?.state === 'open') throw new Error(`port ${name}: in use`);
     this.map.set(name, { port, state: 'ready', sock: null });
+    this.changed(name);
+  }
+
+  /** Tells onChange that `name`'s state changed. */
+  changed(name) {
+    this.onChange?.(name, this.map.get(name)?.state ?? null);
   }
 
   /** The first free name of the form `mountN`. */
@@ -343,6 +749,7 @@ export class Ports {
     this.map.delete(name);
     if (e.sock) e.sock.end(1001, 'port removed', true);
     else try { e.port.close(); } catch {}
+    this.changed(name);
     return true;
   }
 
@@ -403,231 +810,132 @@ function portSock(port, poke, onEnd) {
   return s;
 }
 
-function wsImports(memory, str, credentials, ports) {
-  const socks = new Map();
-  let next = 1;
+// The executor's imports that reach the host side's JavaScript objects
+// (design/web-executors.md, "Ops are messages"): the console, signals,
+// WebSockets (src/hstream.zig, design/epoch-0/websocket-9p.md, "On the web
+// host"), and ports. The ones that wait are ops; the rest are requests
+// that don't, and what they return is decided here: a socket's id is
+// allocated here, and ws_status, ws_send, port_open, and port_aname read
+// this side's copy of the host side's state (`link.socks` and
+// `link.ports`).
+function hostImports(memory, str, link, serving) {
   const enc = new TextEncoder();
   const u8 = (p, n) => new Uint8Array(memory().buffer, p >>> 0, n >>> 0);
   const setU32 = (p, v) => new DataView(memory().buffer).setUint32(p >>> 0, v, true);
-  // Resolves the socket's waiter, if a task is waiting on it.
-  const poke = (s) => { const w = s.waiter; s.waiter = null; w?.(); };
-  const until = (s, ready) => (ready() ? null : new Promise((res) => { s.waiter = res; }));
-  const addSock = (s) => {
-    const id = next++;
-    socks.set(id, s);
-    return id;
-  };
+  const put = (p, b) => { if (b?.length) u8(p, b.length).set(b); };
   return {
+    read_stdin: asOp(async (p, n) => {
+      const { r, b } = await link.op('read_stdin', [n >>> 0]);
+      if (r > 0) put(p, b);
+      return r;
+    }),
+    cancel_stdin: () => link.req('cancel_stdin'),
+    wait_signal: asOp(async () => (await link.op('wait_signal', [])).r),
+    stop_signals: () => link.req('stop_signals'),
+    set_raw: (on) => link.req('set_raw', [!!on]),
     // A port's id in the table; -1 if there's no port by that name, -2
     // if it's in use, -3 if it has been opened and closed.
     port_open: (np, nn) => {
       const name = str(np, nn);
-      const e = ports.map.get(name);
-      if (!e) return -1;
-      if (e.state === 'open') return -2;
-      if (e.state === 'done') return -3;
-      e.state = 'open';
-      const s = portSock(e.port, poke, () => { e.state = 'done'; e.sock = null; });
-      e.sock = s;
-      return addSock(s);
+      const state = link.ports.get(name);
+      if (state === undefined) return -1;
+      if (state === 'open') return -2;
+      if (state === 'done') return -3;
+      link.ports.set(name, 'open');
+      const id = link.sock({ port: true, open: 1 });
+      link.req('port_open', [id, name]);
+      return id;
     },
     // The next port the page serves the machine on, opened; -1 once the
     // machine stops serving.
     port_accept: asOp(async () => {
-      for (;;) {
-        if (ports.stopped) return -1;
-        const e = ports.served.shift();
-        if (e) {
-          const s = portSock(e.port, poke);
-          s.aname = e.aname;
-          return addSock(s);
-        }
-        await new Promise((res) => { ports.serveWait = res; });
-      }
+      const id = link.sock({ port: true, open: 1 });
+      const { r, aname } = await link.op('port_accept', [id]);
+      if (r < 0) { link.socks.delete(id); return -1; }
+      link.socks.get(id).aname = aname ?? '';
+      return id;
     }),
     // An accepted port's attach name, copied to p, n bytes at most: its
     // length, or -1 if it doesn't fit or there's no such port.
     port_aname: (id, p, n) => {
-      const s = socks.get(id);
+      const s = link.socks.get(id);
       if (!s) return -1;
-      const b = enc.encode(s.aname ?? '');
+      const b = enc.encode(s.aname);
       if (b.length > n >>> 0) return -1;
-      u8(p, b.length).set(b);
+      put(p, b);
       return b.length;
     },
-    port_stop: () => ports.stop(),
-    port_serving: () => (ports.serving ? 1 : 0) | (ports.serveNet ? 2 : 0),
+    port_stop: () => link.req('port_stop'),
+    port_serving: () => serving,
     ws_cred: asOp(async (up, un, fp, fn, ap, an, op, on) => {
       const helper = an ? str(ap, an).split('\n') : undefined;
-      const put = (t) => {
-        const b = enc.encode(t);
-        if (b.length >= on) return false;
-        u8(op, b.length).set(b);
-        return b.length;
-      };
-      const fail = (m) => { put(`${m}\0`) === false && put('credentials: error\0'); return -2; };
-      if (!credentials) return helper ? fail(`credential helper ${helper[0].split('/').pop()}: this host runs no helpers`) : -1;
-      let t;
-      try {
-        t = credText(await credentials(str(up, un), fn ? str(fp, fn) : null, helper));
-      } catch (e) {
-        return fail(e?.message ?? String(e));
-      }
-      if (t == null) return -1;
-      const n = put(t);
-      return n === false ? fail('credentials: answer too long') : n;
+      const { r, b } = await link.op('ws_cred', [str(up, un), fn ? str(fp, fn) : null, helper, on >>> 0]);
+      put(op, b);
+      return r;
     }),
     ws_open: (up, un, pp, pn, hp, hn, st) => {
-      let w;
       const url = str(up, un);
-      try {
-        const protocols = pn ? str(pp, pn).split(',') : [];
-        const headers = {};
-        for (const l of hn ? str(hp, hn).split('\n') : []) {
-          const c = l.indexOf(':');
-          if (c > 0) headers[l.slice(0, c).trim()] = l.slice(c + 1).trim();
-        }
-        if (Object.keys(headers).length && !wsHeaders) return -2;
-        w = Object.keys(headers).length ? new WebSocket(url, { protocols, headers }) : new WebSocket(url, protocols);
-      } catch {
-        return -1;
+      const protocols = pn ? str(pp, pn).split(',') : [];
+      const headers = {};
+      for (const l of hn ? str(hp, hn).split('\n') : []) {
+        const c = l.indexOf(':');
+        if (c > 0) headers[l.slice(0, c).trim()] = l.slice(c + 1).trim();
       }
-      w.binaryType = 'arraybuffer';
-      const s = { w, q: [], cur: null, off: 0, open: 0, closed: false, code: 0, reason: '', err: '', waiter: null, session: null, protocol: '' };
-      w.onopen = () => { s.open = 1; poke(s); };
-      w.onerror = () => { s.err = 'connection failed'; };
-      w.onmessage = (e) => {
-        s.q.push(typeof e.data === 'string' ? { text: true, b: enc.encode(e.data) } : { text: false, b: new Uint8Array(e.data) });
-        poke(s);
-      };
-      w.onclose = (e) => {
-        // An http(s) URL whose server didn't upgrade may be a static
-        // tree, served here (src/web/statictree.js).
-        if (st && s.open === 0 && !s.session) {
-          s.session = 'probing';
-          const http = url.replace(/^ws(s?):/, 'http$1:');
-          openStatic(http).then((t) => {
-            if (t instanceof StaticTree) {
-              s.session = new Session(t);
-              s.protocol = '9p';
-              s.open = 1;
-            } else {
-              s.closed = true;
-              s.code = 1006;
-              s.reason = `no WebSocket and no static tree (${t.message})`;
-              s.open = -1;
-            }
-            poke(s);
-          });
-          return;
-        }
-        s.closed = true;
-        s.code = e.wasClean ? e.code : 1006;
-        s.reason = e.wasClean ? e.reason : (s.err || e.reason || 'connection failed');
-        if (s.open === 0) s.open = -1;
-        poke(s);
-      };
-      const id = next++;
-      socks.set(id, s);
+      if (Object.keys(headers).length && !wsHeaders) return -2;
+      if (!wsAcceptable(url, protocols)) return -1;
+      const id = link.sock({});
+      link.req('ws_open', [id, url, protocols, headers, !!st]);
       return id;
     },
     ws_opened: asOp(async (id, p, n) => {
-      const s = socks.get(id);
-      if (!s) return -1;
-      await until(s, () => s.open !== 0);
-      if (s.open < 0) return -1;
-      const b = enc.encode(s.session ? s.protocol : s.w.protocol).subarray(0, n);
-      u8(p, b.length).set(b);
-      return b.length;
+      if (!link.socks.has(id)) return -1;
+      const { r, b } = await link.op('ws_opened', [id, n >>> 0]);
+      if (r > 0) put(p, b);
+      return r;
     }),
     ws_recv: asOp(async (id, p, n, infop) => {
-      const s = socks.get(id);
-      if (!s) return -1;
-      for (;;) {
-        if (!s.cur && s.q.length) { s.cur = s.q.shift(); s.off = 0; }
-        if (s.cur?.text) {
-          const b = s.cur.b;
-          const take = Math.min(n, b.length - s.off);
-          u8(p, take).set(b.subarray(s.off, s.off + take));
-          s.off += take;
-          const fin = s.off >= b.length;
-          if (fin) s.cur = null;
-          setU32(infop, 1 | (fin ? 2 : 0));
-          return take;
-        }
-        if (s.cur) {
-          // Binary data is a byte stream: take as many queued binary
-          // messages as fit, since a server may send many small ones.
-          let got = 0;
-          while (s.cur && !s.cur.text && got < n) {
-            const b = s.cur.b;
-            const take = Math.min(n - got, b.length - s.off);
-            u8(p + got, take).set(b.subarray(s.off, s.off + take));
-            s.off += take;
-            got += take;
-            if (s.off >= b.length) { s.cur = s.q.shift() ?? null; s.off = 0; }
-          }
-          setU32(infop, 2);
-          return got;
-        }
-        if (s.closed) return -1;
-        await until(s, () => s.q.length > 0 || s.closed);
-      }
+      if (!link.socks.has(id)) return -1;
+      const { r, b, info } = await link.op('ws_recv', [id, n >>> 0]);
+      if (r < 0) return r;
+      put(p, b);
+      setU32(infop, info);
+      return r;
     }),
     ws_send: (id, kind, p, n) => {
-      const s = socks.get(id);
-      if (s?.port) {
-        if (s.closed || kind) return -1;
-        // Its own buffer, transferred: one 9P message per message.
-        const b = u8(p, n).slice();
-        try { s.port.postMessage(b.buffer, [b.buffer]); } catch { return -1; }
-        return 0;
-      }
-      if (s?.session instanceof Session) {
-        if (s.closed) return -1;
-        s.session.feed(u8(p, n).slice(), (r) => { s.q.push({ text: false, b: r }); poke(s); });
-        return 0;
-      }
-      if (!s || s.w.readyState !== 1) return -1;
+      const s = link.socks.get(id);
+      if (!s || s.closed || s.closing) return -1;
+      if (s.port ? kind : s.open !== 1) return -1;
+      // Its own buffer, transferred.
       const b = u8(p, n).slice();
-      s.w.send(kind ? new TextDecoder().decode(b) : b);
+      link.req('ws_send', [id, kind, b], [b.buffer]);
       return 0;
     },
     ws_close: (id, code, p, n) => {
-      const s = socks.get(id);
-      if (s?.port) { s.end(1000, '', true); return; }
-      if (s?.session instanceof Session) {
-        s.closed = true;
-        s.code = 1000;
-        poke(s);
-        return;
-      }
-      if (!s || s.w.readyState >= 2) return;
-      // A page may only send 1000 or 3000 to 4999.
-      try { s.w.close(code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000, str(p, n)); } catch { s.w.close(); }
+      const s = link.socks.get(id);
+      if (s) s.closing = true;
+      link.req('ws_close', [id, code, str(p, n)]);
     },
     ws_status: (id, p, n, lenp) => {
-      const s = socks.get(id);
+      const s = link.socks.get(id);
       if (!s) return 1006;
       const b = enc.encode(s.reason).subarray(0, n);
-      u8(p, b.length).set(b);
+      put(p, b);
       setU32(lenp, b.length);
       return s.closed ? s.code : 0;
     },
     ws_free: (id) => {
-      const s = socks.get(id);
-      if (!s) return;
-      if (s.port) { s.end(1000, '', true); socks.delete(id); return; }
-      if (s.w.readyState < 2) s.w.close();
-      socks.delete(id);
+      if (!link.socks.delete(id)) return;
+      link.req('ws_free', [id]);
     },
   };
 }
 
 // Graphics (design/epoch-0/browser-gfx.md). src/host/gfx-web.c's imports:
-// the screen is in wasm memory, and the host copies changed rectangles
-// onto an OffscreenCanvas once a frame; the page's input waits in a queue
-// for gfxinput, a kernel process, to take with gfx_wait.
+// the screen is in the executor's memory, and the executor posts the
+// rectangles that changed to the host side, which paints them on the
+// OffscreenCanvas on its own animation frames (design/web-executors.md,
+// "Graphics"); the page's input waits on the host side for gfxinput, a
+// kernel process, to take with gfx_wait.
 
 /** The events gfx_wait hands to gfx-web.c, four ints each. */
 export const GfxEv = { key: 1, mouse: 2, resize: 3, paste: 4 };
@@ -651,12 +959,102 @@ export function canDrawInWorker() {
   return typeof OffscreenCanvas === 'function' && typeof requestAnimationFrame === 'function';
 }
 
+// How often, at most, the executor posts the screen's changes, in ms.
+const paintMs = 16;
+
+// The canvas's executor side: keeps the screen's dirty rectangle, and
+// posts its pixels to the host side (gfx_paint) at most every paintMs:
+// from gfx_flush, from a timer, and from idle, which a busy guest calls
+// every turn.
+class GfxExec {
+  constructor({ link, width, height }) {
+    this.link = link;
+    this.size = [width | 0, height | 0];
+    this.screen = null; // { base, stride, dx, dy }, in wasm memory
+    this.dirty = null;  // [minx, miny, maxx, maxy]
+    this.last = -Infinity;
+    this.timer = null;
+    this.pastes = [];   // pasted texts, as UTF-8, from gfx_wait
+    this.memory = null;
+  }
+
+  // Posts the dirty rectangle if it's been paintMs since the last post,
+  // and otherwise sets a timer for when it will have been.
+  tick() {
+    if (!this.dirty) return;
+    const now = performance.now();
+    if (now - this.last >= paintMs) return this.#post(now);
+    if (this.timer === null) this.timer = setTimeout(() => { this.timer = null; this.tick(); }, paintMs - (now - this.last));
+  }
+
+  // Copies the dirty rectangle of the screen, with each pixel's X byte
+  // set to 255, and posts it, transferred.
+  #post(now) {
+    this.last = now;
+    const s = this.screen, d = this.dirty;
+    this.dirty = null;
+    if (!s || !d) return;
+    const [x0, y0] = [Math.max(0, d[0]), Math.max(0, d[1])];
+    const [x1, y1] = [Math.min(s.dx, d[2]), Math.min(s.dy, d[3])];
+    const w = x1 - x0, h = y1 - y0;
+    if (w <= 0 || h <= 0) return;
+    const src = new Uint8Array(this.memory().buffer);
+    const px = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      const at = s.base + (y0 + y) * s.stride + x0 * 4;
+      px.set(src.subarray(at, at + w * 4), y * w * 4);
+    }
+    const u = new Uint32Array(px.buffer);
+    for (let i = 0; i < u.length; i++) u[i] |= 0xff000000;
+    this.link.req('gfx_paint', [x0, y0, w, h, px], [px.buffer]);
+  }
+
+  #mark(r) {
+    const d = this.dirty;
+    this.dirty = d ? [Math.min(d[0], r[0]), Math.min(d[1], r[1]), Math.max(d[2], r[2]), Math.max(d[3], r[3])] : r;
+    this.tick();
+  }
+
+  imports(memory) {
+    this.memory = memory;
+    const u8 = (p, n) => new Uint8Array(memory().buffer, p >>> 0, n >>> 0);
+    return {
+      gfx_present: () => 1,
+      gfx_size: (p) => { new Int32Array(memory().buffer, p >>> 0, 2).set(this.size); },
+      gfx_screen: (base, stride, dx, dy) => {
+        this.screen = { base: base >>> 0, stride, dx, dy };
+        this.link.req('gfx_screen', [dx, dy]);
+        this.dirty = null;
+        this.#mark([0, 0, dx, dy]);
+      },
+      gfx_flush: (x0, y0, x1, y1) => this.#mark([x0, y0, x1, y1]),
+      gfx_wait: asOp(async (p, n) => {
+        const { r, b, pastes } = await this.link.op('gfx_wait', [n >>> 0]);
+        if (b) u8(p, b.length).set(b);
+        if (pastes) this.pastes.push(...pastes);
+        return r;
+      }),
+      gfx_paste: (p, n) => {
+        const b = this.pastes.shift();
+        if (!b) return 0;
+        const take = Math.min(n, b.length);
+        u8(p, take).set(b.subarray(0, take));
+        return take;
+      },
+      gfx_snarf: (p, n) => this.link.req('gfx_snarf', [new TextDecoder().decode(u8(p, n))]),
+      gfx_cursor: (p) => this.link.req('gfx_cursor', [p ? u8(p, 72).slice() : null]),
+    };
+  }
+}
+
 /**
- * The canvas's side of a machine, in its Worker: `canvas` is the
+ * The canvas's host side, in the host Worker: `canvas` is the
  * OffscreenCanvas the page transferred, `width` and `height` the screen's
  * size in its pixels, and `post` sends the page the cursor and the snarf
  * buffer ({ type: 'cursor', data } and { type: 'snarf', text }). The page's
- * events go in through `input`, `paste` and `resize`.
+ * events go in through `input`, `paste` and `resize`, and out to the
+ * executor through `wait` (gfx_wait); the executor's changes come in
+ * through `screen` and `paint`.
  */
 export class GfxHost {
   constructor({ canvas, width, height, post }) {
@@ -665,21 +1063,11 @@ export class GfxHost {
     if (!this.ctx) throw new Error("this browser can't draw from a Worker");
     this.size = [width | 0, height | 0];
     this.post = post;
-    this.screen = null; // { base, stride, dx, dy }, in wasm memory
-    this.dirty = null;  // [minx, miny, maxx, maxy]
+    this.paints = [];   // [x, y, ImageData], to paint on the next frame
     this.framing = false;
     this.q = [];        // events, four ints each
     this.pastes = [];   // pasted texts, as UTF-8
     this.waiter = null;
-    this.memory = null;
-    // An animation frame or a timer, whichever is first. Frames stop while
-    // the machine is busy; timers don't.
-    this.raf = (f) => {
-      let ran = false;
-      const run = () => { if (!ran) { ran = true; f(); } };
-      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
-      setTimeout(run, 32);
-    };
   }
 
   #push(...ev) {
@@ -707,70 +1095,49 @@ export class GfxHost {
     this.#push(GfxEv.resize, width | 0, height | 0, 0);
   }
 
-  // Copies the dirty rectangle of the screen onto the canvas, with each
-  // pixel's X byte set to 255, while the executor idles.
-  #frame() {
-    this.framing = false;
-    const s = this.screen, d = this.dirty;
-    this.dirty = null;
-    if (!s || !d) return;
-    const [x0, y0] = [Math.max(0, d[0]), Math.max(0, d[1])];
-    const [x1, y1] = [Math.min(s.dx, d[2]), Math.min(s.dy, d[3])];
-    const w = x1 - x0, h = y1 - y0;
-    if (w <= 0 || h <= 0) return;
-    const src = new Uint8Array(this.memory().buffer);
-    const img = new ImageData(w, h);
-    const px = img.data;
-    for (let y = 0; y < h; y++) {
-      const at = s.base + (y0 + y) * s.stride + x0 * 4;
-      px.set(src.subarray(at, at + w * 4), y * w * 4);
+  /**
+   * gfx_wait: the next events, n ints at most, once there are any, with
+   * the texts of the pastes among them.
+   */
+  async wait(n) {
+    while (!this.q.length) await new Promise((res) => { this.waiter = res; });
+    const k = Math.min(this.q.length, (n / 4) | 0);
+    const out = new Int32Array(k * 4);
+    const pastes = [];
+    for (let i = 0; i < k; i++) {
+      const ev = this.q.shift();
+      out.set(ev, i * 4);
+      if (ev[0] === GfxEv.paste) pastes.push(this.pastes.shift() ?? new Uint8Array(0));
     }
-    const u = new Uint32Array(px.buffer);
-    for (let i = 0; i < u.length; i++) u[i] |= 0xff000000;
-    this.ctx.putImageData(img, x0, y0);
+    return { r: k * 4, b: new Uint8Array(out.buffer), pastes };
   }
 
-  #mark(r) {
-    const d = this.dirty;
-    this.dirty = d ? [Math.min(d[0], r[0]), Math.min(d[1], r[1]), Math.max(d[2], r[2]), Math.max(d[3], r[3])] : r;
+  /** The screen is now dx by dy; what was queued to paint is stale. */
+  screen(dx, dy) {
+    this.paints = [];
+    if (this.canvas.width !== dx || this.canvas.height !== dy) {
+      this.canvas.width = dx;
+      this.canvas.height = dy;
+    }
+  }
+
+  /**
+   * The screen's pixels at (x, y), w by h, to paint on the next frame. A
+   * queued rectangle this one covers is dropped, so a page that gets no
+   * frames (a hidden tab) holds at most a screenful or so.
+   */
+  paint(x, y, w, h, px) {
+    this.paints = this.paints.filter(([px0, py0, img]) => !(px0 >= x && py0 >= y && px0 + img.width <= x + w && py0 + img.height <= y + h));
+    this.paints.push([x, y, new ImageData(px, w, h)]);
     if (!this.framing) {
       this.framing = true;
-      this.raf(() => this.#frame());
+      requestAnimationFrame(() => this.#frame());
     }
   }
 
-  imports(memory) {
-    this.memory = memory;
-    const u8 = (p, n) => new Uint8Array(memory().buffer, p >>> 0, n >>> 0);
-    return {
-      gfx_present: () => 1,
-      gfx_size: (p) => { new Int32Array(memory().buffer, p >>> 0, 2).set(this.size); },
-      gfx_screen: (base, stride, dx, dy) => {
-        this.screen = { base: base >>> 0, stride, dx, dy };
-        if (this.canvas.width !== dx || this.canvas.height !== dy) {
-          this.canvas.width = dx;
-          this.canvas.height = dy;
-        }
-        this.#mark([0, 0, dx, dy]);
-      },
-      gfx_flush: (x0, y0, x1, y1) => this.#mark([x0, y0, x1, y1]),
-      gfx_wait: asOp(async (p, n) => {
-        while (!this.q.length) await new Promise((res) => { this.waiter = res; });
-        const k = Math.min(this.q.length, (n / 4) | 0);
-        const out = new Int32Array(memory().buffer, p >>> 0, k * 4);
-        for (let i = 0; i < k; i++) out.set(this.q.shift(), i * 4);
-        return k * 4;
-      }),
-      gfx_paste: (p, n) => {
-        const b = this.pastes.shift();
-        if (!b) return 0;
-        const take = Math.min(n, b.length);
-        u8(p, take).set(b.subarray(0, take));
-        return take;
-      },
-      gfx_snarf: (p, n) => this.post({ type: 'snarf', text: new TextDecoder().decode(u8(p, n)) }),
-      gfx_cursor: (p) => this.post({ type: 'cursor', data: p ? u8(p, 72).slice() : null }),
-    };
+  #frame() {
+    this.framing = false;
+    for (const [x, y, img] of this.paints.splice(0)) this.ctx.putImageData(img, x, y);
   }
 }
 

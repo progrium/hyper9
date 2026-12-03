@@ -1,6 +1,11 @@
-// One machine per Worker (design/epoch-0/browser-host.md): runs h9 with the
-// page's mounts and argv, and passes the console through messages. The
-// page's side is createMachine in h9-web.js.
+// A machine's host Worker (design/web-executors.md): owns the machine's
+// JavaScript objects (its WebSockets, MessagePorts, credentials requests,
+// console, and OffscreenCanvas), does the ops on them, and paints the
+// canvas, but never runs guest code. It starts the machine's executor
+// Worker (executor.js), which runs h9.wasm, the kernel, and guest code,
+// and passes the page's messages on. One machine per page-made Worker
+// (design/epoch-0/browser-host.md); the page's side is createMachine in
+// h9-web.js.
 //
 // Page to Worker: { type: 'start', argv, env, mounts, plan, tty, gfx } once
 // (plan is a plan's text, design/plan-format.md, run with --plan), then
@@ -26,9 +31,15 @@
 // sends { type: 'gfx', ev }, { type: 'gfx-paste', text } and
 // { type: 'gfx-size', width, height }; the Worker sends { type: 'cursor',
 // data } and { type: 'snarf', text }.
+//
+// To the executor this Worker sends { type: 'start', argv, env, mounts,
+// plan, tty, conf } and { type: 'put', ... } (the tree WASI serves is the
+// executor's), and the host side's replies and notes (h9-web.js's
+// hostEndpoint); the executor sends { type: 'output', fd, data },
+// { type: 'exit', code }, { type: 'error', message }, and its ops and
+// requests.
 
-import { run, Panic, GfxHost, canDrawInWorker, mountFlag, mapPlanArchives, Ports } from './h9-web.js';
-import { parseRoot, putNode, wasiImports } from './wasi-mem.js';
+import { GfxHost, MachineHost, Ports, canDrawInWorker, hostEndpoint } from './h9-web.js';
 
 const post = (m, t) => self.postMessage(m, t);
 
@@ -69,19 +80,6 @@ let gfx = null;
 const ports = new Ports();
 const portOp = (f) => { try { f(); } catch (e) { console.error(`h9: ${e.message}`); } };
 
-// The tree WASI serves, once loaded, and puts that came before it, which
-// go under the first archive's directory, putAt.
-let tree = null;
-let putAt = '';
-const puts = [];
-const put = ({ path, data, mode }) => {
-  try {
-    putNode(tree, `${putAt}/${path.replace(/^\/+/, '')}`, mode, new Uint8Array(data));
-  } catch (e) {
-    console.error(`h9: put ${path}: ${e.message}`);
-  }
-};
-
 // The page's answers to credentials requests, by id.
 const credWaits = new Map();
 let credNext = 1;
@@ -91,7 +89,11 @@ const askPage = (url, failed, helper) => new Promise((resolve, reject) => {
   post({ type: 'cred', id, url, failed, helper });
 });
 
-async function start({ argv, env = {}, mounts = [], plan = null, tty = false, gfx: canvas, credentials = false, ports: given = {}, serve = [], serving = false, serveNet = false }) {
+// The executor Worker, once started, and puts that came before it.
+let exec = null;
+const puts = [];
+
+function start({ argv, env = {}, mounts = [], plan = null, tty = false, gfx: canvas, credentials = false, ports: given = {}, serve = [], serving = false, serveNet = false }) {
   ports.serving = serving;
   ports.serveNet = serveNet;
   for (const [name, port] of Object.entries(given)) portOp(() => ports.add(name, port));
@@ -100,70 +102,42 @@ async function start({ argv, env = {}, mounts = [], plan = null, tty = false, gf
     if (!canDrawInWorker()) throw new Error("this browser can't draw from a Worker");
     gfx = new GfxHost({ ...canvas, post });
   }
-  const fetchBytes = async (url) => {
-    // Revalidated, not taken from the HTTP cache unchecked: GitHub Pages
-    // lets browsers cache for 10 minutes, and a stale h9.wasm with a new
-    // page or archive fails in confusing ways.
-    const r = await fetch(url, { cache: 'no-cache' });
-    if (!r.ok) throw new Error(`${url}: ${r.status} ${r.statusText}`);
-    return new Uint8Array(await r.arrayBuffer());
+  exec = new Worker(new URL('executor.js', import.meta.url), { type: 'module' });
+  const toExec = (m, t) => exec.postMessage(m, t);
+  const mh = new MachineHost({ host, gfx, credentials: credentials ? askPage : undefined, ports, notify: toExec, log: (m) => console.log(m) });
+  const fromExec = hostEndpoint(mh, toExec);
+  let over = false;
+  const end = (m) => {
+    if (over) return;
+    over = true;
+    ports.stop();
+    post(m);
+    exec.terminate();
   };
-  // Each archive is unpacked into the tree WASI serves, under /.mnt/N, and
-  // mounted from there as a --dir (design/epoch-0/mounts.md), so archives on one
-  // destination stack as the CLI's do.
-  const archives = mounts.map((m, i) => ({ m, at: `/.mnt/${i}` })).filter(({ m }) => m.kind === 'archive');
-  // A plan's archive lines (design/plan-format.md), fetched as the
-  // mounts' archives are, become dir lines on their trees.
-  if (plan != null) {
-    plan = mapPlanArchives(plan, (src, i) => {
-      archives.push({ m: { kind: 'archive', src }, at: `/.mnt/${i}` });
-      return `/.mnt/${i}`;
-    }, 'dir');
-  }
-  const [h9, ...bytes] = await Promise.all([
-    fetchBytes(new URL('h9.wasm', import.meta.url)),
-    ...archives.map(({ m }) => fetchBytes(m.src)),
-  ]);
-  tree = parseRoot(new TextEncoder().encode('h9root1\n'));
-  bytes.forEach((a, i) => parseRoot(a, tree, archives[i].at));
-  putAt = archives.length ? archives[0].at : '';
-  puts.splice(0).forEach(put);
-  const flags = mounts.map((m, i) => mountFlag(m, m.kind === 'archive' ? `/.mnt/${i}` : m.src));
-  if (plan != null) {
-    putNode(tree, '/.plan', 0o100644, new TextEncoder().encode(plan));
-    flags.push('--plan', '/.plan');
-  }
-  return run({
-    h9,
-    wasi: (memory) => wasiImports({
-      memory,
-      root: tree,
-      args: ['h9', ...flags, ...argv],
-      env: { PWD: '/', ...env },
-      write: (fd, data) => post({ type: 'output', fd, data }, [data.buffer]),
-      tty,
-    }),
-    host,
-    gfx,
-    credentials: credentials ? askPage : undefined,
-    ports,
-    log: (m) => console.log(m),
-  });
+  exec.onmessage = ({ data: m }) => {
+    if (fromExec(m)) return;
+    switch (m.type) {
+      case 'output': post(m, [m.data.buffer]); break;
+      case 'exit': case 'error': end(m); break;
+    }
+  };
+  exec.onerror = (e) => { e.preventDefault?.(); end({ type: 'error', message: `h9: executor: ${e.message ?? 'failed to start'}` }); };
+  mh.start();
+  const conf = { serving: (serving ? 1 : 0) | (serveNet ? 2 : 0), gfx: gfx ? { width: gfx.size[0], height: gfx.size[1] } : null };
+  toExec({ type: 'start', argv, env, mounts, plan, tty, conf });
+  for (const m of puts.splice(0)) toExec(m, [m.data]);
 }
 
 self.onmessage = ({ data: m }) => {
   switch (m.type) {
     case 'start':
-      start(m).then(
-        (code) => post({ type: 'exit', code }),
-        (e) => post({ type: 'error', message: e instanceof Panic ? `h9: panic: ${e.message}` : String(e?.stack ?? e) }),
-      );
+      try { start(m); } catch (e) { post({ type: 'error', message: String(e?.stack ?? e) }); }
       break;
     case 'input':
       if (m.data === null) ended = true; else chunks.push(new Uint8Array(m.data));
       deliver();
       break;
-    case 'put': if (tree) put(m); else puts.push(m); break;
+    case 'put': if (exec) exec.postMessage(m, [m.data]); else puts.push(m); break;
     case 'cred-reply': {
       const w = credWaits.get(m.id);
       credWaits.delete(m.id);
