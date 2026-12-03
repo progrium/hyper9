@@ -649,6 +649,12 @@ pub const AddressSpace = struct {
     /// Requests taken off `ops` that a stub thread is carrying out now.
     /// They aren't in `ops`, but aren't done either.
     inflight: usize = 0,
+    /// The thread carrying out requests handed to it with a run
+    /// (`takeRide`), 0 for none, and how many: in `inflight` until its
+    /// control page's `nops` is back to 0, which the stub sets once
+    /// they're done and before guest code runs.
+    ride_k: usize = 0,
+    ride_n: usize = 0,
     /// Held while starting the stub, and while a stub thread carries out
     /// requests, so they're carried out in order.
     ctl_lock: std.atomic.Mutex = .unlocked,
@@ -829,23 +835,95 @@ pub const AddressSpace = struct {
     /// its control page needs. Called with `ctl_lock` held and the thread
     /// stopped.
     fn flushOps(as: *AddressSpace, s: *Stub, k: usize) engine.Error!void {
+        try as.waitRide(s);
+        while (try as.flushOne(s, k)) {}
+    }
+
+    /// One round of `flushOps`: whether there was anything to do.
+    fn flushOne(as: *AddressSpace, s: *Stub, k: usize) engine.Error!bool {
+        const ctl = &s.ctls[k];
+        as.lockSpin();
+        const n = @min(as.ops.items.len, abi.max_ops);
+        @memcpy(ctl.ops[0..n], as.ops.items[0..n]);
+        ctl.nops = @intCast(n);
+        as.ops.replaceRangeAssumeCapacity(0, n, &.{});
+        as.inflight += n;
+        as.lock.unlock();
+        if (n == 0) return false;
+        defer {
+            as.lockSpin();
+            as.inflight -= n;
+            as.lock.unlock();
+        }
+        s.go(k, .ops);
+        try s.wait(k);
+        return true;
+    }
+
+    /// Hands thread `k` the queued requests with its next run, to carry
+    /// out before guest code, which saves a round trip to the stub for
+    /// them. Called with `ctl_lock` held and the thread stopped; requests
+    /// past what one control page holds go first, the usual way.
+    fn takeRide(as: *AddressSpace, s: *Stub, k: usize) engine.Error!void {
+        try as.waitRide(s);
         const ctl = &s.ctls[k];
         while (true) {
             as.lockSpin();
-            const n = @min(as.ops.items.len, abi.max_ops);
-            @memcpy(ctl.ops[0..n], as.ops.items[0..n]);
-            ctl.nops = @intCast(n);
-            as.ops.replaceRangeAssumeCapacity(0, n, &.{});
-            as.inflight += n;
-            as.lock.unlock();
-            if (n == 0) return;
-            defer {
-                as.lockSpin();
-                as.inflight -= n;
+            const n = as.ops.items.len;
+            if (n <= abi.max_ops) {
+                @memcpy(ctl.ops[0..n], as.ops.items[0..n]);
+                @atomicStore(u32, &ctl.nops, @intCast(n), .release);
+                as.ops.clearRetainingCapacity();
+                if (n > 0) {
+                    as.inflight += n;
+                    as.ride_k = k;
+                    as.ride_n = n;
+                }
                 as.lock.unlock();
+                return;
             }
-            s.go(k, .ops);
-            try s.wait(k);
+            as.lock.unlock();
+            _ = try as.flushOne(s, k);
+        }
+    }
+
+    /// The ride's requests are done (or the stub is gone): they leave
+    /// `inflight`. Called with `lock` held.
+    fn endRide(as: *AddressSpace) void {
+        as.inflight -= as.ride_n;
+        as.ride_k = 0;
+        as.ride_n = 0;
+    }
+
+    /// Thread `k`'s run has ended, so a ride it had is done.
+    fn rideDone(as: *AddressSpace, k: usize) void {
+        as.lockSpin();
+        defer as.lock.unlock();
+        if (as.ride_k == k) as.endRide();
+    }
+
+    /// Waits for a ride's requests to be carried out, so requests after
+    /// them go after them. The stub does them as soon as it takes the
+    /// run, so it's a short wait. Called with `ctl_lock` held.
+    fn waitRide(as: *AddressSpace, s: *Stub) engine.Error!void {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            as.lockSpin();
+            const k = as.ride_k;
+            if (k == 0 or @atomicLoad(u32, &s.ctls[k].nops, .acquire) == 0) {
+                if (k != 0) as.endRide();
+                as.lock.unlock();
+                return;
+            }
+            as.lock.unlock();
+            if (s.gone.load(.acquire)) return error.HypervisorFailed;
+            if (i < 1000) std.atomic.spinLoopHint() else {
+                if (i % 1024 == 0 and s.dead()) {
+                    s.gone.store(true, .release);
+                    return error.HypervisorFailed;
+                }
+                _ = linux.sched_yield();
+            }
         }
     }
 
@@ -1070,16 +1148,6 @@ pub const Vcpu = struct {
 
     fn runOnce(v: *Vcpu, as: *AddressSpace, stub: *Stub, k: usize, ctl: *abi.Ctl) engine.Error!engine.Exit {
         const s = v.s;
-        // Another vCPU's flush may have taken this one's requests (a page
-        // its last fault mapped) off the queue without carrying them out
-        // yet. Waiting on `ctl_lock` waits for that flush, so the guest
-        // doesn't run against the stub's old mappings and fault again on
-        // a page h9 has already mapped, which is SIGSEGV.
-        if (as.opsPending()) {
-            lockSlow(&as.ctl_lock);
-            defer as.ctl_lock.unlock();
-            try as.flushOps(stub, k);
-        }
         writeRegs(ctl, &s.ureg, &s.extra);
         {
             s.lockSpin();
@@ -1091,8 +1159,26 @@ pub const Vcpu = struct {
             @atomicStore(u32, &ctl.kick, 0, .seq_cst);
             s.running = .{ .pid = stub.pid, .tid = @intCast(ctl.tid), .ctl = ctl };
         }
+        // The queued requests go with the run, and the stub carries them
+        // out before guest code. Another vCPU's flush or ride may have
+        // taken this one's requests (a page its last fault mapped) off the
+        // queue without carrying them out yet; waiting on `ctl_lock`, and
+        // for a ride (`takeRide`), waits for those, so the guest doesn't
+        // run against the stub's old mappings and fault again on a page h9
+        // has already mapped, which is SIGSEGV.
+        if (as.opsPending()) {
+            lockSlow(&as.ctl_lock);
+            defer as.ctl_lock.unlock();
+            as.takeRide(stub, k) catch |e| {
+                s.lockSpin();
+                s.running = null;
+                s.lock.unlock();
+                return e;
+            };
+        }
         stub.go(k, .run);
         const result = stub.wait(k);
+        as.rideDone(k);
         {
             s.lockSpin();
             defer s.lock.unlock();
