@@ -83,17 +83,27 @@ A `--dir` tree's host directory is watched for changes made by anything outside 
 | Host | Backend | Notes |
 | --- | --- | --- |
 | Linux | inotify | A watch per directory, added for the subtrees someone subscribes to. `IN_MOVED_FROM` and `IN_MOVED_TO` with one cookie become a `move`. `IN_Q_OVERFLOW` is a `rescan` of each watched tree. The native backend shares h9's process, so it's the same. |
-| macOS | FSEvents | One stream per tree, recursive, with `kFSEventStreamCreateFlagFileEvents` for names, `NoDefer`, a 10 ms latency, and `IgnoreSelf`, delivered on a dispatch queue. `MustScanSubDirs`, `UserDropped`, and `KernelDropped` are `rescan`. Renames are paired by inode where FSEvents reports one, and otherwise are a `remove` and a `create`. |
+| macOS | FSEvents | One stream per tree, recursive, with `kFSEventStreamCreateFlagFileEvents` for names, `NoDefer`, a 10 ms latency, and `IgnoreSelf`, delivered on a dispatch queue. `MustScanSubDirs`, `UserDropped`, and `KernelDropped` are `rescan`. Renames are paired by inode where FSEvents reports one, and otherwise as a diff pairs them. |
+| macOS, under the host sandbox | kqueue | `EVFILT_VNODE` on a descriptor per watched directory and file, opened beneath the tree's handle. `NOTE_WRITE`, `NOTE_EXTEND`, and `NOTE_ATTRIB` on a file are hints for it; `NOTE_WRITE` on a directory is a `rescan` of that directory alone; `NOTE_DELETE` and `NOTE_RENAME` are hints for the name's directory. Past the watch budget, the tree polls. |
 | Windows | `ReadDirectoryChangesExW` | One recursive watch per tree, with `FILE_NOTIFY_EXTENDED_INFORMATION` for file ids, on overlapped I/O. `FILE_ACTION_RENAMED_OLD_NAME` and `NEW_NAME` become a `move`. A full buffer (`ERROR_NOTIFY_ENUM_DIR`) is a `rescan`. |
-| Any | Polling | A stat of each watched directory and its entries every `--watch-interval`, backing off to four times that while nothing changes, and back once something does. |
+| Any | Polling | A pass of `fstatat` and `getdents64` (or the host's equivalents) over each watched directory and its entries, from descriptors opened beneath the tree's handle for the pass and closed after it. The next pass starts the larger of `--watch-interval` and three times the last pass's duration after it ends, so a tree that takes long to scan is scanned less often rather than all the time. The wait backs off to four times that while nothing changes, and comes back once something does. |
 
-- **Fallback.** A tree uses its host's backend unless the backend can't watch it, or runs out (inotify's `max_user_watches`, a network share `ReadDirectoryChangesW` refuses), and then polls, with a note under `-v`. A mount option forces one: `watch=poll` for a tree on NFS, SMB, or a FUSE mount, whose remote changes a host's native API doesn't see, or `watch=none` for a tree that's never watched from the host.
-- **Only what's subscribed.** No host watch is made until a guest subscription reaches a `--dir` tree, and it's dropped when the last one closes. Linux's per-directory watches are made for the subscribed subtrees only. FSEvents and Windows watch the whole tree, which costs one stream or handle.
-- **Echoes.** A change the guest made to a host tree is in the journal already, from Source 1, and must not come back from the host. On macOS `IgnoreSelf` drops h9's own changes. On Linux and Windows, Source 1 leaves each change's resulting stat (inode, size, and mtime) in a table for two seconds, and a host change whose stat matches is dropped.
+- **Fallback.** A tree uses its host's backend unless the backend can't watch it (a network share `ReadDirectoryChangesW` refuses, or FSEvents not running), and then polls, with a note under `-v`. A mount option forces one: `watch=poll` for a tree on NFS, SMB, or a FUSE mount, whose remote changes a host's native API doesn't see, or `watch=none` for a tree that's never watched from the host.
+- **Only what's subscribed.** No host watch is made until a guest subscription reaches a `--dir` tree, and it's dropped when the last one closes. Linux's per-directory watches, and kqueue's descriptors, are made for the subscribed subtrees only. FSEvents and Windows watch the whole tree, which costs one stream or handle.
+- **The watch budget.** Each h9 process computes, once at startup, how many host watches it may hold: inotify watches and kqueue descriptors. It's the soft `RLIMIT_NOFILE` minus a reserve for h9's other descriptors: on Linux, minus 1,024, clamped to 2,048 to 65,536; on macOS, minus 5,120, since every kqueue watch is a descriptor. h9 first raises its soft limit to the hard limit (on macOS, to `kern.maxfilesperproc` where the hard limit is unlimited), as Go's runtime does. A subscription that would take a tree past the budget fails with `ENOSPC`, which is what Linux's `inotify_add_watch` returns at `max_user_watches` and what watchers already handle, by telling the user or by polling themselves. Running out of the host's own `max_user_watches` is the same. Polling, FSEvents streams, and Windows' one handle per tree aren't counted. A subscription that never reaches a `--dir` tree, such as one on an in-memory overlay, takes nothing from the budget.
+- **Renames from a diff.** Where the backend doesn't pair a rename itself (polling, kqueue, a `rescan`, or an inotify move with only one side watched), a diff that finds a name gone and a new name with the same device, inode, and file type, in the same pass, records a `move`, which inotify reports as `IN_MOVED_FROM` and `IN_MOVED_TO` with one cookie. Names gone and made in different passes stay a `remove` and a `create`. An inode reused between passes can make a remove and a create look like a move; the end state named is still right, which is what a watcher acts on.
+- **Echoes.** A change the guest made to a host tree is in the journal already, from Source 1, and must not come back from the host. On macOS with FSEvents, `IgnoreSelf` drops h9's own changes. Everywhere else, including kqueue and polling, Source 1 leaves each change's resulting stat (inode, size, and mtime) in a table for two seconds, and a host change whose stat matches is dropped.
 - **Deny rules.** A host change at a path under `--read-deny`, or outside the tree's access rules, is dropped before it's recorded, as a walk to it would fail.
 - **The browser host** has no host directories, so it has no Source 2. On the web host under Node, WASI preopens are polled.
 
-When [host-handles](host-handles.md) lands, the host watcher watches beneath each directory handle: inotify through an `O_PATH` descriptor's `/proc/self/fd` name, FSEvents on the handle's resolved path with events outside it dropped, and `ReadDirectoryChangesExW` on the handle itself.
+#### Handles and the host sandbox
+
+When [host-handles](host-handles.md) lands, the host watcher watches beneath each directory handle, and once [host-sandbox](host-sandbox.md) confines h9's process, it has to keep working with nothing but the handles. Watches are made lazily, after the sandbox is applied, so each backend has to work under it:
+
+- **Linux keeps inotify.** `inotify_add_watch` takes a path, not a descriptor, so a watch is never added by a host path. Each directory to watch is opened first, with `openat2` and `RESOLVE_BENEATH` from the tree's handle, as `O_PATH | O_DIRECTORY`, and the watch is added on that descriptor's `/proc/self/fd/N` name, whose magic link resolves to the open directory itself, not to a path walked again. The descriptor is closed once the watch is made, since the watch holds the inode. A symlink in the tree can't point a watch outside it, as it could with a path. Landlock has no access right for adding a watch, and a walk through `/proc` needs none, so Landlock doesn't refuse it; seccomp's allowlist adds `inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` when the plan watches any `--dir` tree. Where `/proc` isn't mounted, the tree polls.
+- **macOS uses kqueue under the sandbox.** An FSEvents stream registers with `fseventsd` by Mach lookup, which `(deny default)` refuses, and a stream is made when the first subscription arrives, after the profile. kqueue needs no rule: its descriptors are opened beneath the handle with `openat` and `O_EVTONLY`, which Seatbelt's `file-read*` on the handle's path allows. Without the host sandbox, FSEvents stays the backend.
+- **Windows** watches with `ReadDirectoryChangesExW` on a handle h9 already holds, or one the file broker opens beneath it, so the restricted token doesn't refuse it.
+- **Polling** opens beneath the handles, as every other open after the sandbox does, and needs nothing new on any host.
 
 ### Source 3: 9P servers
 
@@ -151,7 +161,7 @@ A machine that serves its namespace (`--serve`) serves `.fs/events` at the serve
 The four inotify calls are implemented on the journal, in the Linux ABI, with the instance in `#ε` beside eventfd and epoll.
 
 - **`inotify_init1`** takes `IN_NONBLOCK` and `IN_CLOEXEC`. The fd is readable through `poll`, `select`, and `epoll`, as an eventfd is, and answers `FIONREAD`.
-- **`inotify_add_watch`** resolves the path as the Linux ABI does, following a final symlink unless `IN_DONT_FOLLOW`, and failing with `ENOTDIR` under `IN_ONLYDIR`. It makes a depth-1 subscription on a directory, or one on a file's directory filtered to its name. The same file again gives the same watch descriptor, with `IN_MASK_ADD` and `IN_MASK_CREATE` as Linux defines them. Identity is the qid, so two paths to one file are one watch.
+- **`inotify_add_watch`** resolves the path as the Linux ABI does, following a final symlink unless `IN_DONT_FOLLOW`, and failing with `ENOTDIR` under `IN_ONLYDIR`. It makes a depth-1 subscription on a directory, or one on a file's directory filtered to its name. The same file again gives the same watch descriptor, with `IN_MASK_ADD` and `IN_MASK_CREATE` as Linux defines them. Identity is the qid, so two paths to one file are one watch. It fails with `ENOSPC` past the guest's `max_user_watches`, or when a watch on a `--dir` tree would take h9 past its host watch budget.
 - **`inotify_rm_watch`** ends the subscription and queues `IN_IGNORED`.
 - **Reads** return whole `struct inotify_event`s, and `EINVAL` for a buffer too small for the next one. Identical consecutive events are merged, as Linux does.
 
@@ -177,7 +187,7 @@ The four inotify calls are implemented on the journal, in the Linux ABI, with th
 | `--watch poll` | The same, with every host tree polled |
 | `--watch guest` | Only the guest's own changes, Source 1, without unions passing up members' changes |
 | `--watch none` | No journal: `#ν` isn't bound, the inotify calls are `ENOSYS` as now, and `.fs/events` isn't served |
-| `--watch-interval DUR` | The polling interval, 1 s by default |
+| `--watch-interval DUR` | The polling interval, 1 s by default and 200 ms at least; a smaller value is exit 2 |
 | `watch=native\|poll\|none` | A mount option on `--dir` (all three) and `--url` (`none`) |
 
 `--print` adds a `watch:` line with the mode and interval, and `watch=` on each mount that has it. `Machine.Options` gains `watch: Watch`, with the mode, the interval, and the inotify limits, and `Mount` gains `watch`. The browser host's `createMachine` takes `watch` the same way.
@@ -198,7 +208,13 @@ The four inotify calls are implemented on the journal, in the Linux ABI, with th
 
 **Rejected: fanotify on Linux hosts.** Its filesystem and mount marks would watch a whole tree with one mark, but they need `CAP_SYS_ADMIN`, which h9 doesn't have and shouldn't ask for. Its unprivileged inode marks are no better than inotify's.
 
-**Rejected: kqueue on macOS.** `EVFILT_VNODE` needs an open descriptor per file watched and gives no names, so watching a tree costs a descriptor per file. FSEvents is recursive with one stream.
+**kqueue on macOS only under the host sandbox.** `EVFILT_VNODE` needs an open descriptor per file watched and gives no names, so watching a tree costs a descriptor per file, and a large tree runs into the watch budget. FSEvents is recursive with one stream, so it's the backend wherever it can run. Under the host sandbox it can't without a `mach-lookup` rule for `fseventsd`, and every rule the host sandbox has names something h9 already holds. kqueue works on descriptors opened beneath the handles, and polling covers what the budget doesn't.
+
+**Rejected: polling Linux trees once the host sandbox is on.** Polling with `fstatat` and `getdents64` after lockdown would avoid `inotify_add_watch`, which takes a path. A path is only a problem if it's walked again: the `/proc/self/fd` name of a descriptor opened beneath the handle names that directory and nothing else, and Landlock doesn't govern adding a watch. Polling would make every Linux dev loop under the host sandbox a second slower, on the host where most of them run.
+
+**A budget, then `ENOSPC`.** Falling back to polling when watches run out would turn the largest trees, the ones a budget stops, into the slowest scans, silently. `ENOSPC` is what a Linux watcher gets on a real host in the same case, and watchers already report it or fall back to polling on their own terms. A budget computed once, from the descriptor limit, keeps a machine from taking descriptors the rest of h9 needs, which a limit per machine wouldn't, since a process can hold several machines.
+
+**Throttling by the last pass.** A fixed interval on a tree whose pass takes longer than the interval scans without stopping. Waiting three times the last pass's duration caps polling at about a quarter of a core however large the tree is, and `--watch-interval`'s 200 ms floor stops a small tree from being scanned in a loop.
 
 **Phases, not three proposals.** The parts land at different speeds: Phase 1 is kernel and Linux ABI code that runs anywhere, Phase 2 is a watcher per host OS with testing on each, and Phase 3 is small. But the journal's shape (identity, not paths; hints, then a stat; three sources, two views) only makes sense with all of them in view, so it's one design with Done criteria per phase.
 
@@ -226,7 +242,7 @@ The four inotify calls are implemented on the journal, in the Linux ABI, with th
 - **Nothing new is reachable.** A subscription reports only names under a directory the subscriber could already walk and read, and a host change is dropped where a walk to it would fail (`--read-deny`, or outside a tree's access rules). Polling could already learn all of it; this makes it faster.
 - **Pids.** `src=guest` records name the process that made the change. Every process in a machine can already list every process in `/proc`.
 - **Serving** exposes, to a client, the names of changes under the served root, including names of files that were removed. A client could learn the names by walking. The served stream is scoped to the served root.
-- **Host resources.** The watcher's threads, inotify watches, FSEvents streams, Windows handles, and polling scans are bounded per machine: inotify watches by `max_user_watches` and the host's own limit, streams and handles by the number of `--dir` trees, inotify instances and `#ν` streams by `max_user_instances`, and each queue by `max_queued_events`. The journal's memory counts against `--memory`.
+- **Host resources.** The watcher's threads, inotify watches, kqueue descriptors, FSEvents streams, Windows handles, and polling scans are bounded: inotify watches and kqueue descriptors by the process's watch budget, as well as the guest's `max_user_watches` and the host's own limit, polling by its throttle, streams and handles by the number of `--dir` trees, inotify instances and `#ν` streams by `max_user_instances`, and each queue by `max_queued_events`. The journal's memory counts against `--memory`.
 - **Host paths.** Host paths never reach the guest. Records name paths in the guest's namespace, relative to the subscription.
 
 ## Done criteria
@@ -261,6 +277,10 @@ Phase 2:
 - [ ] `test "a host edit is recorded with --watch poll and watch=poll [file-watch]"`
 - [ ] `test "a guest write to a host tree is recorded once, not echoed by the host [file-watch]"`
 - [ ] `test "a host rename is a move [file-watch]"`
+- [ ] `test "a polled or kqueue-watched rename is paired by inode into a move [file-watch]"`
+- [ ] `test "a subscription past the watch budget fails with ENOSPC [file-watch]"`
+- [ ] `test "polling waits at least three times the last pass [file-watch]"`
+- [ ] Under `--host-sandbox=require`, a host edit reaches a guest watcher on Linux (inotify) and macOS (kqueue), and a symlink in the tree doesn't put a watch outside it.
 - [ ] `test "an overflowed host backend rescans instead of resetting [file-watch]"`
 - [ ] `test "a host change under --read-deny isn't recorded [file-watch]"`
 - [ ] `test "a change below an up layer shows through, and one to a copied-up file doesn't [file-watch]"`
@@ -302,4 +322,5 @@ Phase 3:
 - **Mounts under a scope after it's opened.** A subscription follows the namespace as it was walked. Following later binds would mean the mount table telling the journal about every bind.
 - **`.fs/index` beside `.fs/events` when serving.** `mkindex` already writes one, and serving it would let a client bootstrap without walking, as dotfs's watchable profile allows.
 - **Versions.** A `put`'s version is the journal's sequence number, which a reader can't compare with a server's own versions after a reconnect. dotfs readers that keep versions across runs should treat a new machine as a new server.
+- **FSEvents under the host sandbox.** A stream made before the profile is applied might keep delivering after it, which would keep FSEvents under the sandbox at the cost of streams for every watchable tree up front. Whether it does is for [host-sandbox](host-sandbox.md)'s research note to find.
 - **The device letter.** `#ν` is free, and ν is for notify. Any unused rune would do.
