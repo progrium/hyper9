@@ -4,10 +4,6 @@
 #   h9-<version>-<target>.tar.gz|zip      MIT: h9, with hcpu, h9's own CPUs,
 #                                         as the hcpu engine (a .zip for
 #                                         macOS and Windows)
-#   h9-bare-<version>-<target>.tar.gz|zip MIT: the same h9 without the
-#                                         built-in root's commands
-#                                         (-Dbare), for hosts that always
-#                                         pass a root
 #   h9-web-<version>.tar.gz               MIT: the web host
 #                                         (h9.wasm, h9-web.js, h9-node,
 #                                         the demo page and its root archive)
@@ -37,8 +33,8 @@
 # "Developer ID Application: Name (TEAMID)", with the hardened runtime and a
 # secure timestamp; without it they're signed ad hoc. NOTARY_PROFILE, a
 # keychain profile saved with `xcrun notarytool store-credentials`, then
-# notarizes the macOS h9 and h9-bare zips. A lone binary can't have a
-# ticket stapled to it, so Gatekeeper checks it online the first time it runs.
+# notarizes the macOS h9 zip. A bare binary can't have a ticket stapled to
+# it, so Gatekeeper checks it online the first time it runs.
 #
 # Needs a clean checkout (tracked files), and the built-in root's trees
 # from `zig build slim -Darch=arm64`, `-Darch=amd64`, and `-Darch=386`
@@ -96,13 +92,13 @@ build() {
 		-Dbuiltin-root="$builtin_root" -Drelease=true "$@")
 }
 
-# archive <dir> <name>: <out>/<name>.zip for Windows and the macOS h9 and
-# h9-bare (which notarytool takes as a zip), else .tar.gz. libh9's stays a
+# archive <dir> <name>: <out>/<name>.zip for Windows and the macOS h9
+# (which notarytool takes as a zip), else .tar.gz. libh9's stays a
 # .tar.gz, which go-libh9 fetches.
 archive() {
 	local dir=$1 name=$2
 	case "$name" in
-	*windows* | "h9-$version-"*macos | "h9-bare-$version-"*macos) (cd "$(dirname "$dir")" && zip -qr "$out/$name.zip" "$(basename "$dir")") ;;
+	*windows* | "h9-$version-"*macos) (cd "$(dirname "$dir")" && zip -qr "$out/$name.zip" "$(basename "$dir")") ;;
 	*) tar -czf "$out/$name.tar.gz" -C "$(dirname "$dir")" "$(basename "$dir")" ;;
 	esac
 }
@@ -125,17 +121,6 @@ for t in $H9_TARGETS; do
 	build "$work/build-$t" "$t"
 	mkdir -p "$work/$name"
 	cp "$work/build-$t/bin/$(exe "$t" h9)" "$work/$name/"
-	cp "$src/LICENSE" "$work/$name/LICENSE"
-	cp "$src/third_party/drawterm/LICENSE" "$work/$name/LICENSE.drawterm"
-	archive "$work/$name" "$name"
-	case "$t" in *macos) [ -z "$notary_profile" ] || notarize "$out/$name.zip" ;; esac
-
-	# The bare h9 (-Dbare): the same command, h9, without the built-in
-	# root's commands.
-	name="h9-bare-$version-$t"
-	build "$work/build-bare-$t" "$t" -Dbare=true
-	mkdir -p "$work/$name"
-	cp "$work/build-bare-$t/bin/$(exe "$t" h9)" "$work/$name/"
 	cp "$src/LICENSE" "$work/$name/LICENSE"
 	cp "$src/third_party/drawterm/LICENSE" "$work/$name/LICENSE.drawterm"
 	archive "$work/$name" "$name"
