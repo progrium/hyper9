@@ -703,9 +703,30 @@ pub const AddressSpace = struct {
         }
         const gpa = as.engine.gpa;
         try as.regions.ensureUnusedCapacity(gpa, 1);
-        try as.ops.append(gpa, .{ .va = va, .len = mem.len, .off = off, .prot = prot(perms), .kind = .map });
+        const op: abi.Op = .{ .va = va, .len = mem.len, .off = off, .prot = prot(perms), .kind = .map };
+        if (as.queuedUnmap(va, mem.len)) |i| {
+            as.ops.items[i] = op;
+        } else try as.ops.append(gpa, op);
         as.regions.appendAssumeCapacity(.{ .va = va, .mem = mem });
         as.gen +%= 1;
+    }
+
+    /// A queued unmap of exactly [va, va+len) that a map of the same
+    /// range can take the place of, since the stub maps with MAP_FIXED,
+    /// which replaces what was there: a remap (mm.zig's `remap`, after a
+    /// copy-on-write fault or an mprotect) unmaps its runs and maps them
+    /// again, and this halves the stub's system calls for it. Only if no
+    /// request queued after it touches the range, so the order of what
+    /// the stub does there stays the same. Called with `lock` held.
+    fn queuedUnmap(as: *AddressSpace, va: u64, len: u64) ?usize {
+        var i = as.ops.items.len;
+        while (i > 0) {
+            i -= 1;
+            const o = as.ops.items[i];
+            if (va >= o.va + o.len or o.va >= va + len) continue;
+            return if (o.kind == .unmap and o.va == va and o.len == len) i else null;
+        }
+        return null;
     }
 
     pub fn unmap(as: *AddressSpace, va: u64) void {
