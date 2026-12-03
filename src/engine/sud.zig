@@ -526,19 +526,21 @@ const Stub = struct {
         // From here `stop` frees the control pages.
         var s: Stub = .{ .pid = @intCast(rc), .ctls = ctls };
         s.wait(0) catch {
-            s.stop();
+            s.stop(1);
             // It never got as far as its control loop: the kernel refused
             // it something (dispatch, the filter, the exec).
             return error.HypervisorUnavailable;
         };
         if (ctls[0].why != .ready) {
-            s.stop();
+            s.stop(1);
             return error.HypervisorFailed;
         }
         return s;
     }
 
-    fn stop(s: *Stub) void {
+    /// Kills the stub and frees its control pages. `nthreads` is how many
+    /// of them its threads have used (`AddressSpace.nthreads`).
+    fn stop(s: *Stub, nthreads: u32) void {
         _ = linux.kill(s.pid, .KILL);
         var info: [128]u8 = undefined;
         const __WALL = 0x4000_0000;
@@ -553,7 +555,12 @@ const Stub = struct {
         // below zero, so that much of the error is clamped away: with no
         // other thread spinning, as when the last stub stops, the count
         // comes out exact.
-        if (sched) |sh| for (s.ctls) |*c| {
+        //
+        // Only the pages of threads that were started: the control file
+        // is shmem, and a read of a page never touched allocates and
+        // zeroes it, so a look at all 256 would cost hundreds of
+        // microseconds on every stub, more than starting one does.
+        if (sched) |sh| for (s.ctls[0..nthreads]) |*c| {
             if (@atomicLoad(u32, &c.awake, .seq_cst) != 0) unspinClamped(sh);
         };
         std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(s.ctls)))[0..abi.ctls_size]);
@@ -766,7 +773,7 @@ pub const AddressSpace = struct {
 
     pub fn destroy(as: *AddressSpace) void {
         as.engine.watch.remove(as);
-        if (as.stub) |*s| s.stop();
+        if (as.stub) |*s| s.stop(as.nthreads);
         const gpa = as.engine.gpa;
         as.regions.deinit(gpa);
         as.ops.deinit(gpa);
