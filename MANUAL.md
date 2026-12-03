@@ -254,7 +254,9 @@ the bottom of the stack, filling in commands a slim root lacks, and
 
 A development build embeds the commands only if `zig build slim` has made
 them for the architecture (chapter 18); otherwise `zig build` warns, and the
-built-in root has its directories but no commands.
+built-in root has its directories but no commands. Releases also have
+`h9-bare` archives, built that way on purpose (`zig build -Dbare`): the
+same `h9` command, a little smaller, for hosts that always pass a root.
 
 #### Checking the install
 
