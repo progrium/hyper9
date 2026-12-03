@@ -1,0 +1,105 @@
+# Runs `zig build bench` and keeps its medians, so a change in engine
+# speed shows up as a step in a time series rather than in someone's
+# memory of the last run.
+#
+# Not active yet: it runs only by hand ("Run workflow" in the Actions tab,
+# or `gh workflow run bench --ref BRANCH`), on GitHub's hosted runners,
+# and only uploads the JSON as an artifact. Hosted runners share their
+# hardware, so their numbers move by tens of percent from run to run and
+# aren't worth a time series. KVM on them also fails today (ci.yml), so
+# they time the sud engine and h9's own CPUs only.
+#
+# To make it a tracked series, once there are dedicated hosts:
+#
+# 1. Register a self-hosted runner on an idle arm64 Linux host and one on
+#    an idle x86_64 Linux host, each with read and write access to
+#    /dev/kvm, labeled h9-bench-arm64 and h9-bench-amd64. Use the same
+#    machines every time, with nothing else scheduled on them, and turn
+#    off frequency scaling (the `performance` governor) and SMT if you
+#    can. Add an Apple silicon Mac labeled h9-bench-hvf for HVF if one
+#    is spare.
+# 2. Change `runs-on` in the matrix below to those labels.
+# 3. Uncomment `schedule` under `on:` (once a day is enough; the medians
+#    don't need more), and `contents: write` under `permissions:`.
+# 4. Uncomment the `publish` job at the end. It appends each host's JSON,
+#    with the commit and date, as one line to <host>.jsonl on the
+#    bench-results branch, which it creates the first time. Plot those
+#    files, or diff the last two lines, to see a regression.
+#
+# The run skips nothing on its own: `zig build bench` runs every engine
+# that works on the host, and each case's median over --repeat runs
+# (see tests/bench.zig) is what's recorded.
+name: bench
+
+on:
+  workflow_dispatch:
+  # schedule:
+  #   # 06:00 UTC every day.
+  #   - cron: "0 6 * * *"
+
+permissions:
+  contents: read
+  # contents: write
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: amd64
+            runs-on: ubuntu-latest # h9-bench-amd64
+          - host: arm64
+            runs-on: ubuntu-24.04-arm # h9-bench-arm64
+          # - host: hvf
+          #   runs-on: h9-bench-hvf
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/zig
+        with:
+          cache: bench
+      # Five runs a row, so the median isn't one slow run.
+      - run: zig build bench -- --repeat 5 --json "$RUNNER_TEMP/bench.json"
+      - name: Add the commit and date
+        run: |
+          jq -c --arg commit "$GITHUB_SHA" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg host "${{ matrix.host }}" \
+            '{commit: $commit, date: $date, host: $host} + .' "$RUNNER_TEMP/bench.json" >"$RUNNER_TEMP/${{ matrix.host }}.jsonl"
+          jq -r '.results[] | "\(.case)\t\(.arch)\t\(.engine)\t\(.op_ns) ns"' "$RUNNER_TEMP/bench.json" >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.host }}
+          path: ${{ runner.temp }}/${{ matrix.host }}.jsonl
+
+  # publish:
+  #   needs: bench
+  #   if: github.ref == 'refs/heads/main'
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #       with:
+  #         fetch-depth: 0
+  #     - uses: actions/download-artifact@v4
+  #       with:
+  #         path: ${{ runner.temp }}/results
+  #         merge-multiple: true
+  #     - name: Append to bench-results
+  #       run: |
+  #         git config user.name "github-actions[bot]"
+  #         git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+  #         if git fetch -q origin bench-results; then
+  #           git checkout -q -B bench-results FETCH_HEAD
+  #         else
+  #           git checkout -q --orphan bench-results
+  #           git rm -rfq .
+  #         fi
+  #         for f in "$RUNNER_TEMP"/results/*.jsonl; do
+  #           cat "$f" >>"$(basename "$f")"
+  #           git add "$(basename "$f")"
+  #         done
+  #         git commit -qm "bench: ${GITHUB_SHA::12}"
+  #         git push -q origin bench-results

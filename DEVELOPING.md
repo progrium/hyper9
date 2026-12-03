@@ -161,8 +161,19 @@ zig build test                                   # tests/engines.zig on T1 and o
 zig build integration -Dengines=hcpu             # the integration cases on hcpu
 zig build integration -Dengines=hcpu -Djit-check # every compiled region checked against T0
 zig build bench                                  # compute and syscall speed, hcpu against the hypervisor
-zig build bench -- syscall --engine hcpu --arch arm64  # only those system call rows (also compute, loop, --repeat N)
+zig build bench -- syscall --engine hcpu --arch arm64  # only those system call rows (also compute, loop, linux, --repeat N)
+zig build bench -- linux --json out.json         # the Linux system call rows, and every row's median as JSON
 ```
+
+`zig build bench` also runs `tests/bench/linux.c`, a static Linux program,
+on every engine that runs Linux programs: start time, `getpid`, open and
+close, `stat` of a host file and of a path in memory and the difference
+between them (the policy check, with 64 more rules than the default),
+file creation, pipe and futex ping-pong, fork and wait, fork and
+exec, and thread start. `--json FILE` writes each row's median and fastest
+run. The [bench workflow](.github/workflows/bench.yml) runs it by hand, and
+its comments say how to run it daily on dedicated hosts and keep the
+results on a `bench-results` branch.
 
 The Linux releases are built for musl, so check a change to the host's
 C, or to what translate-c sees of it (`src/host/libc.h` and

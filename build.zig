@@ -972,6 +972,19 @@ fn addComputeBenches(b: *std.Build, bench: *std.Build.Step.Compile) void {
         bench.root_module.addCSourceFile(.{ .file = b.path(b.fmt("tests/bench/{s}.c", .{name})), .flags = &.{ "-O2", "-ffp-contract=off", b.fmt("-Dcompute=bench_{s}", .{name}) } });
     }
     bench.root_module.link_libc = true;
+    // The Linux system call benchmarks (tests/bench/linux.c): a static
+    // musl program for arm64 and amd64, embedded as "bench_linux_<arch>".
+    for ([_][]const u8{ "arm64", "amd64" }, [_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }) |arch, cpu| {
+        const m = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = cpu, .os_tag = .linux, .abi = .musl }),
+            .optimize = .fast,
+            .link_libc = true,
+            .strip = true,
+        });
+        m.addCSourceFile(.{ .file = b.path("tests/bench/linux.c"), .flags = &.{ "-std=c11", "-D_GNU_SOURCE" } });
+        const exe = b.addExecutable(.{ .name = b.fmt("bench-linux-{s}", .{arch}), .root_module = m, .linkage = .static });
+        bench.root_module.addAnonymousImport(b.fmt("bench_linux_{s}", .{arch}), .{ .root_source_file = exe.getEmittedBin() });
+    }
 }
 
 /// The value of `NAME=value` in scripts/pins.sh, without a trailing
@@ -2182,7 +2195,7 @@ pub fn build(b: *std.Build) void {
         sign.addFileArg(bench.getEmittedBin());
         run_bench.step.dependOn(&sign.step);
     }
-    b.step("bench", "Time a compute loop, pwrite round trips, and the compute benchmarks on every engine built in (-- compute: those only; the emulator on T0 and T1)").dependOn(&run_bench.step);
+    b.step("bench", "Time a compute loop, pwrite round trips, Linux system calls, and the compute benchmarks on every engine built in (-- compute or linux: those only; --json FILE: medians as JSON; the emulator on T0 and T1)").dependOn(&run_bench.step);
 
     // For running the tests in a VM (scripts/lima/vm test): the engine
     // tests and the integration tests, built for the target.
