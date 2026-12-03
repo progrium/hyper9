@@ -26,7 +26,7 @@ Every proposal at the top of [design/](README.md), in the order they were writte
 | [checkpoint](checkpoint.md) |  | draft |  | Machine checkpoint and restore |
 | [host-metadata](host-metadata.md) |  | draft |  | Owners and names for Linux trees on host directories |
 | [self-entitle](self-entitle.md) |  | draft | needs libh9 | Self-entitling for embedded h9 on macOS |
-| [web-executors](web-executors.md) |  | draft |  | The web host on several Workers, with a host Worker and executors |
+| [web-executors](web-executors.md) |  | draft | stalled: web-executors not found | The web host on several Workers, with a host Worker and executors |
 
 ```mermaid
 flowchart LR
