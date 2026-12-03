@@ -157,7 +157,8 @@ there isn't (chapter 27).
 
 **Host requirements.** On macOS, h9 must be signed with the hypervisor
 entitlement in `h9.entitlements`; `zig build` does that, and release binaries
-will come signed. The emulator needs nothing special. On Linux, KVM needs
+come signed with a Developer ID and notarized, so Gatekeeper lets a
+downloaded one run. The emulator needs nothing special. On Linux, KVM needs
 read and write access to `/dev/kvm` (usually by being in the `kvm` group),
 and in a VM, nested virtualization. Without them, `auto` falls back to the
 emulator; `--engine sud` is faster for a program you trust (the sud
