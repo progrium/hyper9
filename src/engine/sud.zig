@@ -192,6 +192,10 @@ pub const Engine = struct {
     ram_fd: i32,
     stub_fd: i32,
     watch: Watch = .{},
+    /// Guards which stub thread each vCPU owns, across spaces and vCPUs
+    /// that come and go: `State.owned_in`, and `AddressSpace.Thread.owner`
+    /// as it's set or cleared. Taken before a space's `lock`.
+    own_lock: std.atomic.Mutex = .unlocked,
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, opts: engine.Options) engine.CreateError!*Engine {
         if (opts.arch != .amd64) return error.WrongArch;
@@ -645,6 +649,12 @@ pub const AddressSpace = struct {
     /// Requests taken off `ops` that a stub thread is carrying out now.
     /// They aren't in `ops`, but aren't done either.
     inflight: usize = 0,
+    /// The thread carrying out requests handed to it with a run
+    /// (`takeRide`), 0 for none, and how many: in `inflight` until its
+    /// control page's `nops` is back to 0, which the stub sets once
+    /// they're done and before guest code runs.
+    ride_k: usize = 0,
+    ride_n: usize = 0,
     /// Held while starting the stub, and while a stub thread carries out
     /// requests, so they're carried out in order.
     ctl_lock: std.atomic.Mutex = .unlocked,
@@ -665,7 +675,7 @@ pub const AddressSpace = struct {
     /// one and keeps the FP state `Extra` doesn't carry (AVX's upper
     /// halves), and whether it's running now.
     const Thread = struct {
-        owner: ?*const State = null,
+        owner: ?*State = null,
         busy: bool = false,
         /// Started and ready; false while starting, and for good if
         /// starting it failed.
@@ -699,9 +709,30 @@ pub const AddressSpace = struct {
         }
         const gpa = as.engine.gpa;
         try as.regions.ensureUnusedCapacity(gpa, 1);
-        try as.ops.append(gpa, .{ .va = va, .len = mem.len, .off = off, .prot = prot(perms), .kind = .map });
+        const op: abi.Op = .{ .va = va, .len = mem.len, .off = off, .prot = prot(perms), .kind = .map };
+        if (as.queuedUnmap(va, mem.len)) |i| {
+            as.ops.items[i] = op;
+        } else try as.ops.append(gpa, op);
         as.regions.appendAssumeCapacity(.{ .va = va, .mem = mem });
         as.gen +%= 1;
+    }
+
+    /// A queued unmap of exactly [va, va+len) that a map of the same
+    /// range can take the place of, since the stub maps with MAP_FIXED,
+    /// which replaces what was there: a remap (mm.zig's `remap`, after a
+    /// copy-on-write fault or an mprotect) unmaps its runs and maps them
+    /// again, and this halves the stub's system calls for it. Only if no
+    /// request queued after it touches the range, so the order of what
+    /// the stub does there stays the same. Called with `lock` held.
+    fn queuedUnmap(as: *AddressSpace, va: u64, len: u64) ?usize {
+        var i = as.ops.items.len;
+        while (i > 0) {
+            i -= 1;
+            const o = as.ops.items[i];
+            if (va >= o.va + o.len or o.va >= va + len) continue;
+            return if (o.kind == .unmap and o.va == va and o.len == len) i else null;
+        }
+        return null;
     }
 
     pub fn unmap(as: *AddressSpace, va: u64) void {
@@ -772,6 +803,16 @@ pub const AddressSpace = struct {
     }
 
     pub fn destroy(as: *AddressSpace) void {
+        // The vCPUs that own threads here forget it, so none reaches back
+        // into the space once it's freed. Owners are live: a vCPU gives
+        // up its thread before it's destroyed (`State.disown`).
+        {
+            lockSlow(&as.engine.own_lock);
+            defer as.engine.own_lock.unlock();
+            for (as.threads[1..as.nthreads]) |t| if (t.owner) |o| {
+                if (o.owned_in == as) o.owned_in = null;
+            };
+        }
         as.engine.watch.remove(as);
         if (as.stub) |*s| s.stop(as.nthreads);
         const gpa = as.engine.gpa;
@@ -794,23 +835,95 @@ pub const AddressSpace = struct {
     /// its control page needs. Called with `ctl_lock` held and the thread
     /// stopped.
     fn flushOps(as: *AddressSpace, s: *Stub, k: usize) engine.Error!void {
+        try as.waitRide(s);
+        while (try as.flushOne(s, k)) {}
+    }
+
+    /// One round of `flushOps`: whether there was anything to do.
+    fn flushOne(as: *AddressSpace, s: *Stub, k: usize) engine.Error!bool {
+        const ctl = &s.ctls[k];
+        as.lockSpin();
+        const n = @min(as.ops.items.len, abi.max_ops);
+        @memcpy(ctl.ops[0..n], as.ops.items[0..n]);
+        ctl.nops = @intCast(n);
+        as.ops.replaceRangeAssumeCapacity(0, n, &.{});
+        as.inflight += n;
+        as.lock.unlock();
+        if (n == 0) return false;
+        defer {
+            as.lockSpin();
+            as.inflight -= n;
+            as.lock.unlock();
+        }
+        s.go(k, .ops);
+        try s.wait(k);
+        return true;
+    }
+
+    /// Hands thread `k` the queued requests with its next run, to carry
+    /// out before guest code, which saves a round trip to the stub for
+    /// them. Called with `ctl_lock` held and the thread stopped; requests
+    /// past what one control page holds go first, the usual way.
+    fn takeRide(as: *AddressSpace, s: *Stub, k: usize) engine.Error!void {
+        try as.waitRide(s);
         const ctl = &s.ctls[k];
         while (true) {
             as.lockSpin();
-            const n = @min(as.ops.items.len, abi.max_ops);
-            @memcpy(ctl.ops[0..n], as.ops.items[0..n]);
-            ctl.nops = @intCast(n);
-            as.ops.replaceRangeAssumeCapacity(0, n, &.{});
-            as.inflight += n;
-            as.lock.unlock();
-            if (n == 0) return;
-            defer {
-                as.lockSpin();
-                as.inflight -= n;
+            const n = as.ops.items.len;
+            if (n <= abi.max_ops) {
+                @memcpy(ctl.ops[0..n], as.ops.items[0..n]);
+                @atomicStore(u32, &ctl.nops, @intCast(n), .release);
+                as.ops.clearRetainingCapacity();
+                if (n > 0) {
+                    as.inflight += n;
+                    as.ride_k = k;
+                    as.ride_n = n;
+                }
                 as.lock.unlock();
+                return;
             }
-            s.go(k, .ops);
-            try s.wait(k);
+            as.lock.unlock();
+            _ = try as.flushOne(s, k);
+        }
+    }
+
+    /// The ride's requests are done (or the stub is gone): they leave
+    /// `inflight`. Called with `lock` held.
+    fn endRide(as: *AddressSpace) void {
+        as.inflight -= as.ride_n;
+        as.ride_k = 0;
+        as.ride_n = 0;
+    }
+
+    /// Thread `k`'s run has ended, so a ride it had is done.
+    fn rideDone(as: *AddressSpace, k: usize) void {
+        as.lockSpin();
+        defer as.lock.unlock();
+        if (as.ride_k == k) as.endRide();
+    }
+
+    /// Waits for a ride's requests to be carried out, so requests after
+    /// them go after them. The stub does them as soon as it takes the
+    /// run, so it's a short wait. Called with `ctl_lock` held.
+    fn waitRide(as: *AddressSpace, s: *Stub) engine.Error!void {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            as.lockSpin();
+            const k = as.ride_k;
+            if (k == 0 or @atomicLoad(u32, &s.ctls[k].nops, .acquire) == 0) {
+                if (k != 0) as.endRide();
+                as.lock.unlock();
+                return;
+            }
+            as.lock.unlock();
+            if (s.gone.load(.acquire)) return error.HypervisorFailed;
+            if (i < 1000) std.atomic.spinLoopHint() else {
+                if (i % 1024 == 0 and s.dead()) {
+                    s.gone.store(true, .release);
+                    return error.HypervisorFailed;
+                }
+                _ = linux.sched_yield();
+            }
         }
     }
 
@@ -831,40 +944,71 @@ pub const AddressSpace = struct {
     /// The stub thread for vCPU `v` to run on: the one it ran last if
     /// that's free, else an unowned one, a new one, or any free one, in
     /// that order.
+    ///
+    /// A vCPU owns at most one thread, in one space, and gives it up when
+    /// it leaves the space or is destroyed (`State.disown`), so the next
+    /// vCPU takes it. A vfork child runs in its parent's space on a vCPU
+    /// of its own, and without that each one left its thread owned by a
+    /// vCPU that was gone, and the next started another, up to the limit.
     fn takeThread(as: *AddressSpace, s: *Stub, v: *State) engine.Error!usize {
-        as.lockSpin();
-        const k = pick: {
+        {
+            as.lockSpin();
+            defer as.lock.unlock();
             const last = v.thread;
             if (last > 0 and last < as.nthreads) {
                 const t = &as.threads[last];
-                if (t.owner == v and t.ready and !t.busy) break :pick last;
+                if (t.owner == v and t.ready and !t.busy) {
+                    t.busy = true;
+                    return last;
+                }
             }
+        }
+        const ol = &as.engine.own_lock;
+        lockSlow(ol);
+        // It owns one elsewhere only if it moved here without
+        // `setAddressSpace`, which never happens; but if so, it goes.
+        if (v.owned_in) |o| if (o != as) v.disownLocked();
+        as.lockSpin();
+        const k = pick: {
             for (as.threads[1..as.nthreads], 1..) |t, i| {
-                if (t.owner == null and t.ready) break :pick i;
+                if (t.owner == null and t.ready and !t.busy) break :pick i;
             }
             if (as.nthreads < abi.max_threads) {
                 const i = as.nthreads;
                 as.nthreads += 1;
-                as.threads[i] = .{ .owner = v, .busy = true };
+                as.threads[i] = .{ .busy = true };
+                as.own(v, i);
                 as.lock.unlock();
+                ol.unlock();
                 try as.startThread(s, i);
                 as.lockSpin();
                 as.threads[i].ready = true;
                 as.lock.unlock();
-                v.thread = i;
                 return i;
             }
             for (as.threads[1..as.nthreads], 1..) |t, i| {
                 if (t.ready and !t.busy) break :pick i;
             }
             as.lock.unlock();
+            ol.unlock();
             return error.HypervisorFailed;
         };
-        as.threads[k].owner = v;
         as.threads[k].busy = true;
+        as.own(v, k);
         as.lock.unlock();
-        v.thread = k;
+        ol.unlock();
         return k;
+    }
+
+    /// Makes `v` thread `k`'s owner, and its last thread here no longer
+    /// its. Called with the engine's `own_lock` and `lock` held.
+    fn own(as: *AddressSpace, v: *State, k: usize) void {
+        const last = v.thread;
+        if (v.owned_in == as and last > 0 and last < as.nthreads and as.threads[last].owner == v)
+            as.threads[last].owner = null;
+        as.threads[k].owner = v;
+        v.owned_in = as;
+        v.thread = k;
     }
 
     fn putThread(as: *AddressSpace, k: usize) void {
@@ -899,6 +1043,9 @@ const State = struct {
     extra: engine.X86Extra = .init,
     /// The stub thread it last ran on, in whichever space; 0 for none.
     thread: usize = 0,
+    /// The space where it owns `thread`, while it's live; under the
+    /// engine's `own_lock`.
+    owned_in: ?*AddressSpace = null,
     /// Guards `kicked` and `running` between `run` and `kick`.
     lock: std.atomic.Mutex = .unlocked,
     kicked: bool = false,
@@ -910,16 +1057,39 @@ const State = struct {
     fn lockSpin(s: *State) void {
         while (!s.lock.tryLock()) std.atomic.spinLoopHint();
     }
+
+    /// Gives up the thread it owns, if any, so another vCPU can take it.
+    fn disown(s: *State) void {
+        const own = &s.engine.own_lock;
+        lockSlow(own);
+        defer own.unlock();
+        s.disownLocked();
+    }
+
+    /// `disown`, with the engine's `own_lock` held.
+    fn disownLocked(s: *State) void {
+        const as = s.owned_in orelse return;
+        s.owned_in = null;
+        as.lockSpin();
+        defer as.lock.unlock();
+        const k = s.thread;
+        if (k > 0 and k < as.nthreads and as.threads[k].owner == s) as.threads[k].owner = null;
+    }
 };
 
 pub const Vcpu = struct {
     s: *State,
 
     pub fn destroy(v: *Vcpu) void {
+        v.s.disown();
         v.s.engine.gpa.destroy(v.s);
     }
 
+    /// The space it leaves may be gone already (an exec destroys the old
+    /// one before the next run sets the new), so only `owned_in`, which
+    /// the space clears as it goes, is followed back to it.
     pub fn setAddressSpace(v: *Vcpu, as: *AddressSpace) engine.Error!void {
+        if (v.s.as != as) v.s.disown();
         v.s.as = as;
     }
 
@@ -978,16 +1148,6 @@ pub const Vcpu = struct {
 
     fn runOnce(v: *Vcpu, as: *AddressSpace, stub: *Stub, k: usize, ctl: *abi.Ctl) engine.Error!engine.Exit {
         const s = v.s;
-        // Another vCPU's flush may have taken this one's requests (a page
-        // its last fault mapped) off the queue without carrying them out
-        // yet. Waiting on `ctl_lock` waits for that flush, so the guest
-        // doesn't run against the stub's old mappings and fault again on
-        // a page h9 has already mapped, which is SIGSEGV.
-        if (as.opsPending()) {
-            lockSlow(&as.ctl_lock);
-            defer as.ctl_lock.unlock();
-            try as.flushOps(stub, k);
-        }
         writeRegs(ctl, &s.ureg, &s.extra);
         {
             s.lockSpin();
@@ -999,8 +1159,26 @@ pub const Vcpu = struct {
             @atomicStore(u32, &ctl.kick, 0, .seq_cst);
             s.running = .{ .pid = stub.pid, .tid = @intCast(ctl.tid), .ctl = ctl };
         }
+        // The queued requests go with the run, and the stub carries them
+        // out before guest code. Another vCPU's flush or ride may have
+        // taken this one's requests (a page its last fault mapped) off the
+        // queue without carrying them out yet; waiting on `ctl_lock`, and
+        // for a ride (`takeRide`), waits for those, so the guest doesn't
+        // run against the stub's old mappings and fault again on a page h9
+        // has already mapped, which is SIGSEGV.
+        if (as.opsPending()) {
+            lockSlow(&as.ctl_lock);
+            defer as.ctl_lock.unlock();
+            as.takeRide(stub, k) catch |e| {
+                s.lockSpin();
+                s.running = null;
+                s.lock.unlock();
+                return e;
+            };
+        }
         stub.go(k, .run);
         const result = stub.wait(k);
+        as.rideDone(k);
         {
             s.lockSpin();
             defer s.lock.unlock();
