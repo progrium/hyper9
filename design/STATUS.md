@@ -23,6 +23,7 @@ Every proposal at the top of [design/](README.md), in the order they were writte
 | [linux-dns](linux-dns.md) |  | implemented |  | Name patterns for a Linux guest's DNS |
 | [libh9](libh9.md) |  | draft | stalled: claude/project-thread-prxykq not found | libh9, machines behind a C ABI |
 | [linux-window-tty](linux-window-tty.md) |  | draft | stalled: claude/project-thread-y513dt not found | Linux terminals in 9front windows |
+| [web-executors](web-executors.md) |  | draft |  | The web host on several Workers, with a host Worker and executors |
 
 ```mermaid
 flowchart LR
@@ -47,6 +48,7 @@ flowchart LR
   p_linux_dns["linux-dns<br/>implemented"]:::implemented
   p_libh9["libh9<br/>draft"]:::draft
   p_linux_window_tty["linux-window-tty<br/>draft"]:::draft
+  p_web_executors["web-executors<br/>draft"]:::draft
   p_host_handles --> p_host_sandbox
   p_kernel_port --> p_file_interface
   p_kernel_port --> p_host_handles
@@ -55,6 +57,7 @@ flowchart LR
   p_baseline_1 --> p_plan_format
   p_child_machines --> p_plan_format
   p_kernel_port --> p_scheduler
+  p_scheduler --> p_web_executors
 ```
 
 ## Epoch 0
