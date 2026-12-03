@@ -2736,7 +2736,9 @@ fn hasLrcpc() bool {
             var len: usize = @sizeOf(u32);
             break :blk sysctlbyname("hw.optional.arm.FEAT_LRCPC", &v, &len, null, 0) == 0 and v != 0;
         },
-        .linux => std.os.linux.getauxval(std.elf.AT.HWCAP) & (1 << 15) != 0,
+        // libc's getauxval where it's linked: std.os.linux's reads the
+        // auxv Zig's own _start records, and is 0 under libc's start.
+        .linux => (if (builtin.link_libc) std.c.getauxval(std.elf.AT.HWCAP) else std.os.linux.getauxval(std.elf.AT.HWCAP)) & (1 << 15) != 0,
         else => false,
     };
     lrcpc_known.store(if (yes) 2 else 1, .monotonic);

@@ -213,12 +213,20 @@ fn detect() Hwcaps {
     if (builtin.cpu.arch != .aarch64) return .{};
     return switch (builtin.os.tag) {
         .linux => .{
-            .hwcap = std.os.linux.getauxval(std.elf.AT.HWCAP),
-            .hwcap2 = std.os.linux.getauxval(std.elf.AT.HWCAP2),
+            .hwcap = auxval(std.elf.AT.HWCAP),
+            .hwcap2 = auxval(std.elf.AT.HWCAP2),
         },
         .macos => if (builtin.link_libc) darwin() else .{},
         else => .{},
     };
+}
+
+/// An auxv entry of this process. Where libc is linked (h9 itself),
+/// libc's getauxval: std.os.linux's reads the auxv Zig's own _start
+/// records, which libc's start doesn't, and is 0 for every entry then.
+pub fn auxval(t: usize) usize {
+    if (builtin.link_libc) return std.c.getauxval(t);
+    return std.os.linux.getauxval(t);
 }
 
 /// macOS's names for each feature (any of them), as
@@ -337,6 +345,13 @@ test "an ID register reads Armv8.0 for the baseline" {
     try std.testing.expectEqual(@as(u64, 0), idReg(.isar0, base));
     try std.testing.expectEqual(Reg.isar1, Reg.of(6, 1).?);
     try std.testing.expect(Reg.of(6, 3) == null);
+}
+
+test "an arm64 Linux host reports its features" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .linux) return error.SkipZigTest;
+    // Every arm64 Linux kernel says FP and ASIMD; none was read at all
+    // when getauxval came up empty.
+    try std.testing.expect(host().has(get("fp")) and host().has(get("asimd")));
 }
 
 test "cpuinfo names" {
