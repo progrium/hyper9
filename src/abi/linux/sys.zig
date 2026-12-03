@@ -8071,7 +8071,17 @@ fn epollWait(p: *Process, epfd: i32, events_va: u64, maxevents: i32, timeout_ms:
             var want = all;
             // An edge-triggered entry ready now wasn't reported (it would
             // have returned), so it waits for what doesn't hold yet.
-            if (e.events & EPOLLET != 0) want &= ~@as(u16, @bitCast(pf.items[k].revents));
+            // An error or a hangup answers whatever is asked, so one that
+            // holds waits for the next change too: a pipe whose writer
+            // closed, registered for IN, OUT, and RDHUP as Go's netpoller
+            // does, waited for OUT, the poll found HUP at once, and the
+            // loop asked again without sleeping, holding the browser
+            // host's one executor until the timeout (#418).
+            if (e.events & EPOLLET != 0) {
+                const rev: u16 = @bitCast(pf.items[k].revents);
+                want &= ~rev;
+                if (rev & (kc.POLLERR | kc.POLLHUP) != 0) want = 0;
+            }
             if (want == 0) want = all | kc.POLLEDGE;
             pf.items[waiting] = .{ .fd = e.fd, .events = @bitCast(want), .revents = 0 };
             waiting += 1;

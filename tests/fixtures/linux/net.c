@@ -25,6 +25,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
@@ -500,6 +501,66 @@ static void *pd_thread(void *a) {
 	}
 	close(d);
 	return 0;
+}
+
+/* Go's netpoller registers a command's output pipe for EPOLLIN | EPOLLOUT |
+ * EPOLLRDHUP | EPOLLET. Once the command exits, the pipe has hung up, and
+ * after that edge is reported, the next epoll_wait must sleep until
+ * something changes, not end at once on the hangup and look again without
+ * sleeping: that spun in the kernel, and with one CPU (or on the browser
+ * host's one executor) the thread that would write the eventfd never ran
+ * (#418). */
+static int hw_e;
+
+static void *hw_writer(void *a) {
+	(void)a;
+	usleep(100000);
+	uint64_t one = 1;
+	write(hw_e, &one, 8);
+	return 0;
+}
+
+static void hup_et(void) {
+	int p[2];
+	CHECK("hup_et", pipe2(p, O_NONBLOCK) == 0);
+	hw_e = eventfd(0, EFD_NONBLOCK);
+	CHECK("hup_et", hw_e >= 0);
+	int ep = epoll_create1(0);
+	struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.u64 = 1};
+	CHECK("hup_et", epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev) == 0);
+	struct epoll_event ee = {.events = EPOLLIN, .data.u64 = 2};
+	CHECK("hup_et", epoll_ctl(ep, EPOLL_CTL_ADD, hw_e, &ee) == 0);
+	close(p[1]);
+	struct epoll_event out[4];
+	CHECK("hup_et", epoll_wait(ep, out, 4, 1000) == 1 && out[0].data.u64 == 1 && (out[0].events & EPOLLHUP));
+	pthread_t t;
+	CHECK("hup_et", pthread_create(&t, 0, hw_writer, 0) == 0);
+	struct timespec t0, t1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	int n = epoll_wait(ep, out, 4, 3000);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+	if (!(n == 1 && out[0].data.u64 == 2 && ms < 2000))
+		fprintf(stderr, "hup_et: n=%d data=%llu after %ld ms\n", n, n > 0 ? (unsigned long long)out[0].data.u64 : 0ULL, ms);
+	CHECK("hup_et", n == 1 && out[0].data.u64 == 2 && ms < 2000);
+	pthread_join(t, 0);
+	/* Nothing new on the pipe: a wait with no writer times out, asleep,
+	 * not spending the time on the CPU asking again. */
+	uint64_t v;
+	read(hw_e, &v, 8);
+	struct rusage r0, r1;
+	getrusage(RUSAGE_THREAD, &r0);
+	CHECK("hup_et", epoll_wait(ep, out, 4, 500) == 0);
+	getrusage(RUSAGE_THREAD, &r1);
+	long cpu = (r1.ru_utime.tv_sec - r0.ru_utime.tv_sec + r1.ru_stime.tv_sec - r0.ru_stime.tv_sec) * 1000 +
+		(r1.ru_utime.tv_usec - r0.ru_utime.tv_usec + r1.ru_stime.tv_usec - r0.ru_stime.tv_usec) / 1000;
+	if (cpu >= 250)
+		fprintf(stderr, "hup_et: a 500 ms wait took %ld ms of CPU\n", cpu);
+	CHECK("hup_et", cpu < 250);
+	close(ep);
+	close(hw_e);
+	close(p[0]);
+	printf("ok hup_et\n");
 }
 
 static void pipe_drain(void) {
@@ -1602,6 +1663,7 @@ int main(int argc, char **argv) {
 		if (all || !strcmp(n, "timerfd")) timerfd_case();
 		if (all || !strcmp(n, "dupfd_threads")) dupfd_threads();
 		if (all || !strcmp(n, "pipe_drain")) pipe_drain();
+		if (all || !strcmp(n, "hup_et")) hup_et();
 		if (all || !strcmp(n, "eventfd_waker")) eventfd_waker();
 
 		if (all || !strcmp(n, "unix_sock")) unix_sock();
