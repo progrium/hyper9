@@ -425,6 +425,7 @@ release passes plain semver, `make dist VERSION=0.1.0`, which `h9
 | Asset | License | Contents |
 | --- | --- | --- |
 | `h9-<version>-<target>` | MIT | `h9`, with the hypervisor engines and hcpu, for macOS arm64 (a `.zip`, signed and notarized), Linux arm64 and x86_64 (musl, static), and Windows x86_64 (a `.zip`; there's no Windows arm64 build until the kernel's stack switch has one) |
+| `h9-bare-<version>-<target>` | MIT | the same `h9`, for the same targets and in the same archive formats, built with `-Dbare`: the built-in root's directories without its commands, for hosts that always pass a root. Named `h9-bare` so they sort apart from the main archives; the command inside is still `h9` |
 | `h9-web-<version>.tar.gz` | MIT | the web host: `h9.wasm`, `h9-web.js`, `h9-node`, the demo page, and its root archive |
 | `h9ns-<version>.tar.gz` | MIT | the namespace kernel for the web: `h9ns.wasm`, `h9ns.js`, `h9ns-worker.js`, and the JS files they import |
 | `h9ns-<version>-<target>.tar.gz` | MIT | the namespace kernel as a static library, `libh9ns.a` and `h9ns.h`, for the targets above but Windows |
@@ -456,14 +457,14 @@ xcrun notarytool store-credentials h9 --apple-id you@example.com --team-id TEAMI
 make dist VERSION=0.1.0 SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" NOTARY_PROFILE=h9
 ```
 
-`SIGN_IDENTITY` signs the macOS `h9` and `libh9.dylib` with the hardened
+`SIGN_IDENTITY` signs the macOS `h9`, `h9-bare`'s `h9`, and `libh9.dylib` with the hardened
 runtime and a secure timestamp, which notarization requires (`make build
 SIGN_IDENTITY=...`, or `zig build -Dsign-identity=...`, signs a local build
-the same way). `NOTARY_PROFILE` has the script submit the macOS `h9` zip
-with `xcrun notarytool` and wait, and the release fails unless Apple
-accepts it. A bare binary can't have a notarization ticket stapled to it,
-so Gatekeeper checks it online the first time it runs. The macOS `h9`
-archive is a `.zip`, which `notarytool` takes, like Windows's; libh9's
+the same way). `NOTARY_PROFILE` has the script submit the macOS `h9` and
+`h9-bare` zips with `xcrun notarytool` and wait, and the release fails
+unless Apple accepts them. A lone binary can't have a notarization ticket
+stapled to it, so Gatekeeper checks it online the first time it runs. The
+macOS `h9` and `h9-bare` archives are `.zip`s, which `notarytool` takes, like Windows's; libh9's
 stays a `.tar.gz`, which go-libh9 fetches.
 
 Release builds report the release's version in `--version` and `--check`;

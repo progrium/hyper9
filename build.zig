@@ -1275,7 +1275,12 @@ pub fn build(b: *std.Build) void {
     const builtin_dir = b.option([]const u8, "builtin-root", "Directory of zig build slim's trees for the built-in root (default .local/9front)") orelse
         pathFromRoot(b, ".local/9front");
     const release_build = b.option(bool, "release", "A release build: fail if the built-in root is missing an architecture's commands (design/epoch-0/builtin-root.md)") orelse false;
-    const builtin_root = builtinRoot(b, builtin_dir, pin(pins, "NINEFRONT_RELEASE"), builtinArches(target.result, emu), if (release_build) .required else .warn);
+    // A bare build, the release's h9-bare archives: the built-in root's
+    // directories only, with no commands, for a host that always passes a
+    // root and would rather have the smaller binary.
+    const bare = b.option(bool, "bare", "Build the built-in root's directories only, without its commands, as the release's h9-bare archives are") orelse false;
+    const builtin_arches: []const []const u8 = if (bare) &.{} else builtinArches(target.result, emu);
+    const builtin_root = builtinRoot(b, builtin_dir, pin(pins, "NINEFRONT_RELEASE"), builtin_arches, if (release_build) .required else .warn);
 
     const parts: ModuleParts = .{
         .target = target,
