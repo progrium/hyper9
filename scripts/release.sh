@@ -36,7 +36,8 @@
 # notarizes the macOS h9 zip. A bare binary can't have a ticket stapled to
 # it, so Gatekeeper checks it online the first time it runs.
 #
-# Needs a clean checkout (tracked files), and the built-in root's trees
+# Needs a clean checkout (tracked files), the pinned Binaryen
+# (scripts/fetch.sh binaryen), and the built-in root's trees
 # from `zig build slim -Darch=arm64`, `-Darch=amd64`, and `-Darch=386`
 # (.local/9front/slim-<release>-<arch>), which every h9 and libh9 embeds.
 # The source copy has no .local, so the builds take them from the
@@ -70,6 +71,15 @@ for arch in arm64 amd64 386; do
 	[ -d "$builtin_root/slim-$NINEFRONT_RELEASE-$arch" ] ||
 		die "no $builtin_root/slim-$NINEFRONT_RELEASE-$arch for the built-in root; run zig build slim -Darch=$arch (after zig build mkroot -- --arch $arch if the root has no /$arch)"
 done
+
+# The pinned wasm-opt (scripts/fetch.sh binaryen) for the web builds'
+# Asyncify pass. build.zig looks for it in the source copy's .local, which
+# has none, and a newer one on PATH, such as Homebrew's, stops at
+# DW_LNE_define_file in the module's DWARF; so put the checkout's first.
+binaryen="$H9_LOCAL/binaryen/node_modules/.bin"
+[ "$(cat "$H9_LOCAL/binaryen/.h9-stamp" 2>/dev/null || true)" = "$BINARYEN_VERSION" ] && [ -x "$binaryen/wasm-opt" ] ||
+	die "no Binaryen $BINARYEN_VERSION in $H9_LOCAL/binaryen for the web build; run scripts/fetch.sh binaryen"
+export PATH="$binaryen:$PATH"
 
 version=${1:-$(git describe --tags --always)}
 version=${version#v}

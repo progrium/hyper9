@@ -435,9 +435,13 @@ Every h9 and libh9 embeds the [built-in root](design/epoch-0/builtin-root.md)'s
 trees for arm64, amd64, and 386, so make them first, with `zig build slim
 -Darch=arm64`, `-Darch=amd64`, and `-Darch=386`. Each needs `/sys/src` and
 that architecture's libraries in the root tree, and the image's tree is
-arm64 only, so run `zig build mkroot -- --arch 386,amd64` once first. The script builds from a copy of the commit, which has no
-`.local`, so it takes the trees from the checkout's `.local/9front`, builds
-with `-Drelease`, and stops before building anything if one is missing.
+arm64 only, so run `zig build mkroot -- --arch 386,amd64` once first. The
+web builds need the pinned Binaryen, from `scripts/fetch.sh binaryen`: a
+newer `wasm-opt`, such as Homebrew's, stops at `DW_LNE_define_file` in the
+module's debug info. The script builds from a copy of the commit, which has
+no `.local`, so it takes the trees from the checkout's `.local/9front` and
+`wasm-opt` from its `.local/binaryen`, builds with `-Drelease`, and stops
+before building anything if either is missing.
 
 Releases used to include `h9-emu`, a GPLv2 build of h9 for hosts without
 a usable hypervisor. hcpu replaced it, so it isn't released anymore, and
