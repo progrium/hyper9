@@ -496,28 +496,72 @@ fn textbuf(t: *Text) [*]u8 {
     return @ptrCast(&t.buf);
 }
 
+/// Linux's /proc/N/cmdline (comm false) and /proc/N/comm (comm true).
 fn cmdline(pid: c_uint, buf: [*]u8, n: c_int, comm: bool) Error!c_int {
     const h = try pidlookup(pid) orelse return port.kerror(&port.Eprocdied);
     defer c.h9_putproc(h);
-    var len: c_int = undefined;
+    const max: usize = @intCast(@max(n, 0));
     if (comm) {
-        len = c.snprint(buf, n, @constCast("%s\n"), textof(h));
-    } else {
-        c.lock(&h.alk);
-        len = h.nargs;
-        if (len > n)
-            len = n;
-        @memcpy(buf[0..@intCast(len)], h.args[0..@intCast(len)]);
-        c.unlock(&h.alk);
-        if (len == 0)
-            len = c.snprint(buf, n, @constCast("%s"), textof(h)) + 1;
-        var i: usize = 0;
-        while (i < len) : (i += 1) {
-            if (buf[i] == ' ' and h.setargs != 0)
-                buf[i] = 0;
-        }
+        var cb: Comm = undefined;
+        return c.snprint(buf, n, @constCast("%s\n"), commof(h, &cb));
+    }
+    var args: [c.ARGSLEN + 1]u8 = undefined;
+    const nargs = argsof(h, &args);
+    if (nargs == 0)
+        return c.snprint(buf, n, @constCast("%s"), textof(h)) + 1;
+    const len = @min(nargs, max);
+    @memcpy(buf[0..len], args[0..len]);
+    return @intCast(len);
+}
+
+/// Copies h's args into out as Linux's cmdline has them, NUL-terminated
+/// words, and returns their length, 0 if there are none. They're exec's
+/// argv, or, once a 9front process has written its own /proc/N/args
+/// (libthread's threadsetname does), the words it wrote, the way Linux
+/// follows a process that rewrites its argv.
+fn argsof(h: *Hproc, out: *[c.ARGSLEN + 1]u8) usize {
+    c.lock(&h.alk);
+    const set = h.setargs != 0;
+    const n: usize = if (set)
+        std.mem.indexOfScalar(u8, h.args[0..c.ARGSLEN], 0) orelse c.ARGSLEN
+    else
+        @intCast(std.math.clamp(h.nargs, 0, c.ARGSLEN));
+    var raw: [c.ARGSLEN]u8 = undefined;
+    @memcpy(raw[0..n], h.args[0..n]);
+    c.unlock(&h.alk);
+    if (!set) {
+        @memcpy(out[0..n], raw[0..n]);
+        return n;
+    }
+    var len: usize = 0;
+    var words = std.mem.tokenizeAny(u8, raw[0..n], " \t\n");
+    while (words.next()) |w| {
+        @memcpy(out[len..][0..w.len], w);
+        len += w.len;
+        out[len] = 0;
+        len += 1;
     }
     return len;
+}
+
+/// A comm name: up to 15 bytes and a NUL, Linux's TASK_COMM_LEN.
+const Comm = [16]u8;
+
+/// h's name in Linux's comm, stat, and status: the first word a 9front
+/// process wrote to its /proc/N/args, the way prctl(PR_SET_NAME) renames
+/// a Linux process, or else its text name, which an exec sets.
+fn commof(h: *Hproc, out: *Comm) [*:0]const u8 {
+    var name: []const u8 = std.mem.span(textof(h));
+    var args: [c.ARGSLEN + 1]u8 = undefined;
+    if (h.setargs != 0) {
+        const n = argsof(h, &args);
+        if (n > 0)
+            name = std.mem.sliceTo(args[0..n], 0);
+    }
+    const len = @min(name.len, out.len - 1);
+    @memcpy(out[0..len], name[0..len]);
+    out[len] = 0;
+    return @ptrCast(out);
 }
 
 /// status: 0 stat, 1 status, 2 statm
@@ -534,6 +578,8 @@ fn pstat(pid: c_uint, buf: [*]u8, n: c_int, status: c_int) Error!c_int {
     if (h.aux != null) if (h9_procthreads) |f|
         f(h.aux, &tgid, &nthr);
     const st: [*:0]const u8 = if (dev.streq(@ptrCast(&state), "Running")) "R" else "S";
+    var cb: Comm = undefined;
+    const name = commof(h, &cb);
     if (status == 2) {
         // Pages: size resident shared text lib data dt. htop drops a
         // process whose statm it can't read.
@@ -544,11 +590,11 @@ fn pstat(pid: c_uint, buf: [*]u8, n: c_int, status: c_int) Error!c_int {
             "TracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t\n" ++
             "VmPeak:\t%8lud kB\nVmSize:\t%8lud kB\nVmRSS:\t%8lud kB\nThreads:\t%lud\n" ++
             "SigQ:\t0/0\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n" ++
-            "Cpus_allowed_list:\t0\n"), textof(h), st, running, tgid, pid, ppid, mem, mem, mem, nthr);
+            "Cpus_allowed_list:\t0\n"), name, st, running, tgid, pid, ppid, mem, mem, mem, nthr);
     } else {
         // All 52 fields: procps and busybox read past rss.
         return c.snprint(buf, n, @constCast("%lud (%s) %s %lud %lud %lud 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 %lud 0 %lud %lud %lud" ++
-            " 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"), pid, textof(h), st, ppid, pid, pid, nthr, h.start, mem *% 1024, mem / 4);
+            " 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"), pid, name, st, ppid, pid, pid, nthr, h.start, mem *% 1024, mem / 4);
     }
 }
 

@@ -7441,6 +7441,22 @@ test "/proc/self/stat and status describe a Linux process [linux-personality]" {
 test "ln -s makes links a Linux program follows, renames and removes, and sh waits on a background job [linux-personality]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
+test "a 9front process's own /proc/N/args name it in Linux's cmdline, comm, stat, and status [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    // libthread's threadsetname writes /proc/N/args, and Linux's ps, top,
+    // and htop showed every such process by its text name (6.out) until
+    // h9's /proc followed them, as Linux follows prctl(PR_SET_NAME). comm
+    // is the first word cut to 15 bytes, like Linux's TASK_COMM_LEN. rc
+    // execs its last command in place, so sh isn't last here.
+    const show = "'#L/bin/sh' -c 'tr \"\\0\" \"|\" </proc/$PPID/cmdline; echo; cat /proc/$PPID/comm; cut -d\" \" -f2 /proc/$PPID/stat; grep ^Name: /proc/$PPID/status'; status=''";
+    const r = try runLinux(&le, true, &.{ "--rc", "'#L/bin/sh' -c 'cat /proc/$PPID/comm'; echo -n 'abcdefghijklmnopqrstuvwxyz  -x' >/proc/$pid/args; " ++ show });
+    defer r.deinit();
+    errdefer std.debug.print("stderr: {s}\n", .{r.err});
+    try std.testing.expectEqualStrings("rc\nabcdefghijklmnopqrstuvwxyz|-x|\nabcdefghijklmno\n(abcdefghijklmno)\nName:\tabcdefghijklmno\n", r.out);
+    try std.testing.expectEqual(0, r.code);
+}
+
     // /usr/lib is in the root's overlay; a relative link resolves from its
     // directory, an absolute one from the root, and a dangling one is still
     // a link to lstat, readlink, rename and remove.

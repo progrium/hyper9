@@ -87,7 +87,7 @@ A Linux process's `/` is `#L` (`src/kern/dev/linux.zig`; `#λ` is an alias in na
 
 `/dev` serves `null`, `zero`, `full`, `random`, `urandom`, the console as `tty`, and `fd`, and `/dev/shm` is an ephemeral overlay of its own.
 
-`/proc` and `/sys` serve the files libc, busybox, Python and htop read (`self`, `cpuinfo`, `meminfo`, `stat`, `uptime`, `mounts`, per-process `maps`, `stat`, `statm`, `status`, `cmdline`, `exe`, `fd` and `task`), with `cpuinfo` following `--cpus`; only a thread group's leader is listed in `/proc`, and its other threads are under its `task`.
+`/proc` and `/sys` serve the files libc, busybox, Python and htop read (`self`, `cpuinfo`, `meminfo`, `stat`, `uptime`, `mounts`, per-process `maps`, `stat`, `statm`, `status`, `cmdline`, `exe`, `fd` and `task`), with `cpuinfo` following `--cpus`; only a thread group's leader is listed in `/proc`, and its other threads are under its `task`. A 9front process that writes its own `/proc/N/args` (libthread's `threadsetname` does) is named by them there, as Linux follows `prctl(PR_SET_NAME)` and an argv rewrite: `cmdline` has the words it wrote, and `comm`, `stat`, and `status` the first one, cut to 15 bytes.
 
 A process's dot is renamed when it changes views. drawterm's `namec` doesn't cross mounts on a `#` path, so `#L` is exempted (`src/kern/chan.zig`).
 
