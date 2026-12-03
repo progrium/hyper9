@@ -23,6 +23,7 @@ Every proposal at the top of [design/](README.md), in the order they were writte
 | [linux-dns](linux-dns.md) |  | implemented |  | Name patterns for a Linux guest's DNS |
 | [libh9](libh9.md) |  | draft | stalled: claude/project-thread-prxykq not found | libh9, machines behind a C ABI |
 | [linux-window-tty](linux-window-tty.md) |  | draft | stalled: claude/project-thread-y513dt not found | Linux terminals in 9front windows |
+| [host-metadata](host-metadata.md) |  | draft |  | Owners and names for Linux trees on host directories |
 | [web-executors](web-executors.md) |  | draft |  | The web host on several Workers, with a host Worker and executors |
 
 ```mermaid
@@ -48,6 +49,7 @@ flowchart LR
   p_linux_dns["linux-dns<br/>implemented"]:::implemented
   p_libh9["libh9<br/>draft"]:::draft
   p_linux_window_tty["linux-window-tty<br/>draft"]:::draft
+  p_host_metadata["host-metadata<br/>draft"]:::draft
   p_web_executors["web-executors<br/>draft"]:::draft
   p_host_handles --> p_host_sandbox
   p_kernel_port --> p_file_interface
