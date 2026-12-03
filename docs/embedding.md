@@ -519,7 +519,7 @@ programs that aren't written in Zig. `zig build libh9` puts it
 [src/capi/h9.h](../src/capi/h9.h), in `zig-out/libh9`, and each release
 has an archive of them for Linux (against glibc) on amd64 and arm64,
 macOS on arm64, and Windows on amd64. Go programs use it through
-[go-h9](https://github.com/progrium/go-h9), which loads it without cgo.
+[go-libh9](https://github.com/progrium/go-libh9), which loads it without cgo.
 
 The ABI is small on purpose. A machine is configured with the `h9`
 command's own flags, parsed as the command parses them, so options added

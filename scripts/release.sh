@@ -13,7 +13,7 @@
 #                                         static library (libh9ns.a, h9ns.h)
 #   libh9-<version>-<target>.tar.gz|zip   MIT: h9's C ABI as a shared
 #                                         library (libh9.so, libh9.dylib, or
-#                                         h9.dll, and h9.h), which go-h9
+#                                         h9.dll, and h9.h), which go-libh9
 #                                         fetches
 #   SHA256SUMS
 #
