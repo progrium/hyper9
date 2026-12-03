@@ -22,7 +22,7 @@ Every proposal at the top of [design/](README.md), in the order they were writte
 | [file-watch](file-watch.md) | [#316](../../../issues/316) | proposed |  | Watching files for changes, on the host and in the guest |
 | [linux-dns](linux-dns.md) |  | implemented |  | Name patterns for a Linux guest's DNS |
 | [libh9](libh9.md) |  | draft | stalled: claude/project-thread-prxykq not found | libh9, machines behind a C ABI |
-| [linux-window-tty](linux-window-tty.md) |  | draft | stalled: claude/project-thread-y513dt not found | Linux terminals in 9front windows |
+| [linux-window-tty](linux-window-tty.md) |  | draft | stalled: claude/project-thread-y513dt not found; stalled: claude/project-thread-1zgg16 not found | Linux terminals in 9front windows |
 | [checkpoint](checkpoint.md) |  | draft |  | Machine checkpoint and restore |
 | [host-metadata](host-metadata.md) |  | draft |  | Owners and names for Linux trees on host directories |
 | [self-entitle](self-entitle.md) |  | draft | needs libh9 | Self-entitling for embedded h9 on macOS |
