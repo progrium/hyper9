@@ -5,6 +5,14 @@
 //! that run returns, with no system call served) on every engine built in that can run them.
 //! zig build bench builds it with ReleaseFast and runs it.
 //!
+//! Then the Linux system call benchmarks (tests/bench/linux.c, a static
+//! Linux program build.zig embeds): starting a machine and the program,
+//! getpid, open and close, stat of a host file and of a path in memory,
+//! the difference between the two (the policy check), file creation, pipe and futex ping-pong,
+//! fork and wait, fork and exec, and thread start, on every engine that
+//! runs the host's architecture's Linux programs. Each times its loop
+//! inside the guest.
+//!
 //! Then the compute benchmarks (tests/bench/*.c: fib, sieve, md5, qsort,
 //! and a double-precision loop), built as arm64 and 386 text by build.zig,
 //! on every engine that runs them, and on the emulator once per tier (T0
@@ -248,15 +256,22 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var buf: [256]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &buf);
-    const w = &stdout.interface;
+    var table_discard: std.Io.Writer.Discarding = .init(&.{});
+    var w = &stdout.interface;
 
     var bad = false;
-    // zig build bench -- [compute | loop | syscall] [--engine E] [--arch A]
-    // [--tier T] [--repeat N]: the compute benchmarks only, the loop rows
-    // only without T0, or the system call rows only (pwrite and nsec);
+    var rows: std.ArrayList(Row) = .empty;
+    const arena = init.arena.allocator();
+    // zig build bench -- [compute | loop | syscall | linux] [--engine E]
+    // [--arch A] [--tier T] [--repeat N] [--json FILE]: the compute
+    // benchmarks only, the loop rows only without T0, the system call rows
+    // only (pwrite and nsec), or the Linux system call benchmarks only;
     // --engine, --arch, and --tier run one engine's, one architecture's,
-    // or one hcpu tier's rows only; each timing the fastest of N runs
-    // (default 3).
+    // or one hcpu tier's rows only; each timing N runs (default 3). The
+    // table shows the fastest run of the first rows, and of the compute
+    // benchmarks, and the median of the Linux rows. --json writes every
+    // row's median and fastest run to FILE (`-` for stdout, which then
+    // gets no table), for tracking them over time.
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     var compute_only = false;
     var loop_only = false;
@@ -264,6 +279,8 @@ pub fn main(init: std.process.Init) !void {
     var only_engine: ?engine.Choice = null;
     var only_arch: ?aout.Arch = null;
     var only_tier: ?[]const u8 = null;
+    var linux_only = false;
+    var json_path: ?[]const u8 = null;
     var repeat: usize = 3;
     var ai: usize = 1;
     while (ai < argv.len) : (ai += 1) {
@@ -273,6 +290,11 @@ pub fn main(init: std.process.Init) !void {
             loop_only = true;
         } else if (std.mem.eql(u8, argv[ai], "syscall")) {
             syscall_only = true;
+        } else if (std.mem.eql(u8, argv[ai], "linux")) {
+            linux_only = true;
+        } else if (std.mem.eql(u8, argv[ai], "--json") and ai + 1 < argv.len) {
+            ai += 1;
+            json_path = argv[ai];
         } else if (std.mem.eql(u8, argv[ai], "--engine") and ai + 1 < argv.len) {
             ai += 1;
             only_engine = std.meta.stringToEnum(engine.Choice, argv[ai]) orelse {
@@ -290,14 +312,18 @@ pub fn main(init: std.process.Init) !void {
             only_tier = argv[ai];
         } else if (std.mem.eql(u8, argv[ai], "--repeat") and ai + 1 < argv.len) {
             ai += 1;
-            repeat = @max(1, try std.fmt.parseUnsigned(usize, argv[ai], 10));
+            repeat = std.math.clamp(try std.fmt.parseUnsigned(usize, argv[ai], 10), 1, max_repeat);
         } else {
-            std.debug.print("usage: bench [compute | loop | syscall] [--engine E] [--arch A] [--tier T] [--repeat N]\n", .{});
+            std.debug.print("usage: bench [compute | loop | syscall | linux] [--engine E] [--arch A] [--tier T] [--repeat N] [--json FILE]\n", .{});
             std.process.exit(2);
         }
     }
-    if (!compute_only) try w.print("{s: <7} {s: <6} {s: <7} {s: >8}  {s}\n", .{ "case", "arch", "engine", "time", "rate" });
-    if (!compute_only) for (cases) |c| for ([_]engine.Choice{ .hvf, .kvm, .whp, .sud, .hcpu }) |kind| for (tiersOf(kind)) |tier| {
+    if (json_path) |jp| if (std.mem.eql(u8, jp, "-")) {
+        w = &table_discard.writer;
+    };
+    const first_rows = !compute_only and !linux_only;
+    if (first_rows) try w.print("{s: <7} {s: <6} {s: <7} {s: >8}  {s}\n", .{ "case", "arch", "engine", "time", "rate" });
+    if (first_rows) for (cases) |c| for ([_]engine.Choice{ .hvf, .kvm, .whp, .sud, .hcpu }) |kind| for (tiersOf(kind)) |tier| {
         if (loop_only and (!std.mem.eql(u8, c.name, "loop") or (tier != null and std.mem.eql(u8, tier.?, "t0")))) continue;
         if (syscall_only and !std.mem.eql(u8, c.name, "pwrite") and !std.mem.eql(u8, c.name, "nsec")) continue;
         if (only_engine) |e| if (e != kind) continue;
@@ -305,11 +331,14 @@ pub fn main(init: std.process.Init) !void {
         if (only_tier) |t| if (tier == null or !std.mem.eql(u8, t, tier.?)) continue;
         setTier(tier);
         defer setTier(null);
-        var ns: i96 = try runOne(gpa, io, kind, c) orelse continue;
-        for (1..repeat) |_| ns = @min(ns, (try runOne(gpa, io, kind, c)).?);
-        const s = @as(f64, @floatFromInt(ns)) / 1e9;
+        var sm: Samples = .{};
+        sm.add(try runOne(gpa, io, kind, c) orelse continue);
+        for (1..repeat) |_| sm.add((try runOne(gpa, io, kind, c)).?);
+        const s = @as(f64, @floatFromInt(sm.min())) / 1e9;
         var lb: [16]u8 = undefined;
-        try w.print("{s: <7} {t: <6} {s: <7} {d: >7.2}s  ", .{ c.name, c.arch, tierLabel(&lb, kind, tier), s });
+        const label = tierLabel(&lb, kind, tier);
+        try rows.append(arena, .{ .case = c.name, .arch = @tagName(c.arch), .engine = try arena.dupe(u8, label), .iters = caseIters(c.name), .samples = sm });
+        try w.print("{s: <7} {t: <6} {s: <7} {d: >7.2}s  ", .{ c.name, c.arch, label, s });
         if (std.mem.eql(u8, c.name, "loop")) {
             try w.print("{d:.2} G instructions/s\n", .{2 * loop_iters / s / 1e9});
         } else if (std.mem.startsWith(u8, c.name, "procs")) {
@@ -327,26 +356,38 @@ pub fn main(init: std.process.Init) !void {
 
     // The bare vCPU round trip: run returning .syscall and run again,
     // with no system call served (SVC or SYSCALL, and a branch back).
-    if (loop_only or syscall_only) return w.flush();
-    if (!compute_only) for ([_]aout.Arch{ .arm64, .amd64 }) |arch| for ([_]engine.Choice{ .hvf, .kvm, .whp, .sud, .hcpu }) |kind| for (tiersOf(kind)) |tier| {
+    if (loop_only or syscall_only) return finish(io, w, json_path, repeat, rows.items, bad);
+    if (first_rows) for ([_]aout.Arch{ .arm64, .amd64 }) |arch| for ([_]engine.Choice{ .hvf, .kvm, .whp, .sud, .hcpu }) |kind| for (tiersOf(kind)) |tier| {
+        if (only_engine) |e| if (e != kind) continue;
+        if (only_arch) |a| if (a != arch) continue;
+        if (only_tier) |t| if (tier == null or !std.mem.eql(u8, t, tier.?)) continue;
         setTier(tier);
         defer setTier(null);
-        var ns: i96 = try bareRoundTrip(gpa, io, kind, arch) orelse continue;
-        for (1..repeat) |_| ns = @min(ns, (try bareRoundTrip(gpa, io, kind, arch)).?);
+        var sm: Samples = .{};
+        sm.add(try bareRoundTrip(gpa, io, kind, arch) orelse continue);
+        for (1..repeat) |_| sm.add((try bareRoundTrip(gpa, io, kind, arch)).?);
+        const ns = sm.min();
         var lb: [16]u8 = undefined;
-        try w.print("{s: <7} {t: <6} {s: <7} {d: >7.2}s  {d:.0} ns per exit and re-entry\n", .{ "bare", arch, tierLabel(&lb, kind, tier), @as(f64, @floatFromInt(ns)) / 1e9, @as(f64, @floatFromInt(ns)) / bare_iters });
+        const label = tierLabel(&lb, kind, tier);
+        try rows.append(arena, .{ .case = "bare", .arch = @tagName(arch), .engine = try arena.dupe(u8, label), .iters = bare_iters, .samples = sm });
+        try w.print("{s: <7} {t: <6} {s: <7} {d: >7.2}s  {d:.0} ns per exit and re-entry\n", .{ "bare", arch, label, @as(f64, @floatFromInt(ns)) / 1e9, @as(f64, @floatFromInt(ns)) / bare_iters });
         try w.flush();
     };
+
+    if (!compute_only) try runLinuxCases(gpa, io, arena, w, &rows, repeat, only_engine, only_arch, only_tier);
+    if (linux_only) return finish(io, w, json_path, repeat, rows.items, bad);
 
     try w.print("\n{s: <7} {s: <6} {s: <7} {s: >8}  {s: <10} {s}\n", .{ "compute", "arch", "engine", "time", "vs native", "rate (where the emulator counts)" });
     for (computes) |c| {
         var want: u32 = undefined;
-        var native_ns: i96 = std.math.maxInt(i96);
+        var native: Samples = .{};
         for (0..repeat) |_| {
             const t0 = std.Io.Timestamp.now(io, .awake);
             want = c.native();
-            native_ns = @min(native_ns, t0.untilNow(io, .awake).toNanoseconds());
+            native.add(t0.untilNow(io, .awake).toNanoseconds());
         }
+        const native_ns = native.min();
+        try rows.append(arena, .{ .case = c.name, .arch = "host", .engine = "native", .iters = 1, .samples = native });
         try w.print("{s: <7} {s: <6} {s: <7} {d: >7.3}s\n", .{ c.name, "host", "native", @as(f64, @floatFromInt(native_ns)) / 1e9 });
         var hex: [8]u8 = undefined;
         _ = std.fmt.bufPrint(&hex, "{x:0>8}", .{want}) catch unreachable;
@@ -362,6 +403,8 @@ pub fn main(init: std.process.Init) !void {
                     const before = engine.hcpuRetired();
                     const st0 = engine.hcpuT1Stats();
                     var r = try runText(gpa, io, kind, arch, text) orelse continue;
+                    var sm: Samples = .{};
+                    sm.add(r.ns);
                     // T1's dispatch counts for the first run: a run whose
                     // regions differ shows here (compiled, region entries,
                     // links, and instructions handed to T0).
@@ -372,11 +415,13 @@ pub fn main(init: std.process.Init) !void {
                     const insns: ?u64 = if (kind == .hcpu) if (engine.hcpuRetired()) |n| n - before.? else null else null;
                     for (1..repeat) |_| {
                         const again = (try runText(gpa, io, kind, arch, text)).?;
+                        sm.add(again.ns);
                         if (again.ns < r.ns) r = again;
                     }
                     const s = @as(f64, @floatFromInt(r.ns)) / 1e9;
                     const label = if (tier) |t| try std.fmt.allocPrint(gpa, "hcpu/{s}", .{t}) else try std.fmt.allocPrint(gpa, "{t}", .{kind});
                     defer gpa.free(label);
+                    try rows.append(arena, .{ .case = c.name, .arch = @tagName(arch), .engine = try arena.dupe(u8, label), .iters = 1, .samples = sm });
                     try w.print("{s: <7} {t: <6} {s: <7} {d: >7.3}s  {d: <10.1}", .{ c.name, arch, label, s, s / (@as(f64, @floatFromInt(native_ns)) / 1e9) });
                     if (insns) |n| try w.print(" {d:.2} G instructions/s ({d} M)", .{ @as(f64, @floatFromInt(n)) / s / 1e9, n / 1_000_000 });
                     if (st) |v| try w.print("  [compiled {d}, entries {d}, linked {d}, t0 {d}]", .{ v[0], v[1], v[2], v[3] });
@@ -392,8 +437,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
-    try w.flush();
-    if (bad) std.process.exit(1);
+    return finish(io, w, json_path, repeat, rows.items, bad);
 }
 
 /// The emulator once per tier (H9_HCPU_TIER) where it's built in; every
@@ -405,6 +449,228 @@ fn tiersOf(kind: engine.Choice) []const ?[:0]const u8 {
 fn tierLabel(buf: []u8, kind: engine.Choice, tier: ?[]const u8) []const u8 {
     const t = tier orelse return @tagName(kind);
     return std.fmt.bufPrint(buf, "{t}/{s}", .{ kind, t }) catch @tagName(kind);
+}
+
+/// The most runs `--repeat` takes.
+const max_repeat = 64;
+
+/// One row's run times, in nanoseconds.
+const Samples = struct {
+    ns: [max_repeat]i96 = undefined,
+    n: usize = 0,
+
+    fn add(s: *Samples, ns: i96) void {
+        s.ns[s.n] = ns;
+        s.n += 1;
+    }
+
+    fn min(s: *const Samples) i96 {
+        return std.mem.min(i96, s.ns[0..s.n]);
+    }
+
+    /// The middle run, or the mean of the two middle runs.
+    fn median(s: *const Samples) i96 {
+        var sorted = s.ns;
+        std.mem.sortUnstable(i96, sorted[0..s.n], {}, std.sort.asc(i96));
+        const mid = s.n / 2;
+        return if (s.n % 2 == 1) sorted[mid] else @divTrunc(sorted[mid - 1] + sorted[mid], 2);
+    }
+};
+
+/// A row of the table, for --json: `iters` is how many times its case
+/// did the thing it measures in each run (1 for a whole run).
+const Row = struct {
+    case: []const u8,
+    arch: []const u8,
+    engine: []const u8,
+    iters: u64,
+    samples: Samples,
+};
+
+fn caseIters(name: []const u8) u64 {
+    if (std.mem.eql(u8, name, "loop")) return loop_iters;
+    if (std.mem.startsWith(u8, name, "procs")) return procs_iters;
+    return syscall_iters;
+}
+
+/// Writes the JSON for --json, if it was asked for, and exits 1 if a
+/// compute run's checksum was wrong.
+fn finish(io: std.Io, w: *std.Io.Writer, json_path: ?[]const u8, repeat: usize, rows: []const Row, bad: bool) !void {
+    try w.flush();
+    if (json_path) |jp| {
+        var jbuf: [4096]u8 = undefined;
+        const to_stdout = std.mem.eql(u8, jp, "-");
+        const file = if (to_stdout) std.Io.File.stdout() else try std.Io.Dir.cwd().createFile(io, jp, .{});
+        defer if (!to_stdout) file.close(io);
+        var fw = file.writer(io, &jbuf);
+        try writeJson(&fw.interface, repeat, rows);
+        try fw.interface.flush();
+    }
+    if (bad) std.process.exit(1);
+}
+
+/// The rows as JSON: one object per row, with its median and fastest
+/// run in nanoseconds, and the median divided by `iters` (`op_ns`).
+fn writeJson(w: *std.Io.Writer, repeat: usize, rows: []const Row) !void {
+    const builtin = @import("builtin");
+    try w.print("{{\n  \"host\": {{ \"os\": \"{t}\", \"arch\": \"{t}\" }},\n  \"repeat\": {d},\n  \"results\": [", .{ builtin.os.tag, builtin.cpu.arch, repeat });
+    for (rows, 0..) |r, i| {
+        const med = r.samples.median();
+        try w.print("{s}\n    {{ \"case\": \"{s}\", \"arch\": \"{s}\", \"engine\": \"{s}\", \"iters\": {d}, \"median_ns\": {d}, \"min_ns\": {d}, \"op_ns\": {d:.1} }}", .{
+            if (i == 0) "" else ",",
+            r.case,
+            r.arch,
+            r.engine,
+            r.iters,
+            med,
+            r.samples.min(),
+            @as(f64, @floatFromInt(med)) / @as(f64, @floatFromInt(r.iters)),
+        });
+    }
+    try w.writeAll("\n  ]\n}\n");
+}
+
+/// A case of tests/bench/linux.c, run with `iters` as its N. `start` is
+/// timed from the host: a machine's setup, the program's start (`nop`),
+/// and its exit. `policy` is what a stat of a host path costs beyond one
+/// of a path in memory: resolving it on the host and checking it against
+/// a policy with `policy_rules` more read-only rules than the default,
+/// plus the host's stat itself.
+const LinuxCase = struct { name: []const u8, iters: u32 };
+
+const linux_cases = [_]LinuxCase{
+    .{ .name = "start", .iters = 1 },
+    .{ .name = "getpid", .iters = 100_000 },
+    .{ .name = "open_close", .iters = 20_000 },
+    .{ .name = "stat", .iters = 20_000 },
+    .{ .name = "stat_root", .iters = 20_000 },
+    .{ .name = "policy", .iters = 20_000 },
+    .{ .name = "create", .iters = 5_000 },
+    .{ .name = "pipe", .iters = 20_000 },
+    .{ .name = "futex", .iters = 20_000 },
+    .{ .name = "fork_wait", .iters = 1_000 },
+    .{ .name = "fork_exec", .iters = 500 },
+    .{ .name = "thread", .iters = 2_000 },
+};
+
+const policy_rules = 64;
+
+const linux_arm64 = @embedFile("bench_linux_arm64");
+const linux_amd64 = @embedFile("bench_linux_amd64");
+
+/// The Linux system call benchmarks, on every engine that runs Linux
+/// programs of the host's architecture (on h9's own CPUs, both
+/// architectures). The program is written to a scratch directory, which
+/// is the guest's cwd, writable on the host.
+fn runLinuxCases(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, w: *std.Io.Writer, rows: *std.ArrayList(Row), repeat: usize, only_engine: ?engine.Choice, only_arch: ?aout.Arch, only_tier: ?[]const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const scratch = ".zig-cache/bench-linux";
+    cwd.deleteTree(io, scratch) catch {};
+    try cwd.createDirPath(io, scratch ++ "/rules");
+    defer cwd.deleteTree(io, scratch) catch {};
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var dir = try cwd.openDir(io, scratch, .{});
+    defer dir.close(io);
+    const dir_path = dir_buf[0..try dir.realPath(io, &dir_buf)];
+    // The policy case's rules: read-only directories beside the program,
+    // none of which holds it, so every check compares against them all.
+    var rules: [policy_rules][]const u8 = undefined;
+    for (&rules, 0..) |*r, i| {
+        r.* = try std.fmt.allocPrint(arena, "{s}/rules/{d}", .{ dir_path, i });
+        try std.Io.Dir.cwd().createDirPath(io, r.*);
+    }
+
+    try w.print("\n{s: <10} {s: <6} {s: <7} {s: >9}  {s}\n", .{ "linux", "arch", "engine", "median", "per operation" });
+    for ([_]aout.Arch{ .arm64, .amd64 }) |arch| {
+        if (only_arch) |a| if (a != arch) continue;
+        try dir.writeFile(io, .{ .sub_path = "linux", .data = if (arch == .arm64) linux_arm64 else linux_amd64, .flags = .{ .permissions = .executable_file } });
+        for ([_]engine.Choice{ .hvf, .kvm, .whp, .sud, .hcpu }) |kind| for (tiersOf(kind)) |tier| {
+            if (only_engine) |e| if (e != kind) continue;
+            if (only_tier) |t| if (tier == null or !std.mem.eql(u8, t, tier.?)) continue;
+            setTier(tier);
+            defer setTier(null);
+            var lb: [16]u8 = undefined;
+            const label = tierLabel(&lb, kind, tier);
+            for (linux_cases) |c| {
+                var sm: Samples = .{};
+                var unavailable = false;
+                var failed = false;
+                for (0..repeat) |_| {
+                    const ns = runLinux(gpa, io, kind, arch, dir_path, c, &rules) catch |e| {
+                        try w.print("{s: <10} {t: <6} {s: <7} failed: {t}\n", .{ c.name, arch, label, e });
+                        failed = true;
+                        break;
+                    } orelse {
+                        unavailable = true;
+                        break;
+                    };
+                    sm.add(ns);
+                }
+                // An engine that can't run this architecture's Linux
+                // programs here gives null on the first case: skip it.
+                if (unavailable) break;
+                if (failed) continue;
+                try rows.append(arena, .{ .case = try std.fmt.allocPrint(arena, "linux_{s}", .{c.name}), .arch = @tagName(arch), .engine = try arena.dupe(u8, label), .iters = c.iters, .samples = sm });
+                const med = sm.median();
+                const op = @as(f64, @floatFromInt(med)) / @as(f64, @floatFromInt(c.iters));
+                try w.print("{s: <10} {t: <6} {s: <7} {d: >8.3}s  ", .{ c.name, arch, label, @as(f64, @floatFromInt(med)) / 1e9 });
+                if (op >= 1e6) {
+                    try w.print("{d:.2} ms\n", .{op / 1e6});
+                } else if (op >= 1e3) {
+                    try w.print("{d:.2} µs\n", .{op / 1e3});
+                } else try w.print("{d:.0} ns\n", .{op});
+                try w.flush();
+            }
+        };
+    }
+}
+
+/// One run of a Linux case on `kind`: the time the guest gives for its
+/// loop, or for `start`, the wall time from creating the machine to the
+/// end of the run. Null if `kind` can't run `arch` here.
+fn runLinux(gpa: std.mem.Allocator, io: std.Io, kind: engine.Choice, arch: aout.Arch, dir: []const u8, c: LinuxCase, rules: []const []const u8) !?i96 {
+    const is_start = std.mem.eql(u8, c.name, "start");
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    var nb: [16]u8 = undefined;
+    const n = try std.fmt.bufPrint(&nb, "{d}", .{c.iters});
+    const argv: []const []const u8 = if (is_start) &.{ "./linux", "nop" } else &.{ "./linux", c.name, n };
+    const start: std.Io.Timestamp = .now(io, .awake);
+    var m = h9.Machine.init(gpa, io, .{
+        .engine = kind,
+        .arch = arch,
+        .cwd = dir,
+        .policy = .{
+            .write = .scope,
+            .cwd_writable = true,
+            .readable = if (std.mem.eql(u8, c.name, "policy")) rules else &.{},
+        },
+        .stdio = .{ .out = &out.writer, .err = &err.writer },
+    }) catch |e| switch (e) {
+        error.HypervisorUnavailable, error.EngineNotBuilt, error.WrongArch => return null,
+        else => return e,
+    };
+    defer m.deinit();
+    const status = try m.run(.{ .guest = "./linux" }, argv);
+    const wall = start.untilNow(io, .awake).toNanoseconds();
+    switch (status) {
+        .exited => |msg| if (msg.len != 0) {
+            std.debug.print("bench: linux {s} on {t}: exited \"{s}\"\n{s}", .{ c.name, kind, msg, err.written() });
+            return error.BenchFailed;
+        },
+        .killed => |msg| {
+            std.debug.print("bench: linux {s} on {t}: killed \"{s}\"\n{s}", .{ c.name, kind, msg, err.written() });
+            return error.BenchFailed;
+        },
+    }
+    if (is_start) return wall;
+    const text = std.mem.trim(u8, out.written(), " \r\n");
+    return std.fmt.parseInt(i96, text, 10) catch {
+        std.debug.print("bench: linux {s} on {t}: printed \"{s}\"\n", .{ c.name, kind, text });
+        return error.BenchFailed;
+    };
 }
 
 var msg_buf: [64]u8 = undefined;
