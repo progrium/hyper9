@@ -181,6 +181,23 @@ try {
     if (r.code !== 0 || r.out !== want) throw new Error(`mounts: ${JSON.stringify(r)}`);
   });
 
+  // The web host's WASI (src/web/wasi-mem.js) reuses closed fd numbers.
+  // When it didn't, every host file open past the 4096th failed its
+  // policy check (src/host/fscheck.c), so no program could start.
+  await test('host files still open after 5000 opens', async () => {
+    const r = await page.evaluate(async () => {
+      const { createMachine } = await import('./h9-web.js');
+      const out = [];
+      const terminal = { write: (b) => out.push(new TextDecoder().decode(b)), setRaw() {} };
+      const m = await createMachine({ mounts: [{ archive: 'root.h9a' }], terminal });
+      const d = '0 1 2 3 4 5 6 7 8 9';
+      const code = await m.run(['/bin/rc', '-c', `for(a in ${d}) for(b in ${d}) for(c in ${d}) for(e in 0 1 2 3 4) {} </lib/namespace; cat /lib/namespace >/dev/null && echo ok`]);
+      return { code, out: out.join('') };
+    });
+    r.out = r.out.replace(/^h9: warning: .*\n/m, '');
+    if (r.code !== 0 || r.out !== 'ok\n') throw new Error(`opens: ${JSON.stringify(r)}`);
+  });
+
   // design/epoch-0/upper-layers.md: up on a mount the page names, here a layer
   // in memory over /n/l, which the machine makes.
   await test('createMachine takes up: true as the up option [upper-layers]', async () => {

@@ -425,15 +425,40 @@ h9_fs_resolvein(char *top, char *dir, char *rel, char *buf, int nbuf)
  * judged by that directory, not by the link's own spelling. One that
  * can't be resolved is noted as nothing, which its checks refuse.
  */
-enum { Nwasifd = 4096 };
-static char *wasifds[Nwasifd];
+static char **wasifds;
+static int nwasifds;
+
+/*
+ * Makes room in wasifds for fd. The table grows with the largest fd
+ * noted: an fd past its end would go unnoted, and every check of it
+ * would refuse it.
+ */
+static int
+wasifdroom(int fd)
+{
+	char **t;
+	int n;
+
+	if(fd < nwasifds)
+		return 0;
+	n = nwasifds ? nwasifds : 64;
+	while(n <= fd)
+		n *= 2;
+	t = realloc(wasifds, n * sizeof wasifds[0]);
+	if(t == nil)
+		return -1;
+	memset(t + nwasifds, 0, (n - nwasifds) * sizeof t[0]);
+	wasifds = t;
+	nwasifds = n;
+	return 0;
+}
 
 void
 h9_fs_notefd(int fd, char *path)
 {
 	char cwd[PATH_MAX], res[PATH_MAX], *p;
 
-	if(fd < 0 || fd >= Nwasifd)
+	if(fd < 0 || wasifdroom(fd) < 0)
 		return;
 	free(wasifds[fd]);
 	wasifds[fd] = nil;
@@ -455,7 +480,7 @@ h9_fs_notefdat(int fd, int dfd, char *name)
 {
 	char *p;
 
-	if(fd < 0 || fd >= Nwasifd || dfd < 0 || dfd >= Nwasifd || wasifds[dfd] == nil)
+	if(fd < 0 || dfd < 0 || dfd >= nwasifds || wasifds[dfd] == nil)
 		return;
 	p = smprint("%s/%s", wasifds[dfd], name);
 	if(p == nil)
@@ -469,7 +494,7 @@ static int
 fdpath(int fd, char *buf)
 {
 #ifdef __wasi__
-	if(fd < 0 || fd >= Nwasifd || wasifds[fd] == nil || strlen(wasifds[fd]) >= PATH_MAX)
+	if(fd < 0 || fd >= nwasifds || wasifds[fd] == nil || strlen(wasifds[fd]) >= PATH_MAX)
 		return -1;
 	strcpy(buf, wasifds[fd]);
 	return 0;
