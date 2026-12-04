@@ -27,6 +27,7 @@ Every proposal at the top of [design/](README.md), in the order they were writte
 | [host-metadata](host-metadata.md) |  | draft |  | Owners and names for Linux trees on host directories |
 | [self-entitle](self-entitle.md) |  | draft | needs libh9 | Self-entitling for embedded h9 on macOS |
 | [web-executors](web-executors.md) |  | draft | stalled: web-executors not found | The web host on several Workers, with a host Worker and executors |
+| [fex](fex.md) |  | draft |  | amd64 Linux programs through FEX on arm64 hardware engines |
 
 ```mermaid
 flowchart LR
@@ -55,6 +56,7 @@ flowchart LR
   p_host_metadata["host-metadata<br/>draft"]:::draft
   p_self_entitle["self-entitle<br/>draft"]:::draft
   p_web_executors["web-executors<br/>draft"]:::draft
+  p_fex["fex<br/>draft"]:::draft
   p_host_handles --> p_host_sandbox
   p_kernel_port --> p_file_interface
   p_kernel_port --> p_host_handles
