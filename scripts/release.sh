@@ -153,7 +153,7 @@ archive "$work/$name" "$name"
 # and the native library for each target but Windows.
 for t in $H9_TARGETS; do
 	case $t in *windows*) continue ;; esac
-	(cd "$src" && zig build nskernel -p "$work/build-ns-$t" -Doptimize=ReleaseSmall -Dtarget="$t" -Dversion="$version")
+	(cd "$src" && zig build nskernel -p "$work/build-ns-$t" -Doptimize=ReleaseSmall -Dtarget="$t" -Dversion="$version" -Dbuiltin-root="$builtin_root")
 	name="h9ns-$version-$t"
 	mkdir -p "$work/$name"
 	cp "$work/build-ns-$t/nskernel/libh9ns.a" "$work/build-ns-$t/nskernel/h9ns.h" "$work/$name/"
