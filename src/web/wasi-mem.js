@@ -84,7 +84,6 @@ export function wasiImports({ memory, root, args, env, write, tty = false }) {
   const str = (p, n) => dec.decode(new Uint8Array(memory.buffer, p >>> 0, n >>> 0));
   // Open files: { node, path, pos }. 0..2 are the console.
   const fds = new Map([[PREOPEN, { node: root, path: '', pos: 0 }]]);
-  let nextFd = PREOPEN + 1;
 
   const resolve = (base, rel) => {
     const out = base ? base.split('/') : [];
@@ -217,7 +216,12 @@ export function wasiImports({ memory, root, args, env, write, tty = false }) {
       if (e) return e === E.NOENT && (oflags & 1) ? E.ROFS : e;
       if ((oflags & 2) && !node.dir) return E.NOTDIR;
       if (oflags & (4 | 8)) return (oflags & 4) ? E.EXIST : E.ROFS;
-      const nfd = nextFd++;
+      // The lowest free number, as POSIX's open gives: h9 keeps what it
+      // knows of an fd in tables indexed by its number (src/host/fscheck.c),
+      // and numbers that only grew left every open past the 4096th
+      // unchecked, so every host file failed to open from then on.
+      let nfd = PREOPEN + 1;
+      while (fds.has(nfd)) nfd++;
       fds.set(nfd, { node, path, pos: 0 });
       dv().setUint32(out, nfd, true);
       return E.SUCCESS;
