@@ -1,5 +1,5 @@
 //! The sud engine's stub (design/epoch-0/native-backend.md): a tiny static
-//! x86_64 Linux program, linked at `abi.stub_base`, that hosts one guest
+//! x86_64 or arm64 Linux program, linked at `abi.stub_base`, that hosts one guest
 //! address space. h9 starts one per address space, with the guest's RAM
 //! file, its control pages, and the spin budget h9 and every stub share
 //! as file descriptors 3, 4, and 5.
@@ -25,12 +25,23 @@
 //! carries out the map and unmap requests h9 queued, loads the registers
 //! back into the signal frame, and returns into the guest through
 //! rt_sigreturn. It finds its thread from its alternate stack, since the
-//! stub has no libc and no thread-local storage: FS belongs to the
-//! guest.
+//! stub has no libc and no thread-local storage: FS (TPIDR_EL0 on arm64)
+//! belongs to the guest.
+//!
+//! On arm64 there's no Syscall User Dispatch: Linux has it only where the
+//! architecture uses the generic entry code, which arm64 doesn't yet. So
+//! the seccomp filter does the trapping too, as the proposal planned for
+//! that case: a syscall from outside the stub's range is
+//! SECCOMP_RET_TRAP, which raises the same SIGSYS with the syscall not
+//! run and the registers as the guest left them, as gVisor's systrap
+//! platform does. h9's probe checks it per host, as on x86_64. A new
+//! thread enters the handler with UDF rather than UD2.
 
 const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("sud_abi.zig");
+const builtin = @import("builtin");
+const is_arm = builtin.cpu.arch == .aarch64;
 
 const ctls: *volatile [abi.max_threads]abi.Ctl = @ptrFromInt(abi.ctl_addr);
 const sched: *volatile abi.Sched = @ptrFromInt(abi.sched_addr);
@@ -66,7 +77,17 @@ var fsgsbase = false;
 const clone_flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000;
 
 pub export fn _start() callconv(.naked) noreturn {
-    asm volatile (
+    if (is_arm) asm volatile (
+        \\ mov x0, sp
+        \\ adrp x1, stub_stack
+        \\ add x1, x1, :lo12:stub_stack
+        \\ add x1, x1, #16384
+        \\ mov sp, x1
+        \\ mov x29, #0
+        \\ mov x30, #0
+        \\ bl stubMain
+        \\ udf #0
+    ) else asm volatile (
         \\ movq %%rsp, %%rdi
         \\ leaq stub_stack+16384(%%rip), %%rsp
         \\ xorl %%ebp, %%ebp
@@ -108,7 +129,10 @@ const KSigaction = extern struct {
 };
 
 export fn stubRestore() callconv(.naked) noreturn {
-    asm volatile (
+    if (is_arm) asm volatile (
+        \\ mov x8, #139
+        \\ svc #0
+    ) else asm volatile (
         \\ movl $15, %%eax
         \\ syscall
     );
@@ -117,7 +141,7 @@ export fn stubRestore() callconv(.naked) noreturn {
 export fn stubMain(sp: [*]const usize) callconv(.c) noreturn {
     parent = sys(.getppid, 0, 0, 0, 0, 0, 0);
     // The aux vector, on the kernel's stack, before that goes below.
-    fsgsbase = hwcap2(sp) & HWCAP2_FSGSBASE != 0;
+    if (!is_arm) fsgsbase = hwcap2(sp) & HWCAP2_FSGSBASE != 0;
     // Everything but the stub's own range: the kernel's stack, vDSO and
     // vvar, wherever ASLR put them.
     check(sys(.munmap, 0, abi.stub_base, 0, 0, 0, 0), 10);
@@ -144,7 +168,7 @@ export fn stubMain(sp: [*]const usize) callconv(.c) noreturn {
     check(sys(.rt_sigprocmask, linux.SIG.SETMASK, @intFromPtr(&none), 0, 8, 0, 0), 15);
 
     check(sys(.prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0), 16);
-    dispatchOn();
+    if (!is_arm) dispatchOn();
     installFilter();
 
     // The control thread: requests on page 0, until h9 goes away.
@@ -174,6 +198,7 @@ fn hwcap2(sp: [*]const usize) usize {
 }
 
 fn getFs() u64 {
+    if (is_arm) return 0;
     if (fsgsbase) return asm volatile ("rdfsbase %[r]"
         : [r] "=r" (-> u64),
     );
@@ -183,6 +208,7 @@ fn getFs() u64 {
 }
 
 fn getGs() u64 {
+    if (is_arm) return 0;
     if (fsgsbase) return asm volatile ("rdgsbase %[r]"
         : [r] "=r" (-> u64),
     );
@@ -195,6 +221,7 @@ fn getGs() u64 {
 /// where WRFSBASE would fault on a non-canonical one or take a kernel
 /// address, so those still go to arch_prctl, to fail as before.
 fn setFs(v: u64) void {
+    if (is_arm) return;
     if (fsgsbase and userBase(v)) {
         asm volatile ("wrfsbase %[v]"
             :
@@ -204,6 +231,7 @@ fn setFs(v: u64) void {
 }
 
 fn setGs(v: u64) void {
+    if (is_arm) return;
     if (fsgsbase and userBase(v)) {
         asm volatile ("wrgsbase %[v]"
             :
@@ -221,7 +249,8 @@ fn altStack(k: usize) void {
     check(sys(.sigaltstack, @intFromPtr(&ss), 0, 0, 0, 0, 0), 13);
 }
 
-/// Per thread: a new thread doesn't inherit it.
+/// Per thread: a new thread doesn't inherit it. x86_64 only; the seccomp
+/// filter, which threads do inherit, traps on arm64.
 fn dispatchOn() void {
     check(sys(.prctl, PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, abi.stub_base, abi.stub_end - abi.stub_base, @intFromPtr(&selector), 0), 17);
 }
@@ -231,6 +260,26 @@ fn dispatchOn() void {
 fn startThread(k: usize) usize {
     if (k == 0 or k >= abi.max_threads) return @bitCast(@as(isize, -22));
     const top = @intFromPtr(&thread_stacks[k]) + thread_stack_size;
+    // arm64's clone is (flags, stack, parent_tid, tls, child_tid). The
+    // child has the parent's registers, so x19 holds `k` there.
+    if (is_arm) return asm volatile (
+        \\ svc #0
+        \\ cbnz x0, 1f
+        \\ mov x0, x19
+        \\ mov x29, #0
+        \\ mov x30, #0
+        \\ bl threadMain
+        \\ udf #0
+        \\ 1:
+        : [ret] "={x0}" (-> usize),
+        : [number] "{x8}" (@intFromEnum(linux.SYS.clone)),
+          [flags] "{x0}" (clone_flags),
+          [stack] "{x1}" (top),
+          [ptid] "{x2}" (0),
+          [tls] "{x3}" (0),
+          [ctid] "{x4}" (0),
+          [k] "{x19}" (k),
+        : .{ .memory = true });
     const rc = asm volatile (
         \\ syscall
         \\ testq %%rax, %%rax
@@ -253,11 +302,11 @@ fn startThread(k: usize) usize {
 
 export fn threadMain(k: usize) callconv(.c) noreturn {
     altStack(k);
-    dispatchOn();
+    if (!is_arm) dispatchOn();
     ctls[k].tid = @intCast(sys(.gettid, 0, 0, 0, 0, 0, 0));
     setAwake(&ctls[k], true);
     // Into the handler, which reports `ready` and enters the guest.
-    asm volatile ("ud2");
+    if (is_arm) asm volatile ("udf #0") else asm volatile ("ud2");
     unreachable;
 }
 
@@ -271,19 +320,31 @@ const BPF_JEQ_K = 0x15;
 const BPF_RET_K = 0x06;
 const RET_ALLOW = 0x7fff_0000;
 const RET_KILL_PROCESS = 0x8000_0000;
+const RET_TRAP = 0x0003_0000;
 const AUDIT_ARCH_X86_64 = 0xc000_003e;
+const AUDIT_ARCH_AARCH64 = 0xc000_00b7;
+const audit_arch = if (is_arm) AUDIT_ARCH_AARCH64 else AUDIT_ARCH_X86_64;
 
 /// The calls the stub makes after this point, besides `mmap` and `clone`.
-const allowed = [_]linux.SYS{ .futex, .rt_sigreturn, .munmap, .exit_group, .getppid, .arch_prctl, .gettid, .sigaltstack, .prctl };
+const allowed = if (is_arm)
+    [_]linux.SYS{ .futex, .rt_sigreturn, .munmap, .exit_group, .getppid, .gettid, .sigaltstack }
+else
+    [_]linux.SYS{ .futex, .rt_sigreturn, .munmap, .exit_group, .getppid, .arch_prctl, .gettid, .sigaltstack, .prctl };
 
-const Label = enum { next, kill, allow, mmap, clone };
+/// A syscall from outside the stub's range: Syscall User Dispatch traps
+/// those on x86_64 before seccomp sees them, so one that gets here got
+/// past it, and kills the stub; on arm64 this is the trap.
+const Label = enum { next, kill, allow, mmap, clone, outside };
 const Ins = struct { code: u16, k: u32, jt: Label = .next, jf: Label = .next };
 
 /// Allows `allowed`, `mmap` of the RAM file, and `clone` of a thread,
-/// from the stub's range only; kills the stub on anything else. Syscall
-/// User Dispatch already turns every syscall from outside the range into
-/// SIGSYS, so this is the backstop: it holds if the guest finds a way
-/// past dispatch, or jumps into the stub's code.
+/// from the stub's range only; kills the stub on anything else from the
+/// range. On x86_64, Syscall User Dispatch already turns every syscall
+/// from outside the range into SIGSYS, so this is the backstop: it holds
+/// if the guest finds a way past dispatch, or jumps into the stub's
+/// code, and kills the stub on a syscall from outside the range too. On
+/// arm64 a syscall from outside the range is SECCOMP_RET_TRAP, the
+/// SIGSYS that hands it to h9.
 fn installFilter() void {
     const f = comptime blk: {
         var p: [64]Ins = undefined;
@@ -295,9 +356,9 @@ fn installFilter() void {
             }
         }.f;
         add(&p, &n, .{ .code = BPF_LD_W_ABS, .k = 4 }); // arch
-        add(&p, &n, .{ .code = BPF_JEQ_K, .k = AUDIT_ARCH_X86_64, .jf = .kill });
+        add(&p, &n, .{ .code = BPF_JEQ_K, .k = audit_arch, .jf = .kill });
         add(&p, &n, .{ .code = BPF_LD_W_ABS, .k = 12 }); // instruction_pointer, high half
-        add(&p, &n, .{ .code = BPF_JEQ_K, .k = @intCast(abi.stub_base >> 32), .jf = .kill });
+        add(&p, &n, .{ .code = BPF_JEQ_K, .k = @intCast(abi.stub_base >> 32), .jf = .outside });
         add(&p, &n, .{ .code = BPF_LD_W_ABS, .k = 0 }); // nr
         for (allowed) |sc| add(&p, &n, .{ .code = BPF_JEQ_K, .k = @intFromEnum(sc), .jt = .allow });
         add(&p, &n, .{ .code = BPF_JEQ_K, .k = @intFromEnum(linux.SYS.mmap), .jt = .mmap });
@@ -316,16 +377,19 @@ fn installFilter() void {
         add(&p, &n, .{ .code = BPF_RET_K, .k = RET_KILL_PROCESS });
         const allow_at = n;
         add(&p, &n, .{ .code = BPF_RET_K, .k = RET_ALLOW });
+        const outside_at = n;
+        add(&p, &n, .{ .code = BPF_RET_K, .k = if (is_arm) RET_TRAP else RET_KILL_PROCESS });
         var out: [n]SockFilter = undefined;
         for (p[0..n], 0..) |ins, i| {
             const at = struct {
-                fn f(l: Label, j: usize, m: usize, c: usize, k: usize, a: usize) u8 {
+                fn f(l: Label, j: usize, m: usize, c: usize, k: usize, a: usize, o: usize) u8 {
                     const t = switch (l) {
                         .next => j + 1,
                         .mmap => m,
                         .clone => c,
                         .kill => k,
                         .allow => a,
+                        .outside => o,
                     };
                     return @intCast(t - (j + 1));
                 }
@@ -333,8 +397,8 @@ fn installFilter() void {
             out[i] = .{
                 .code = ins.code,
                 .k = ins.k,
-                .jt = at(ins.jt, i, mmap_at, clone_at, kill_at, allow_at),
-                .jf = at(ins.jf, i, mmap_at, clone_at, kill_at, allow_at),
+                .jt = at(ins.jt, i, mmap_at, clone_at, kill_at, allow_at, outside_at),
+                .jf = at(ins.jf, i, mmap_at, clone_at, kill_at, allow_at, outside_at),
             };
         }
         break :blk out;
@@ -594,10 +658,8 @@ fn xsLen(fp: [*]u8) u32 {
 }
 
 fn handler(sig: i32, info: *const Siginfo, ucp: *anyopaque) callconv(.c) void {
-    const uc: *Ucontext = @ptrCast(@alignCast(ucp));
-    const mc = &uc.mc;
     // The thread, from the signal stack this frame is on.
-    const k = (@intFromPtr(uc) - @intFromPtr(&alt_stacks)) / alt_size;
+    const k = (@intFromPtr(ucp) - @intFromPtr(&alt_stacks)) / alt_size;
     if (k >= abi.max_threads) die(19);
     const ctl = &ctls[k];
     if (starting[k]) {
@@ -614,11 +676,16 @@ fn handler(sig: i32, info: *const Siginfo, ucp: *anyopaque) callconv(.c) void {
             },
             else => .trap,
         };
-        saveRegs(ctl, k, mc);
-        ctl.signo = @intCast(sig);
-        ctl.trapno = mc.trapno;
-        ctl.err = mc.err;
-        ctl.addr = if (sig == 11 or sig == 7) info.addr else mc.ip;
+        if (is_arm) {
+            a64.save(ctl, sig, info, @ptrCast(@alignCast(ucp)));
+        } else {
+            const mc = &@as(*Ucontext, @ptrCast(@alignCast(ucp))).mc;
+            saveRegs(ctl, k, mc);
+            ctl.signo = @intCast(sig);
+            ctl.trapno = mc.trapno;
+            ctl.err = mc.err;
+            ctl.addr = if (sig == 11 or sig == 7) info.addr else mc.ip;
+        }
         exited(ctl, why);
     }
     while (true) {
@@ -630,8 +697,165 @@ fn handler(sig: i32, info: *const Siginfo, ucp: *anyopaque) callconv(.c) void {
         }
         break;
     }
-    loadRegs(ctl, k, mc);
+    if (is_arm) {
+        a64.load(ctl, @ptrCast(@alignCast(ucp)));
+    } else {
+        loadRegs(ctl, k, &@as(*Ucontext, @ptrCast(@alignCast(ucp))).mc);
+    }
     store(&ctl.state, @intFromEnum(abi.State.guest));
 }
+
+/// arm64's signal frame (arch/arm64/include/uapi/asm/sigcontext.h and
+/// ucontext.h), and how the handler reads and writes it.
+const a64 = struct {
+    const Sigcontext = extern struct {
+        fault_address: u64,
+        regs: [31]u64,
+        sp: u64,
+        pc: u64,
+        pstate: u64,
+        /// Records, each a header (magic, size) and its body, up to one
+        /// with magic 0; an EXTRA record points at more past the frame.
+        reserved: [4096]u8 align(16),
+    };
+
+    const Uctx = extern struct {
+        flags: u64,
+        link: usize,
+        ss_sp: usize,
+        ss_flags: i32,
+        _pad: i32,
+        ss_size: u64,
+        sigmask: u64,
+        _unused: [120]u8,
+        mc: Sigcontext align(16),
+    };
+
+    comptime {
+        if (is_arm and @offsetOf(Uctx, "mc") != 176) @compileError("ucontext layout");
+    }
+
+    const FPSIMD_MAGIC = 0x4650_8001;
+    const ESR_MAGIC = 0x4553_5201;
+    const SVE_MAGIC = 0x5356_4501;
+    const EXTRA_MAGIC = 0x4558_5401;
+
+    const NZCV: u64 = 0xf << 28;
+    const IL: u64 = 1 << 25;
+    const EC_UNKNOWN = 0x00;
+    const EC_PC_ALIGN = 0x22;
+    const EC_DABT_LOWER = 0x24;
+    const EC_FP_EXC64 = 0x2c;
+    const EC_BRK64 = 0x3c;
+
+    /// The record with `magic`, in the frame or past it.
+    fn record(mc: *Sigcontext, magic: u32) ?[*]u8 {
+        var base: [*]u8 = &mc.reserved;
+        var len: usize = mc.reserved.len;
+        var off: usize = 0;
+        while (off + 8 <= len) {
+            const p = base + off;
+            const m = std.mem.readInt(u32, p[0..4], .little);
+            const size = std.mem.readInt(u32, p[4..8], .little);
+            if (m == 0 or size < 8 or size > len - off) return null;
+            if (m == magic) return p;
+            if (m == EXTRA_MAGIC and size >= 24) {
+                // The rest of the records: one EXTRA, then the end.
+                const datap = std.mem.readInt(u64, p[8..16], .little);
+                const n = std.mem.readInt(u32, p[16..20], .little);
+                base = @ptrFromInt(datap);
+                len = n;
+                off = 0;
+                continue;
+            }
+            off += size;
+        }
+        return null;
+    }
+
+    /// The exception's syndrome: the frame's ESR record for the signals
+    /// whose frames carry a fresh one (an abort, an alignment fault, a
+    /// trapped system instruction), and otherwise one made from the
+    /// signal: the record keeps the last fault's ESR, so a BRK's SIGTRAP
+    /// could carry a stale one.
+    fn esr(mc: *Sigcontext, sig: i32, info: *const Siginfo) u64 {
+        if (sig == 11 or sig == 7 or sig == 4) if (record(mc, ESR_MAGIC)) |p| {
+            const e = std.mem.readInt(u64, p[8..16], .little);
+            if (e != 0) return e;
+        };
+        return switch (sig) {
+            5 => EC_BRK64 << 26 | IL,
+            8 => EC_FP_EXC64 << 26 | IL,
+            4 => EC_UNKNOWN << 26 | IL,
+            // BUS_ADRALN at the PC, or an alignment fault on data.
+            7 => if (info.addr == mc.pc) EC_PC_ALIGN << 26 | IL else EC_DABT_LOWER << 26 | IL | 0x21,
+            // A translation fault on a read.
+            else => EC_DABT_LOWER << 26 | IL | 0x07,
+        };
+    }
+
+    fn save(ctl: *volatile abi.Ctl, sig: i32, info: *const Siginfo, uc: *Uctx) void {
+        const mc = &uc.mc;
+        const r = &ctl.regs;
+        for (0..31) |i| r.r[i] = mc.regs[i];
+        r.sp = mc.sp;
+        r.pc = mc.pc;
+        // The syscall's own address (si_call_addr, the PC after the SVC):
+        // the frame's is 4 back if the guest's x0 happened to be
+        // -ERESTARTNOINTR, as the kernel takes x0 for the result of an
+        // interrupted syscall and rewinds to restart it. A guest's x0 of
+        // -ERESTARTSYS, -ERESTARTNOHAND or -ERESTART_RESTARTBLOCK comes
+        // back -EINTR, as the same code thinks the syscall was
+        // interrupted; that can't be told from a guest's -EINTR.
+        if (sig == 31) r.pc = info.addr;
+        r.pstate = mc.pstate;
+        if (record(mc, FPSIMD_MAGIC)) |p| {
+            ctl.fpsr = std.mem.readInt(u32, p[8..12], .little);
+            ctl.fpcr = std.mem.readInt(u32, p[12..16], .little);
+            @memcpy(std.mem.sliceAsBytes(@volatileCast(&ctl.v)), p[16..][0 .. 32 * 16]);
+        }
+        ctl.tls = asm volatile ("mrs %[r], tpidr_el0"
+            : [r] "=r" (-> u64),
+        );
+        ctl.signo = @intCast(sig);
+        if (sig != 31 and sig != 23) {
+            ctl.trapno = esr(mc, sig, info);
+            ctl.err = @bitCast(@as(i64, info.code));
+            ctl.addr = if (sig == 11 or sig == 7) info.addr else mc.pc;
+        }
+    }
+
+    fn load(ctl: *volatile abi.Ctl, uc: *Uctx) void {
+        const mc = &uc.mc;
+        const r = &ctl.regs;
+        for (0..31) |i| mc.regs[i] = r.r[i];
+        mc.sp = r.sp;
+        mc.pc = r.pc;
+        // Only the flags: the kernel refuses a frame whose PSTATE isn't
+        // EL0's, and keeps the rest (SSBS, BTYPE) as they were.
+        mc.pstate = (mc.pstate & ~NZCV) | (r.pstate & NZCV);
+        if (record(mc, FPSIMD_MAGIC)) |p| {
+            std.mem.writeInt(u32, p[8..12], ctl.fpsr, .little);
+            std.mem.writeInt(u32, p[12..16], ctl.fpcr, .little);
+            @memcpy(p[16..][0 .. 32 * 16], std.mem.sliceAsBytes(@volatileCast(&ctl.v)));
+        }
+        // A thread that has used SVE has its Z registers in the frame,
+        // and the kernel restores the V registers from their low halves,
+        // not from the FPSIMD record. The rest of each Z register, and the
+        // predicates, stay with the stub thread (h9 doesn't advertise SVE).
+        if (record(mc, SVE_MAGIC)) |p| {
+            const size = std.mem.readInt(u32, p[4..8], .little);
+            const vl: usize = std.mem.readInt(u16, p[8..10], .little);
+            if (size > 16 and vl >= 16 and 16 + 32 * vl <= size) {
+                const v = std.mem.sliceAsBytes(@volatileCast(&ctl.v));
+                for (0..32) |i| @memcpy(p[16 + i * vl ..][0..16], v[i * 16 ..][0..16]);
+            }
+        }
+        asm volatile ("msr tpidr_el0, %[v]"
+            :
+            : [v] "r" (ctl.tls),
+        );
+    }
+};
 
 pub const panic = std.debug.no_panic;

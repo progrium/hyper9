@@ -1069,7 +1069,7 @@ const ModuleParts = struct {
     hcpu_optimize: std.lang.Optimize,
     shim: std.Build.LazyPath,
     shim_amd64: std.Build.LazyPath,
-    /// The sud engine's stub, for Linux x86_64 hosts.
+    /// The sud engine's stub, for Linux x86_64 and arm64 hosts.
     sud_stub: std.Build.LazyPath,
     guest_tree: std.Build.LazyPath,
     /// The built-in root (design/epoch-0/builtin-root.md).
@@ -1103,7 +1103,7 @@ fn addH9Module(b: *std.Build, p: ModuleParts, gfx: Gfx, exported: bool) H9Module
     }));
     mod.addAnonymousImport("shim_arm64", .{ .root_source_file = p.shim });
     mod.addAnonymousImport("shim_amd64", .{ .root_source_file = p.shim_amd64 });
-    if (os == .linux and target.result.cpu.arch == .x86_64)
+    if (os == .linux and (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
         mod.addAnonymousImport("sud_stub", .{ .root_source_file = p.sud_stub });
 
     const web = os == .wasi;
@@ -1244,12 +1244,14 @@ pub fn build(b: *std.Build) void {
 
     // The sud engine's stub (design/epoch-0/native-backend.md): a freestanding
     // static program, linked high so the guest's whole layout is free, and
-    // embedded in h9.
+    // embedded in h9. It's built for the host h9 is: x86_64, or arm64 for an
+    // aarch64 h9 (only Linux ones embed it).
+    const stub_arch: std.Target.Cpu.Arch = if (target.result.cpu.arch == .aarch64) .aarch64 else .x86_64;
     const sud_stub = b.addExecutable(.{
         .name = "h9-stub",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/engine/sud_stub.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .none }),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = stub_arch, .os_tag = .linux, .abi = .none }),
             .optimize = .small,
             .single_threaded = true,
             .strip = true,
@@ -1654,10 +1656,11 @@ pub fn build(b: *std.Build) void {
         else |_| {}
     }
     // The sud engine (design/epoch-0/native-backend.md) runs amd64 on Linux
-    // x86_64 when the kernel has Syscall User Dispatch and seccomp; h9
-    // skips it where it can't run, as it does an engine that isn't built.
-    if (os == .linux and b.graph.host.result.os.tag == .linux and target.result.cpu.arch == .x86_64 and
-        b.graph.host.result.cpu.arch == .x86_64 and std.mem.eql(u8, cases_arch, "amd64"))
+    // x86_64 when the kernel has Syscall User Dispatch and seccomp, and
+    // arm64 on Linux arm64 with seccomp; h9 skips it where it can't run, as
+    // it does an engine that isn't built.
+    if (os == .linux and b.graph.host.result.os.tag == .linux and native_arch != null and std.mem.eql(u8, cases_arch, native_arch.?) and
+        target.result.cpu.arch == b.graph.host.result.cpu.arch)
         engines.appendSlice(b.allocator, "sud,") catch @panic("OOM");
     if (emu != .none) engines.appendSlice(b.allocator, "hcpu,") catch @panic("OOM");
     // -Dengines picks the engines instead, such as only `sud` for a

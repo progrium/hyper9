@@ -1142,11 +1142,20 @@ test "h9.exe starts and falls back to the emulator without the WHP feature [whp]
     }
 }
 
+/// The architecture the sud engine runs: the host's, on Linux x86_64 and
+/// arm64.
+const sud_arch: ?[]const u8 = if (builtin.os.tag != .linux) null else switch (builtin.cpu.arch) {
+    .x86_64 => "amd64",
+    .aarch64 => "arm64",
+    else => null,
+};
+
 /// Skips unless the sud engine runs here (design/epoch-0/native-backend.md):
-/// Linux x86_64 with Syscall User Dispatch and seccomp, and amd64 binaries.
+/// Linux x86_64 with Syscall User Dispatch and seccomp and amd64 binaries,
+/// or Linux arm64 with seccomp and arm64 binaries.
 fn requireSud(e: Env) !void {
-    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return skip("sud is Linux x86-64 only", .{});
-    if (e.arch == null or !std.mem.eql(u8, e.arch.?, "amd64")) return skip("sud runs amd64 only (-Darch=amd64)", .{});
+    const a = sud_arch orelse return skip("sud is Linux x86-64 and arm64 only", .{});
+    if (e.arch == null or !std.mem.eql(u8, e.arch.?, a)) return skip("sud runs the host's architecture only (-Darch={s})", .{a});
     const r = try runOn(e, "sud", &.{"--check"}, null);
     defer r.deinit();
     if (std.mem.indexOf(u8, r.out, "engine sud: ok") == null) return skip("h9 --check says sud can't run here", .{});
@@ -1161,7 +1170,7 @@ test "--check reports sud and runs its trap probe [native-backend]" {
     defer r.deinit();
     try std.testing.expectEqual(0, r.code);
     try expectIn(r.out, "engine sud: ok, hello in ");
-    try expectIn(r.out, "/bin/echo runs (amd64)");
+    try expectIn(r.out, if (builtin.cpu.arch == .aarch64) "/bin/echo runs (arm64)" else "/bin/echo runs (amd64)");
 }
 
 test "auto never selects sud; it stays an explicit opt-in [native-backend]" {
@@ -9703,8 +9712,8 @@ fn goLinux(le: *const LinuxEnv) !void {
 /// Skips unless sud is among the engines and runs here (as requireSud
 /// does for the 9front cases), and runs the Linux case on sud alone.
 fn linuxSud(le: *LinuxEnv) !void {
-    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return skip("sud is Linux x86-64 only", .{});
-    if (!std.mem.eql(u8, le.arch, "amd64")) return skip("sud runs amd64 only (-Darch=amd64)", .{});
+    const a = sud_arch orelse return skip("sud is Linux x86-64 and arm64 only", .{});
+    if (!std.mem.eql(u8, le.arch, a)) return skip("sud runs the host's architecture only (-Darch={s})", .{a});
     var it = std.mem.tokenizeScalar(u8, le.engines, ',');
     while (it.next()) |engine| {
         if (!std.mem.eql(u8, engine, "sud")) continue;

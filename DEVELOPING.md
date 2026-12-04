@@ -64,23 +64,26 @@ it to kick them; an embedder must leave it to h9.
 
 ### Linux without KVM (sud)
 
-On x86\_64 Linux hosts without a usable KVM (containers, CI, and cloud VMs
-without nested virtualization), h9 can run amd64 binaries on the sud
-engine ([native-backend](design/epoch-0/native-backend.md)): guest code runs
+On x86\_64 and arm64 Linux hosts without a usable KVM (containers, CI, and
+cloud VMs without nested virtualization), h9 can run binaries of the host's
+architecture on the sud engine
+([native-backend](design/epoch-0/native-backend.md)): guest code runs
 directly on the host CPU in a small stub process per address space (with a
 thread per thread of a Linux program), and the kernel turns every guest
-syscall into a signal the stub hands to h9 (Syscall User Dispatch, Linux 5.11
-or later, with a seccomp filter behind it). It's built into every Linux
-x86\_64 `h9`, but since it shares h9's process and isn't a security boundary,
-`auto` never picks it: it takes an explicit `--engine sud`. Compute runs
-at native speed, many times faster than the emulator. Before using it, h9
-checks that a guest syscall traps with each of a list of values in AX, and
-`h9 --check` says why it can't run where it can't. A root built on such a
-host (or unpacked from the release's amd64 ISO) runs the integration cases
-quickly:
+syscall into a signal the stub hands to h9. On x86\_64 that's Syscall User
+Dispatch (Linux 5.11 or later), with a seccomp filter behind it; arm64
+Linux has no Syscall User Dispatch, so there the seccomp filter traps them
+itself, and the host needs 4 KiB pages and 48-bit addresses. It's built into
+every Linux x86\_64 and arm64 `h9`, but since it shares h9's process and
+isn't a security boundary, `auto` never picks it: it takes an explicit
+`--engine sud`. Compute runs at native speed, many times faster than the
+emulator. Before using it, h9 checks that a guest syscall traps with each
+of a list of syscall numbers (in AX, or X8 on arm64), and `h9 --check` says
+why it can't run where it can't. A root built on such a host (or unpacked
+from the release's amd64 ISO) runs the integration cases quickly:
 
 ```sh
-zig build integration -Darch=amd64 -Dengines=sud
+zig build integration -Darch=amd64 -Dengines=sud   # -Darch=arm64 on an arm64 host
 ```
 
 `-Dengines` picks the engines the cases run on (by default every one built

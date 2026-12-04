@@ -1,6 +1,9 @@
-//! Native engine (Linux x86_64): guest code runs on the host CPU in a
-//! stub process, with no hypervisor and no emulator. See
-//! design/epoch-0/native-backend.md.
+//! Native engine (Linux x86_64 and arm64): guest code runs on the host
+//! CPU in a stub process, with no hypervisor and no emulator, for guests
+//! of the host's own architecture. See design/epoch-0/native-backend.md.
+//! On x86_64 a guest syscall traps through Syscall User Dispatch, with
+//! seccomp behind it; on arm64, which has no Syscall User Dispatch, through
+//! the stub's seccomp filter alone (sud_stub.zig).
 //!
 //! Guest memory is one shared memory file (memfd), mapped once in h9 and
 //! handed out in pages by gphys.Ram, so `translate` and `copy` read guest
@@ -35,7 +38,15 @@ const linux = std.os.linux;
 const engine = @import("../engine.zig");
 const gphys = @import("gphys.zig");
 const amd64 = @import("../arch/amd64.zig");
+const arm64 = @import("../arch/arm64.zig");
 const abi = @import("sud_abi.zig");
+const builtin = @import("builtin");
+
+const is_arm = builtin.cpu.arch == .aarch64;
+/// The guests this engine runs: the host's own architecture.
+const guest_arch: engine.Arch = if (is_arm) .arm64 else .amd64;
+const Ureg = if (is_arm) arm64.Ureg else amd64.Ureg;
+const Extra = if (is_arm) engine.Arm64Extra else engine.X86Extra;
 
 const stub_image = @embedFile("sud_stub");
 
@@ -155,10 +166,11 @@ var probe_reason: []const u8 = "";
 /// Why the sud engine can't be used here, or null if it can (as far
 /// as is known before `probe` has run).
 pub fn whyUnavailable() ?[]const u8 {
-    if (failed(linux.prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0)))
+    if (!is_arm and failed(linux.prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0)))
         return "the kernel has no Syscall User Dispatch (Linux 5.11 or later)";
     if (failed(linux.prctl(PR_GET_SECCOMP, 0, 0, 0, 0)))
         return "the kernel has no seccomp";
+    if (is_arm) if (armHostReason()) |why| return why;
     if (probe_state.load(.acquire) == 2) return probe_reason;
     return null;
 }
@@ -185,6 +197,32 @@ const probe_code = [_]u8{
     0x90,
 };
 
+/// arm64's probe: the host's syscall number goes in X8, which 9front
+/// leaves as it was, so the probe puts each of `probe_x8` there, and a
+/// marker in X9. None may reach the host kernel: the numbers of getpid,
+/// exit and exit_group, -1 (which Linux treats specially), and numbers
+/// past the table.
+const probe_x8 = [_]u64{ 0, 172, 0x7fff_ffff, 0x1_0000_00ac, std.math.maxInt(u64), 93, 94 };
+///   adr x1, table; 1: ldr x8, [x1], #8; mov x9, #0x7f7f; svc #0; b 1b; table:
+const probe_code_a64 = [_]u32{ 0x100000a1, 0xf8408428, 0xd28fefe9, 0xd4000001, 0x17fffffd };
+/// Where the SVC's return goes, from the probe's start.
+const probe_ret_a64 = 16;
+
+/// Why an arm64 host can't run the stub, or null: its pages must be 4
+/// KiB, as the guest's mappings are, and its user address space must
+/// reach the Linux layer's 48-bit top, where the guest's stack goes.
+fn armHostReason() ?[]const u8 {
+    if (std.heap.pageSize() != engine.page_size) return "the host's pages aren't 4 KiB";
+    // A hint at the top page: the kernel takes it only if it's below its
+    // TASK_SIZE.
+    const va = abi.user_top - engine.page_size;
+    const rc = linux.mmap(@ptrFromInt(va), engine.page_size, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    if (failed(rc)) return "the host's user address space is smaller than 48 bits";
+    _ = linux.munmap(@ptrFromInt(rc), engine.page_size);
+    if (rc != va) return "the host's user address space is smaller than 48 bits";
+    return null;
+}
+
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -198,7 +236,7 @@ pub const Engine = struct {
     own_lock: std.atomic.Mutex = .unlocked,
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, opts: engine.Options) engine.CreateError!*Engine {
-        if (opts.arch != .amd64) return error.WrongArch;
+        if (opts.arch != guest_arch) return error.WrongArch;
         if (whyUnavailable() != null) return error.HypervisorUnavailable;
 
         const size = opts.memory orelse engine.default_memory;
@@ -250,19 +288,39 @@ pub const Engine = struct {
         probe_state.store(1, .release);
     }
 
-    /// Runs `probe_code`; returns what went wrong, or null.
+    /// Runs `probe_code` (`probe_code_a64` on arm64); returns what went
+    /// wrong, or null.
     fn runProbe(b: *Engine) ?[]const u8 {
         const as = b.newAddressSpace() catch return "out of memory";
         defer as.destroy();
         const page = b.allocPages(1) catch return "out of memory";
         defer b.freePages(page);
-        @memcpy(page[0..probe_code.len], &probe_code);
-        for (probe_ax, 0..) |ax, i| std.mem.writeInt(u64, page[probe_code.len + 8 * i ..][0..8], ax, .little);
         const text = 0x200000;
+        if (is_arm) {
+            const code = std.mem.sliceAsBytes(&probe_code_a64);
+            @memcpy(page[0..code.len], code);
+            for (probe_x8, 0..) |x, i| std.mem.writeInt(u64, page[code.len + 8 * i ..][0..8], x, .little);
+        } else {
+            @memcpy(page[0..probe_code.len], &probe_code);
+            for (probe_ax, 0..) |ax, i| std.mem.writeInt(u64, page[probe_code.len + 8 * i ..][0..8], ax, .little);
+        }
         as.map(text, page, .{ .read = true, .exec = true }) catch return "out of memory";
         var v = b.createVcpu() catch return "out of memory";
         defer v.destroy();
         v.setAddressSpace(as) catch unreachable;
+        if (is_arm) {
+            v.s.ureg = .{ .pc = text };
+            for (probe_x8) |x| {
+                const exit = v.run() catch |e| return switch (e) {
+                    error.HypervisorUnavailable => "the stub can't start (is seccomp or prctl refused here?)",
+                    else => "a guest syscall killed the stub instead of trapping",
+                };
+                const u = &v.s.ureg;
+                if (exit != .syscall or u.r[9] != probe_bp or u.r[8] != x or u.pc != text + probe_ret_a64)
+                    return "a guest syscall didn't trap to h9";
+            }
+            return null;
+        }
         v.s.ureg = .{ .pc = text, .flags = 0x202 };
         for (probe_ax) |ax| {
             const exit = v.run() catch |e| return switch (e) {
@@ -773,8 +831,21 @@ pub const AddressSpace = struct {
     }
 
     /// x86 keeps instruction fetches coherent with stores, and the stub
-    /// maps the same pages h9 wrote, so there's nothing to drop.
-    pub fn codeChanged(_: *AddressSpace, _: u64, _: u64) void {}
+    /// maps the same pages h9 wrote, so there's nothing to drop. On arm64
+    /// the host's caches are made coherent for what h9 wrote (`syncCode`).
+    pub fn codeChanged(as: *AddressSpace, va: u64, len: u64) void {
+        if (!is_arm) return;
+        as.lockSpin();
+        defer as.lock.unlock();
+        if (as.find(va, len)) |mem| syncCode(mem);
+    }
+
+    /// h9 wrote guest memory that may be run as code (a file read into
+    /// it, a page filled from the page cache): on arm64, made coherent
+    /// for instruction fetches (`syncCode`).
+    pub fn hostWrote(_: *AddressSpace, mem: []const u8) void {
+        if (is_arm) syncCode(mem);
+    }
 
     /// Has the control thread carry out the queued requests now. Its
     /// munmap is the host kernel's, which shoots down the other stub
@@ -1039,8 +1110,8 @@ pub const AddressSpace = struct {
 const State = struct {
     engine: *Engine,
     as: ?*AddressSpace = null,
-    ureg: amd64.Ureg = .{},
-    extra: engine.X86Extra = .init,
+    ureg: Ureg = .{},
+    extra: Extra = if (is_arm) .{} else .init,
     /// The stub thread it last ran on, in whichever space; 0 for none.
     thread: usize = 0,
     /// The space where it owns `thread`, while it's live; under the
@@ -1094,19 +1165,19 @@ pub const Vcpu = struct {
     }
 
     pub fn getUreg(v: *Vcpu, u: *engine.Ureg) void {
-        u.* = .{ .amd64 = v.s.ureg };
+        u.* = if (is_arm) .{ .arm64 = v.s.ureg } else .{ .amd64 = v.s.ureg };
     }
 
     pub fn setUreg(v: *Vcpu, u: *const engine.Ureg) void {
-        v.s.ureg = u.amd64;
+        v.s.ureg = if (is_arm) u.arm64 else u.amd64;
     }
 
     pub fn getExtra(v: *Vcpu, x: *engine.Extra) engine.Error!void {
-        x.* = .{ .amd64 = v.s.extra };
+        x.* = if (is_arm) .{ .arm64 = v.s.extra } else .{ .amd64 = v.s.extra };
     }
 
     pub fn setExtra(v: *Vcpu, x: *const engine.Extra) engine.Error!void {
-        v.s.extra = x.amd64;
+        v.s.extra = if (is_arm) x.arm64 else x.amd64;
     }
 
     /// Safe from any thread. A kick before `run` makes the next run return
@@ -1197,7 +1268,8 @@ comptime {
     std.debug.assert(abi.xs_max == engine.xs_max);
 }
 
-fn writeRegs(ctl: *abi.Ctl, u: *const amd64.Ureg, x: *const engine.X86Extra) void {
+fn writeRegs(ctl: *abi.Ctl, u: *const Ureg, x: *const Extra) void {
+    if (is_arm) return writeRegsA64(ctl, u, x);
     const r = &ctl.regs;
     inline for (.{ "ax", "bx", "cx", "dx", "si", "di", "bp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "pc", "sp", "flags" }) |f| {
         @field(r, f) = @field(u, f);
@@ -1217,7 +1289,8 @@ fn writeRegs(ctl: *abi.Ctl, u: *const amd64.Ureg, x: *const engine.X86Extra) voi
     ctl.gs_base = x.gs;
 }
 
-fn readRegs(ctl: *const abi.Ctl, u: *amd64.Ureg, x: *engine.X86Extra) void {
+fn readRegs(ctl: *const abi.Ctl, u: *Ureg, x: *Extra) void {
+    if (is_arm) return readRegsA64(ctl, u, x);
     const r = &ctl.regs;
     inline for (.{ "ax", "bx", "cx", "dx", "si", "di", "bp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "pc", "sp", "flags" }) |f| {
         @field(u, f) = @field(r, f);
@@ -1248,7 +1321,8 @@ fn readRegs(ctl: *const abi.Ctl, u: *amd64.Ureg, x: *engine.X86Extra) void {
     x.gs = ctl.gs_base;
 }
 
-fn decode(ctl: *const abi.Ctl, u: *amd64.Ureg) engine.Exit {
+fn decode(ctl: *const abi.Ctl, u: *Ureg) engine.Exit {
+    if (is_arm) return decodeA64(ctl, u);
     switch (ctl.why) {
         .syscall => {
             u.type = vector_syscall;
@@ -1271,4 +1345,95 @@ fn decode(ctl: *const abi.Ctl, u: *amd64.Ureg) engine.Exit {
     if (ctl.signo == SIGBUS) return .{ .fault = .{ .addr = ctl.addr, .access = .read, .syndrome = ctl.trapno } };
     if (ctl.trapno == vector_bp) return .breakpoint;
     return .{ .fault = .{ .addr = u.pc, .access = .exec, .syndrome = ctl.trapno } };
+}
+
+fn writeRegsA64(ctl: *abi.Ctl, u: *const arm64.Ureg, x: *const engine.Arm64Extra) void {
+    ctl.regs = .{ .r = u.r, .sp = u.sp, .pc = u.pc, .pstate = u.psr };
+    ctl.v = x.v;
+    ctl.fpsr = @truncate(x.fpsr);
+    ctl.fpcr = @truncate(x.fpcr);
+    ctl.tls = x.tls;
+}
+
+fn readRegsA64(ctl: *const abi.Ctl, u: *arm64.Ureg, x: *engine.Arm64Extra) void {
+    const r = &ctl.regs;
+    u.r = r.r;
+    u.sp = r.sp;
+    u.pc = r.pc;
+    u.psr = r.pstate;
+    x.v = ctl.v;
+    x.fpsr = ctl.fpsr;
+    x.fpcr = ctl.fpcr;
+    x.tls = ctl.tls;
+}
+
+/// An arm64 exit as the hypervisor engines report it (kvm.zig), with the
+/// ESR in Ureg.type: the stub's, from the host's signal frame or made
+/// from the signal (sud_stub.zig's `a64.esr`).
+fn decodeA64(ctl: *const abi.Ctl, u: *arm64.Ureg) engine.Exit {
+    switch (ctl.why) {
+        .syscall => {
+            u.type = arm64.EC_SVC64 << 26 | 1 << 25;
+            return .syscall;
+        },
+        .interrupted => return .interrupted,
+        .trap => {},
+        else => return .{ .other = @intFromEnum(ctl.why) },
+    }
+    const esr = ctl.trapno;
+    u.type = esr;
+    return switch (esr >> 26) {
+        arm64.EC_BRK64, arm64.EC_BKPT_LOWER, arm64.EC_BKPT_SAME => .breakpoint,
+        arm64.EC_IABT_LOWER => .{ .fault = .{ .addr = ctl.addr, .access = .exec, .syndrome = esr } },
+        arm64.EC_DABT_LOWER => .{ .fault = .{ .addr = ctl.addr, .access = if (esr & (1 << 6) != 0) .write else .read, .syndrome = esr } },
+        else => .{ .fault = .{ .addr = u.pc, .access = .exec, .syndrome = esr } },
+    };
+}
+
+/// The host's CTR_EL0, which says whether instruction fetches see stores
+/// without cache maintenance (DIC, bit 29) and data without cleaning it
+/// to the point of unification (IDC, bit 28), and the cache lines' sizes.
+var ctr_el0: u64 = 0;
+var ctr_read: std.atomic.Value(bool) = .init(false);
+
+fn ctr() u64 {
+    if (!ctr_read.load(.acquire)) {
+        ctr_el0 = asm volatile ("mrs %[r], ctr_el0"
+            : [r] "=r" (-> u64),
+        );
+        ctr_read.store(true, .release);
+    }
+    return ctr_el0;
+}
+
+/// Makes code h9 wrote through its own mapping of guest memory visible
+/// to the guest's instruction fetches, as Linux's __clear_cache does: the
+/// stub maps the same pages, and the host kernel syncs the caches only
+/// when a page is first mapped executable there. Nothing to do on CPUs
+/// whose caches are coherent for it (CTR_EL0's DIC and IDC, as on
+/// Neoverse cores).
+fn syncCode(mem: []const u8) void {
+    if (!is_arm or mem.len == 0) return;
+    const c = ctr();
+    const start = @intFromPtr(mem.ptr);
+    const end = start + mem.len;
+    if (c & (1 << 28) == 0) {
+        const line = @as(usize, 4) << @intCast((c >> 16) & 0xf);
+        var a = start & ~(line - 1);
+        while (a < end) : (a += line) asm volatile ("dc cvau, %[a]"
+            :
+            : [a] "r" (a),
+            : .{ .memory = true });
+    }
+    asm volatile ("dsb ish" ::: .{ .memory = true });
+    if (c & (1 << 29) == 0) {
+        const line = @as(usize, 4) << @intCast(c & 0xf);
+        var a = start & ~(line - 1);
+        while (a < end) : (a += line) asm volatile ("ic ivau, %[a]"
+            :
+            : [a] "r" (a),
+            : .{ .memory = true });
+        asm volatile ("dsb ish" ::: .{ .memory = true });
+    }
+    asm volatile ("isb" ::: .{ .memory = true });
 }

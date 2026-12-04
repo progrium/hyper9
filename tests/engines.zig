@@ -178,19 +178,54 @@ test "a guest syscall with any value in AX traps to h9 [native-backend]" {
     });
 }
 
+/// The sud engine's guests: the host's own architecture.
+const sud_arch: engine.Arch = if (builtin.cpu.arch == .aarch64) .arm64 else .amd64;
+
+/// A guest that makes syscalls in a loop: `1: syscall; jmp 1b`, or
+/// `1: svc #0; b 1b` on arm64.
+const sud_loop = if (builtin.cpu.arch == .aarch64)
+    std.mem.toBytes([2]u32{ 0xd4000001, 0x17ffffff })
+else
+    [_]u8{ 0x0f, 0x05, 0xeb, 0xfc };
+
+/// Registers to start a sud guest at `pc`.
+fn sudUreg(pc: u64) engine.Ureg {
+    return if (builtin.cpu.arch == .aarch64) .{ .arm64 = .{ .pc = pc } } else .{ .amd64 = .{ .pc = pc, .flags = 0x202 } };
+}
+
+/// arm64's escape: finds an SVC in the stub's code and jumps to it with
+/// openat(AT_FDCWD, path, O_WRONLY|O_CREAT, 0644) set up, path after it.
+const escape_a64 = std.mem.toBytes([15]u32{
+    0xd2a00029, // movz x9, #0x1, lsl #16       the text, past a 64 KiB gap
+    0xf2cc0009, // movk x9, #0x6000, lsl #32
+    0x5280002b, // movz w11, #1
+    0x72ba800b, // movk w11, #0xd400, lsl #16      svc #0
+    0xb940012a, // 1: ldr w10, [x9]
+    0x6b0b015f, // cmp w10, w11
+    0x54000060, // b.eq 2f
+    0x91001129, // add x9, x9, #4
+    0x17fffffc, // b 1b
+    0x100000c1, // 2: adr x1, path
+    0x92800c60, // movn x0, #99                   AT_FDCWD
+    0xd2800822, // movz x2, #0x41                 O_WRONLY|O_CREAT
+    0xd2803483, // movz x3, #0644
+    0xd2800708, // movz x8, #56                   openat
+    0xd61f0120, // br x9
+});
+
 test "a guest that jumps into the stub can't open a host file [native-backend]" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var b = engine.create(gpa, io, .sud, .{ .arch = .amd64 }) catch |e| switch (e) {
+    var b = engine.create(gpa, io, .sud, .{ .arch = sud_arch }) catch |e| switch (e) {
         error.HypervisorUnavailable, error.EngineNotBuilt, error.WrongArch => return error.SkipZigTest,
         else => return e,
     };
     defer b.destroy();
-    // Finds a SYSCALL in the stub's code (linked at 0x600000000000,
-    // engine/sud_abi.zig) and jumps to it to create `path`. The stub's
-    // seccomp filter must kill it there.
-    const code = [_]u8{
+    // Finds a SYSCALL (an SVC on arm64) in the stub's code (linked at
+    // 0x600000000000, engine/sud_abi.zig) and jumps to it to create
+    // `path`. The stub's seccomp filter must kill it there.
+    const code = if (builtin.cpu.arch == .aarch64) escape_a64 else [_]u8{
         0x48, 0xbf, 0x00, 0x10, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, // movabsq $0x600000001000, %rdi
         0x66, 0x81, 0x3f, 0x0f, 0x05, // 1: cmpw  $0x050f, (%rdi)
         0x74, 0x05, // je    2f
@@ -204,7 +239,7 @@ test "a guest that jumps into the stub can't open a host file [native-backend]" 
         0xb8, 0x01, 0x01, 0x00, 0x00, // movl  $257, %eax         openat
         0x41, 0xff, 0xe3, // jmp   *%r11
     };
-    comptime std.debug.assert(code.len == 58);
+    comptime std.debug.assert(code.len == 58 or code.len == 60);
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/tmp/h9-native-escape-{d}", .{std.os.linux.getpid()});
     const page = try b.allocPages(1);
@@ -219,7 +254,7 @@ test "a guest that jumps into the stub can't open a host file [native-backend]" 
     var v = try b.createVcpu();
     defer v.destroy();
     try v.setAddressSpace(as);
-    const u: engine.Ureg = .{ .amd64 = .{ .pc = 0x200000, .flags = 0x202 } };
+    const u = sudUreg(0x200000);
     v.setUreg(&u);
     try std.testing.expectError(error.HypervisorFailed, v.run());
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, path, .{}));
@@ -230,15 +265,12 @@ test "a stub killed from outside is noticed with no run waiting on it [native-ba
     const linux = std.os.linux;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var b = engine.create(gpa, io, .sud, .{ .arch = .amd64 }) catch |e| switch (e) {
+    var b = engine.create(gpa, io, .sud, .{ .arch = sud_arch }) catch |e| switch (e) {
         error.HypervisorUnavailable, error.EngineNotBuilt, error.WrongArch => return error.SkipZigTest,
         else => return e,
     };
     defer b.destroy();
-    const code = [_]u8{
-        0x0f, 0x05, // 1: syscall
-        0xeb, 0xfc, // jmp   1b
-    };
+    const code = sud_loop;
     const page = try b.allocPages(1);
     defer b.freePages(page);
     @memcpy(page[0..code.len], &code);
@@ -261,7 +293,7 @@ test "a stub killed from outside is noticed with no run waiting on it [native-ba
     var v = try b.createVcpu();
     defer v.destroy();
     try v.setAddressSpace(as);
-    const u: engine.Ureg = .{ .amd64 = .{ .pc = 0x200000, .flags = 0x202 } };
+    const u = sudUreg(0x200000);
     v.setUreg(&u);
     // The stub starts on the first run; then nothing waits on it.
     try std.testing.expect(try v.run() == .syscall);
@@ -284,15 +316,12 @@ test "a vfork child's stub thread goes to the next child [native-backend]" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var b = engine.create(gpa, io, .sud, .{ .arch = .amd64 }) catch |e| switch (e) {
+    var b = engine.create(gpa, io, .sud, .{ .arch = sud_arch }) catch |e| switch (e) {
         error.HypervisorUnavailable, error.EngineNotBuilt, error.WrongArch => return error.SkipZigTest,
         else => return e,
     };
     defer b.destroy();
-    const code = [_]u8{
-        0x0f, 0x05, // 1: syscall
-        0xeb, 0xfc, // jmp   1b
-    };
+    const code = sud_loop;
     const page = try b.allocPages(1);
     defer b.freePages(page);
     @memcpy(page[0..code.len], &code);
@@ -300,7 +329,7 @@ test "a vfork child's stub thread goes to the next child [native-backend]" {
     defer as.destroy();
     try as.map(0x200000, page, .{ .exec = true });
     defer as.unmap(0x200000);
-    const u: engine.Ureg = .{ .amd64 = .{ .pc = 0x200000, .flags = 0x202 } };
+    const u = sudUreg(0x200000);
     var parent = try b.createVcpu();
     defer parent.destroy();
     try parent.setAddressSpace(as);
@@ -373,16 +402,13 @@ test "a stopped stub's threads leave the spin budget [native-backend]" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var b = engine.create(gpa, io, .sud, .{ .arch = .amd64 }) catch |e| switch (e) {
+    var b = engine.create(gpa, io, .sud, .{ .arch = sud_arch }) catch |e| switch (e) {
         error.HypervisorUnavailable, error.EngineNotBuilt, error.WrongArch => return error.SkipZigTest,
         else => return e,
     };
     defer b.destroy();
     const before = engine.sudSpinBusy().?;
-    const code = [_]u8{
-        0x0f, 0x05, // 1: syscall
-        0xeb, 0xfc, // jmp   1b
-    };
+    const code = sud_loop;
     const page = try b.allocPages(1);
     defer b.freePages(page);
     @memcpy(page[0..code.len], &code);
@@ -393,7 +419,7 @@ test "a stopped stub's threads leave the spin budget [native-backend]" {
         try as.map(0x200000, page, .{ .exec = true });
         var v = try b.createVcpu();
         try v.setAddressSpace(as);
-        const u: engine.Ureg = .{ .amd64 = .{ .pc = 0x200000, .flags = 0x202 } };
+        const u = sudUreg(0x200000);
         v.setUreg(&u);
         for (0..3) |_| try std.testing.expect(try v.run() == .syscall);
         v.destroy();
