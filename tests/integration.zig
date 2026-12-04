@@ -7057,10 +7057,8 @@ fn skipNoNine(le: *const LinuxEnv) error{SkipZigTest} {
     return skip("no 9front root with {s} programs (H9_TEST_ROOT, zig build mkroot -- --arch {s})", .{ le.arch, le.arch });
 }
 
-/// Runs `h9 --dir <alpine>:#L [--dir <9front>] --cwd <fixtures> args...` on
-/// each engine, checking they agree, as `run` does.
 /// The comma-separated `engines` without `drop`, in `buf`.
-fn withoutEngine(engines: []const u8, drop: []const u8, buf: []u8) []const u8 {
+fn enginesWithout(engines: []const u8, drop: []const u8, buf: []u8) []const u8 {
     var n: usize = 0;
     var it = std.mem.tokenizeScalar(u8, engines, ',');
     while (it.next()) |e| {
@@ -7075,6 +7073,8 @@ fn withoutEngine(engines: []const u8, drop: []const u8, buf: []u8) []const u8 {
     return buf[0..n];
 }
 
+/// Runs `h9 --dir <alpine>:#L [--dir <9front>] --cwd <fixtures> args...` on
+/// each engine, checking they agree, as `run` does.
 fn runLinux(le: *const LinuxEnv, with_nine: bool, args: []const []const u8) !Result {
     return runLinuxEnv(le, with_nine, args, null);
 }
@@ -7419,7 +7419,7 @@ test "an instruction the CPU doesn't have is SIGILL for a Linux program, not SIG
     // its first use on a CPU that has it, as it would for any program.
     var buf: [128]u8 = undefined;
     var hv = le;
-    hv.engines = withoutEngine(le.engines, "sud", &buf);
+    hv.engines = enginesWithout(le.engines, "sud", &buf);
     if (hv.engines.len == 0) return;
     const sve = try runLinux(&hv, false, &.{ "/mnt/term/cwd/die", "sve" });
     defer sve.deinit();
