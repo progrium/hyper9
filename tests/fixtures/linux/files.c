@@ -867,6 +867,61 @@ static void sigtrap(void) {
 	printf("ok sigtrap\n");
 }
 
+/* On arm64, an exclusive load at an address its size doesn't divide
+ * takes an alignment fault: SIGBUS with BUS_ADRALN and the address in
+ * si_addr, as on Linux, and a handler that steps past the instruction
+ * goes on. Without a handler it kills with SIGBUS. FEX-Emu relies on
+ * this for x86's unaligned locked accesses. */
+#if defined(__aarch64__)
+static volatile int bus_sig, bus_code;
+static void *volatile bus_addr;
+static void onbus(int sig, siginfo_t *si, void *ctx) {
+	ucontext_t *uc = ctx;
+	bus_sig = sig;
+	bus_code = si->si_code;
+	bus_addr = si->si_addr;
+	uc->uc_mcontext.pc += 4;
+}
+
+static void ldaxr(void *a) {
+	unsigned long v;
+	__asm__ volatile("ldaxr %0, [%1]\n\tclrex" : "=&r"(v) : "r"(a) : "memory");
+	(void)v;
+}
+#endif
+
+static void unaligned(void) {
+#if defined(__aarch64__)
+	static _Alignas(16) unsigned char buf[64];
+	/* Eight bytes from 15 cross the 16-byte line at 16. */
+	void *a = buf + 15;
+	struct sigaction sa = {0};
+	sa.sa_sigaction = onbus;
+	sa.sa_flags = SA_SIGINFO;
+	CHECK("unaligned", sigaction(SIGBUS, &sa, 0) == 0);
+	for (int i = 0; i < 2; i++) {
+		bus_sig = bus_code = 0;
+		bus_addr = 0;
+		ldaxr(a);
+		CHECK("unaligned", bus_sig == SIGBUS && bus_code == BUS_ADRALN && bus_addr == a);
+	}
+	/* An aligned one is no fault. */
+	bus_sig = 0;
+	ldaxr(buf + 16);
+	CHECK("unaligned", bus_sig == 0);
+	pid_t c = fork();
+	if (c == 0) {
+		signal(SIGBUS, SIG_DFL);
+		ldaxr(a);
+		_exit(0);
+	}
+	int st;
+	CHECK("unaligned", waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGBUS);
+	signal(SIGBUS, SIG_DFL);
+#endif
+	printf("ok unaligned\n");
+}
+
 static void cpuid_avx(void) {
 #if defined(__x86_64__)
 	unsigned a, b, c, d, max;
@@ -1564,6 +1619,7 @@ int main(int argc, char **argv) {
 		if (all || !strcmp(n, "madv_free")) madv_free();
 		if (all || !strcmp(n, "madv_release")) madv_release();
 		if (all || !strcmp(n, "id_regs")) id_regs();
+		if (all || !strcmp(n, "unaligned")) unaligned();
 		if (all || !strcmp(n, "hwcaps")) hwcaps();
 		if (all || !strcmp(n, "sysv_shm")) sysv_shm();
 		if (all || !strcmp(n, "map_exit")) map_exit();

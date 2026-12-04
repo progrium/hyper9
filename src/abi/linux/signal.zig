@@ -246,6 +246,23 @@ pub fn a64Exception(esr: u64) ?Exception {
     };
 }
 
+/// The signal Linux sends for an arm64 data abort from EL0 that no page
+/// can fix, by the syndrome's fault status code (arch/arm64/mm/fault.c):
+/// an alignment fault (DFSC 0x21) is SIGBUS with BUS_ADRALN, from
+/// do_alignment_fault. The CPU takes one for an exclusive (LDXR, LDAXR,
+/// STXR) at an address its size doesn't divide, and, with LSE2, for an
+/// atomic or an acquire or release that crosses 16 bytes, on a page that
+/// is there and allows the access, so it isn't a fault to retry with the
+/// page brought in. FEX-Emu builds x86's locked and ordered accesses from
+/// these, and handles the SIGBUS for an unaligned one by rewriting the
+/// access; a SIGSEGV, which it takes for a write to code it translated,
+/// had it unprotect the page and retry the access forever.
+pub fn a64DataAbort(esr: u64) ?Exception {
+    const ec: u6 = @truncate(esr >> 26);
+    if (ec != 0x24 and ec != 0x25) return null; // data abort, from EL0 or EL1
+    return if (esr & 0x3f == 0x21) .{ .signo = SIGBUS, .code = BUS_ADRALN } else null;
+}
+
 /// The note a signal is posted as: the known notes for the signals that
 /// have one, so a 9front process reads them as it always has, and
 /// `linux: signal N` otherwise.
@@ -711,6 +728,14 @@ test "arm64 exceptions map to Linux's signals" {
     try std.testing.expectEqual(SIGBUS, a64Exception(0x8a000000).?.signo); // PC alignment
     try std.testing.expect(a64Exception(0x82000007) == null); // instruction abort
     try std.testing.expect(a64Exception(0x56000000) == null); // SVC
+}
+
+test "an arm64 alignment fault is SIGBUS, and other data aborts are page faults" {
+    try std.testing.expectEqual(SIGBUS, a64DataAbort(0x92000061).?.signo); // write, alignment
+    try std.testing.expectEqual(BUS_ADRALN, a64DataAbort(0x92000021).?.code); // read, alignment
+    try std.testing.expect(a64DataAbort(0x92000047) == null); // write, translation fault
+    try std.testing.expect(a64DataAbort(0x9200004f) == null); // write, permission fault
+    try std.testing.expect(a64DataAbort(0x86000021) == null); // instruction abort
 }
 
 test "note signals" {

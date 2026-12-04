@@ -1111,6 +1111,7 @@ fn serve(p: *Process, s: Sys, c: Call, u: *const engine.Ureg) Err!Outcome {
     switch (s) {
         // Files.
         .openat => return ret(try openAt(p, c.int(0), c.a[1], c.uint(2), c.uint(3))),
+        .openat2 => return ret(try openAt2(p, c.int(0), c.a[1], c.a[2], c.a[3])),
         .open => return ret(try openAt(p, AT_FDCWD, c.a[0], c.uint(1), c.uint(2))),
         .creat => return ret(try openAt(p, AT_FDCWD, c.a[0], O_CREAT | 1 | O_TRUNC, c.uint(1))),
         .close => {
@@ -2085,7 +2086,180 @@ fn copyFlags(p: *Process, from: i32, to: i32) void {
 }
 
 fn openAt(p: *Process, dirfd: i32, path_va: u64, flags: u32, mode: u32) Err!i64 {
-    var path: [:0]const u8 = try pathArg(p, path_va, &p.name_buf);
+    return openAtPath(p, dirfd, try pathArg(p, path_va, &p.name_buf), flags, mode);
+}
+
+/// openat2(2): `struct open_how` {flags, mode, resolve}, read as Linux's
+/// copy_struct_from_user does (smaller than the first version is EINVAL,
+/// and a larger one's extra bytes must be zero, or it's E2BIG). With no
+/// resolve flags it's openat. RESOLVE_IN_ROOT, RESOLVE_BENEATH, and
+/// RESOLVE_NO_SYMLINKS are served by `resolveAt`, which walks the path a
+/// name at a time and opens what's left, a path with no links in it,
+/// relative to dirfd: the kernel's own walk follows links from the
+/// process's root and stops `..` only at a chroot's, and can't refuse a
+/// link or an escape. FEX-Emu opens its x86 guest's files in the
+/// guest's root this way, so that root's absolute links stay inside it.
+fn openAt2(p: *Process, dirfd: i32, path_va: u64, how_va: u64, size: u64) Err!i64 {
+    const ver0 = 24;
+    if (size < ver0) return -E.INVAL;
+    if (size > page) return -E.@"2BIG";
+    var how: [ver0]u8 = undefined;
+    try p.readMem(how_va, &how);
+    if (size > ver0) {
+        var rest: [64]u8 = undefined;
+        var off: u64 = ver0;
+        while (off < size) {
+            const n: usize = @intCast(@min(size - off, rest.len));
+            try p.readMem(how_va + off, rest[0..n]);
+            if (std.mem.indexOfNone(u8, rest[0..n], &.{0}) != null) return -E.@"2BIG";
+            off += n;
+        }
+    }
+    const flags = std.mem.readInt(u64, how[0..8], .little);
+    const mode = std.mem.readInt(u64, how[8..16], .little);
+    const resolve = std.mem.readInt(u64, how[16..24], .little);
+    if (flags >> 32 != 0 or resolve & ~resolve_known != 0) return -E.INVAL;
+    // A mode only with O_CREAT or O_TMPFILE, and only permission bits.
+    if (mode & ~@as(u64, 0o7777) != 0) return -E.INVAL;
+    if (mode != 0 and flags & (O_CREAT | O_TMPFILE_BIT) == 0) return -E.INVAL;
+    if (resolve & RESOLVE_BENEATH != 0 and resolve & RESOLVE_IN_ROOT != 0) return -E.INVAL;
+    // Lookups served from the dentry cache alone: h9 has none, so the
+    // caller retries without, as Linux tells it to when the cache misses.
+    if (resolve & RESOLVE_CACHED != 0) return -E.AGAIN;
+    // Whether a walk crosses a mount isn't something the namespace
+    // tells a name at a time.
+    if (resolve & RESOLVE_NO_XDEV != 0) return -E.INVAL;
+    const raw = try p.string(path_va, &p.name_buf);
+    if (raw.len == 0) return -E.NOENT;
+    // /proc/self/fd/N, exe, cwd, and root are Linux's magic links, which
+    // h9 serves here rather than as links: refused by name. Under
+    // RESOLVE_IN_ROOT an absolute path names the root's own /proc.
+    if (resolve & (RESOLVE_NO_MAGICLINKS | RESOLVE_BENEATH) != 0 and resolve & RESOLVE_IN_ROOT == 0 and magicLink(p, raw)) return -E.LOOP;
+    if (resolve & (RESOLVE_IN_ROOT | RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) == 0)
+        return openAtPath(p, dirfd, try pathArg(p, path_va, &p.name_buf), @truncate(flags), @truncate(mode));
+    var out: [4096 + 1]u8 = undefined;
+    var e: i64 = 0;
+    const rel = try resolveAt(p, dirfd, raw, resolve, flags & oNofollow(p.arch) != 0, &out, &e) orelse return e;
+    return openAtPath(p, dirfd, rel, @truncate(flags), @truncate(mode));
+}
+
+const RESOLVE_NO_XDEV = 0x01;
+const RESOLVE_NO_MAGICLINKS = 0x02;
+const RESOLVE_NO_SYMLINKS = 0x04;
+const RESOLVE_BENEATH = 0x08;
+const RESOLVE_IN_ROOT = 0x10;
+const RESOLVE_CACHED = 0x20;
+const resolve_known: u64 = 0x3f;
+/// O_TMPFILE without O_DIRECTORY, which is the same on every arch.
+const O_TMPFILE_BIT: u64 = 0o20000000;
+
+/// Whether path goes through one of the calling process's /proc magic
+/// links: /proc/self/fd/N, exe, cwd, or root, by any of its names.
+fn magicLink(p: *Process, path: []const u8) bool {
+    const r = procSelf(p, path) orelse return false;
+    const first = r[0 .. std.mem.indexOfScalar(u8, r, '/') orelse r.len];
+    if (std.mem.eql(u8, first, "exe") or std.mem.eql(u8, first, "cwd") or std.mem.eql(u8, first, "root")) return true;
+    return std.mem.eql(u8, first, "fd") and r.len > "fd/".len;
+}
+
+/// path resolved against dirfd for openat2's RESOLVE_ flags, a name at a
+/// time, into `out`: each name is checked for a link with the kernel's
+/// readlink, and a link's target replaces it. `..` pops a name, and
+/// never goes above dirfd: with RESOLVE_IN_ROOT it stays there, as at a
+/// chroot's root, and with RESOLVE_BENEATH it's EXDEV, as are an absolute
+/// path and an absolute link. An absolute link under RESOLVE_IN_ROOT
+/// starts again from dirfd. RESOLVE_NO_SYMLINKS makes any link ELOOP, and
+/// more than 40 links is ELOOP, as on Linux. A last name that's a link is
+/// left for the open when `nofollow` (O_NOFOLLOW), which is then ELOOP.
+/// The result names no links, so the kernel's walk from dirfd follows
+/// none; it's "." for dirfd itself. Null, with the errno in `e`, for a
+/// path the flags refuse.
+fn resolveAt(p: *Process, dirfd: i32, path: []const u8, resolve: u64, nofollow: bool, out: *[4096 + 1]u8, e: *i64) Err!?[:0]const u8 {
+    const beneath = resolve & RESOLVE_BENEATH != 0;
+    if (beneath and path[0] == '/') {
+        e.* = -E.XDEV;
+        return null;
+    }
+    // What's left to walk, which a link's target goes in front of.
+    var pend_buf: [4096]u8 = undefined;
+    @memcpy(pend_buf[0..path.len], path);
+    var pend: []u8 = pend_buf[0..path.len];
+    var len: usize = 0;
+    var links: usize = 0;
+    while (pend.len > 0) {
+        const slash = std.mem.indexOfScalar(u8, pend, '/');
+        const name = if (slash) |i| pend[0..i] else pend;
+        const rest = if (slash) |i| pend[i + 1 ..] else pend[pend.len..];
+        if (name.len == 0 or std.mem.eql(u8, name, ".")) {
+            pend = rest;
+            continue;
+        }
+        if (std.mem.eql(u8, name, "..")) {
+            if (len == 0) {
+                if (beneath) {
+                    e.* = -E.XDEV;
+                    return null;
+                }
+            } else len = std.mem.lastIndexOfScalar(u8, out[0..len], '/') orelse 0;
+            pend = rest;
+            continue;
+        }
+        const prev = len;
+        if (len > 0) {
+            out[len] = '/';
+            len += 1;
+        }
+        if (len + name.len >= out.len) return error.NameTooLong;
+        @memcpy(out[len..][0..name.len], name);
+        len += name.len;
+        out[len] = 0;
+        const last = std.mem.indexOfNone(u8, rest, "/") == null;
+        if (last and nofollow) {
+            pend = rest;
+            continue;
+        }
+        const cur: [:0]const u8 = out[0..len :0];
+        const target = at(dirfd, cur, []u8, kern.readlink, .{ cur, &p.name2_buf }) catch {
+            pend = rest;
+            continue;
+        };
+        if (resolve & RESOLVE_NO_SYMLINKS != 0) {
+            e.* = -E.LOOP;
+            return null;
+        }
+        links += 1;
+        if (links > 40) {
+            e.* = -E.LOOP;
+            return null;
+        }
+        if (target.len > 0 and target[0] == '/') {
+            if (beneath) {
+                e.* = -E.XDEV;
+                return null;
+            }
+            len = 0;
+        } else len = prev;
+        // pend becomes target/rest: rest moves to its place in pend_buf
+        // (it's in pend_buf itself), then the target goes in front.
+        const n = target.len + 1 + rest.len;
+        if (n > pend_buf.len) return error.NameTooLong;
+        const from = @intFromPtr(rest.ptr) - @intFromPtr(&pend_buf);
+        const to = target.len + 1;
+        if (to > from) std.mem.copyBackwards(u8, pend_buf[to..n], rest) else std.mem.copyForwards(u8, pend_buf[to..n], rest);
+        @memcpy(pend_buf[0..target.len], target);
+        pend_buf[target.len] = '/';
+        pend = pend_buf[0..n];
+    }
+    if (len == 0) {
+        out[0] = '.';
+        len = 1;
+    }
+    out[len] = 0;
+    return out[0..len :0];
+}
+
+fn openAtPath(p: *Process, dirfd: i32, path_in: [:0]const u8, flags: u32, mode: u32) Err!i64 {
+    var path: [:0]const u8 = path_in;
     if (path.len == 0) return -E.NOENT;
     // /dev/tty is the session's pty when it has one, and the console
     // otherwise (design/epoch-0/linux-pty.md).
@@ -3110,11 +3284,11 @@ fn recordLock(p: *Process, fd: i32, arg: u64, ofd: bool, get: bool, wait: bool, 
         var outb: [32]u8 = buf;
         const out = outb[0..lay.size()];
         if (r) |c| {
-            std.mem.writeInt(u16, out[0..2], @intFromEnum(c.type), .little);
+            std.mem.writeInt(u16, out[0..2], @backingInt(c.type), .little);
             std.mem.writeInt(u16, out[2..4], 0, .little);
             lay.put(out, @intCast(c.start), if (c.end == std.math.maxInt(u64)) 0 else @intCast(c.end - c.start));
             std.mem.writeInt(i32, out[lay.pidOff()..][0..4], c.owner.pid, .little);
-        } else std.mem.writeInt(u16, out[0..2], @intFromEnum(locks.Type.unlock), .little);
+        } else std.mem.writeInt(u16, out[0..2], @backingInt(locks.Type.unlock), .little);
         try p.writeMem(arg, out);
         return 0;
     }
@@ -5481,7 +5655,7 @@ fn readTimespec(p: *Process, va: u64) Err!i64 {
     const s: i64 = if (t32) std.mem.readInt(i32, b[0..4], .little) else std.mem.readInt(i64, b[0..8], .little);
     // A time64 nsec is a long long, of which a 32-bit kernel reads only
     // the low half.
-    const ns: i64 = if (t32 or p.is32()) std.mem.readInt(i32, b[if (t32) 4 else 8 ..][0..4], .little) else std.mem.readInt(i64, b[8..16], .little);
+    const ns: i64 = if (t32 or p.is32()) std.mem.readInt(i32, b[if (t32) 4 else 8..][0..4], .little) else std.mem.readInt(i64, b[8..16], .little);
     if (s < 0 or ns < 0 or ns >= std.time.ns_per_s) return -1;
     return std.math.add(i64, std.math.mul(i64, s, std.time.ns_per_s) catch std.math.maxInt(i64), ns) catch std.math.maxInt(i64);
 }

@@ -7685,6 +7685,30 @@ test "a loop of links is ELOOP [linux-symlinks]" {
     try symlinkFixture(&le, "loop", true);
 }
 
+test "openat2 with RESOLVE_IN_ROOT keeps absolute paths, absolute links, and .. in the directory [linux-symlinks]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try symlinkFixture(&le, "openat2_root", true);
+}
+
+test "openat2 with RESOLVE_BENEATH refuses to leave the directory with EXDEV [linux-symlinks]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try symlinkFixture(&le, "openat2_beneath", true);
+}
+
+test "openat2 with RESOLVE_NO_SYMLINKS is ELOOP for any link in the path [linux-symlinks]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try symlinkFixture(&le, "openat2_nosym", true);
+}
+
+test "openat2 without resolve flags is openat, and checks open_how as Linux does [linux-symlinks]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try symlinkFixture(&le, "openat2_plain", true);
+}
+
 test "exec of a link and a #! interpreter reached through a link run [linux-symlinks]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
@@ -8704,6 +8728,12 @@ test "INT3 or BRK raises SIGTRAP, and the handler returns past it [linux-persona
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
     try netCase(&le, &.{ "/mnt/term/cwd/files", "sigtrap" }, "ok sigtrap\n");
+}
+
+test "an unaligned exclusive load on arm64 is SIGBUS with BUS_ADRALN, which a handler can step past [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/files", "unaligned" }, "ok unaligned\n");
 }
 
 test "an arm64 Linux program can read the ID registers, as HWCAP_CPUID says [linux-personality]" {
