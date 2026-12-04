@@ -556,15 +556,16 @@ pub const Engine = struct {
             else => .{},
         };
     }
-    /// Whether a guest's `rdtsc` reads the host's own time stamp count,
-    /// so h9 reads the same count the guest does (linux/vclock.zig): the
-    /// sud engine's, which runs guest code on the host CPU, and KVM's
-    /// on x86, which zeroes each vCPU's TSC offset. The emulators' count
-    /// instructions.
+    /// Whether a guest's count, `rdtsc` on x86 and `CNTVCT_EL0` on arm64,
+    /// reads the host's own, so h9 reads the same count the guest does
+    /// (linux/vclock.zig): the sud engine's, which runs guest code on the
+    /// host CPU, and KVM's, which zeroes each vCPU's TSC offset on x86 and
+    /// the VM's counter offset on arm64. The emulators' counts are their
+    /// own, and HVF's vCPUs count from their own offset.
     pub fn hostTsc(b: Engine) bool {
         return switch (b.impl) {
             .sud => have_sud,
-            .kvm => |p| if (comptime have_kvm and builtin.cpu.arch == .x86_64) p.host_tsc else false,
+            .kvm => |p| if (comptime have_kvm) p.host_tsc else false,
             else => false,
         };
     }

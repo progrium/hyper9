@@ -29,7 +29,7 @@ const ET_EXEC = 2;
 const ET_DYN = 3;
 const EM_386 = 3;
 const EM_X86_64 = 62;
-const EM_AARCH64 = 183;
+pub const EM_AARCH64 = 183;
 
 pub const Ehdr = extern struct {
     ident: [16]u8,
@@ -461,10 +461,12 @@ pub fn buildStack(m: *mm.Mm, argv: []const []const u8, envp: []const []const u8,
     return base + sp_off;
 }
 
-/// The arm64 vDSO image: one page holding a minimal ELF shared object
-/// whose only symbol is `__kernel_rt_sigreturn`, the return address of
-/// signal handlers installed without SA_RESTORER. It exports no clock, so
-/// libc and Go make real syscalls for time.
+/// The arm64 vDSO image on an engine without the vDSO's clock (the
+/// emulator): one page holding a minimal ELF shared object whose only
+/// symbol is `__kernel_rt_sigreturn`, the return address of signal
+/// handlers installed without SA_RESTORER. It exports no clock, so libc
+/// and Go make real syscalls for time. vclock.imageArm64 is the one with
+/// the clock.
 pub const vdso_sigreturn_off = 0x300;
 
 pub fn vdsoImage() [page]u8 {

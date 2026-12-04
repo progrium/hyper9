@@ -964,6 +964,41 @@ static void va_bits(void) {
 	printf("ok va_bits\n");
 }
 
+/* The vDSO's clock, where the engine gives one (linux/vclock.zig),
+ * agrees with the syscall's: libc's clock_gettime and gettimeofday
+ * (musl's take the vDSO's when it has them) read the same clocks as
+ * SYS_clock_gettime, within a millisecond, and never go back. The
+ * [linux-personality] case counts the syscalls this makes. */
+#ifndef SYS_clock_gettime
+#define SYS_clock_gettime SYS_clock_gettime64 /* i386, with musl's 64-bit time_t */
+#endif
+
+static long long tsns(const struct timespec *t) {
+	return t->tv_sec * 1000000000LL + t->tv_nsec;
+}
+
+static void vdso_clock(void) {
+	struct timespec a, b, c, prev = {0, 0};
+	for (int i = 0; i < 100000; i++) {
+		CHECK("vdso_clock", clock_gettime(CLOCK_MONOTONIC, &a) == 0);
+		CHECK("vdso_clock", tsns(&a) >= tsns(&prev));
+		prev = a;
+	}
+	const clockid_t ids[] = {CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_BOOTTIME};
+	for (int i = 0; i < 30; i++) {
+		clockid_t id = ids[i % 3];
+		CHECK("vdso_clock", clock_gettime(id, &a) == 0);
+		CHECK("vdso_clock", syscall(SYS_clock_gettime, id, &b) == 0);
+		CHECK("vdso_clock", clock_gettime(id, &c) == 0);
+		CHECK("vdso_clock", tsns(&a) <= tsns(&b) + 1000000 && tsns(&b) <= tsns(&c) + 1000000);
+	}
+	struct timeval tv;
+	CHECK("vdso_clock", gettimeofday(&tv, 0) == 0 && syscall(SYS_clock_gettime, CLOCK_REALTIME, &b) == 0);
+	long long d = tv.tv_sec * 1000000000LL + tv.tv_usec * 1000LL - tsns(&b);
+	CHECK("vdso_clock", d < 1000000 && d > -1000000);
+	printf("ok vdso_clock\n");
+}
+
 static void cpuid_avx(void) {
 #if defined(__x86_64__)
 	unsigned a, b, c, d, max;
@@ -1663,6 +1698,7 @@ int main(int argc, char **argv) {
 		if (all || !strcmp(n, "id_regs")) id_regs();
 		if (all || !strcmp(n, "unaligned")) unaligned();
 		if (all || !strcmp(n, "va_bits")) va_bits();
+		if (all || !strcmp(n, "vdso_clock")) vdso_clock();
 		if (all || !strcmp(n, "hwcaps")) hwcaps();
 		if (all || !strcmp(n, "sysv_shm")) sysv_shm();
 		if (all || !strcmp(n, "map_exit")) map_exit();

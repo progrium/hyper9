@@ -59,21 +59,21 @@ pub fn build(gpa: std.mem.Allocator, eng: engine.Engine, a: Args) Error!Program 
     errdefer m.put();
     // The stack: 8 MiB below the top, growing down within it.
     try m.insert(.{ .start = mm.layout(m).stack_top - mm.layout(m).stack_size, .end = mm.layout(m).stack_top, .prot = .rw, .kind = .stack });
-    // The vDSO: on arm64, it holds __kernel_rt_sigreturn; on amd64, the
-    // clock (vclock.zig), after its clock page, where the engine can
-    // give it one.
+    // The vDSO: the clock (vclock.zig), after its clock page, where the
+    // engine can give it one, and on arm64 __kernel_rt_sigreturn, with
+    // the clock or without it.
     var vdso: u64 = 0;
-    if (a.arch == .arm64) {
-        vdso = mm.findFree(m, engine.page_size) orelse return error.NoSpace;
-        try m.insert(.{ .start = vdso, .end = vdso + engine.page_size, .prot = .{ .read = true, .exec = true }, .kind = .vdso });
-        const img = elf.vdsoImage();
-        try m.hostWrite(vdso, &img);
-    } else if (a.arch == .amd64 and vclock.supported(eng)) {
+    if (a.arch != .i386 and vclock.supported(eng)) {
         const vvar = mm.findFree(m, 2 * engine.page_size) orelse return error.NoSpace;
         try m.insertFile(.{ .start = vvar, .end = vvar + engine.page_size, .prot = .{ .read = true }, .kind = .file, .shared = true, .name = .init("[vvar]") }, eng, vclock.pagesFor);
         vdso = vvar + engine.page_size;
         try m.insert(.{ .start = vdso, .end = vdso + engine.page_size, .prot = .{ .read = true, .exec = true }, .kind = .vdso });
-        const img = vclock.image();
+        const img = if (a.arch == .arm64) vclock.imageArm64() else vclock.image();
+        try m.hostWrite(vdso, &img);
+    } else if (a.arch == .arm64) {
+        vdso = mm.findFree(m, engine.page_size) orelse return error.NoSpace;
+        try m.insert(.{ .start = vdso, .end = vdso + engine.page_size, .prot = .{ .read = true, .exec = true }, .kind = .vdso });
+        const img = elf.vdsoImage();
         try m.hostWrite(vdso, &img);
     }
     const base: ?u64 = if (a.exe.ehdr.type == 3) mm.layout(m).pie_base else null;
