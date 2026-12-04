@@ -3882,7 +3882,7 @@ pub const Machine = struct {
             try vcpu.getExtra(&p.extra);
             const v: i64 = switch (r.di) {
                 ARCH_SET_FS => blk: {
-                    if (r.si >= lmm.user_top) break :blk -attr.E.PERM;
+                    if (r.si >= lmm.Layout.of(.amd64).user_top) break :blk -attr.E.PERM;
                     p.extra.amd64.tls = r.si;
                     vcpu.setExtra(&p.extra);
                     break :blk 0;
@@ -3890,7 +3890,7 @@ pub const Machine = struct {
                 ARCH_GET_FS => if (l.writeU64(r.si, p.extra.amd64.tls)) 0 else |_| -attr.E.FAULT,
                 // GS base: 64-bit Wine keeps the Windows TEB there.
                 ARCH_SET_GS => blk: {
-                    if (r.si >= lmm.user_top) break :blk -attr.E.PERM;
+                    if (r.si >= lmm.Layout.of(.amd64).user_top) break :blk -attr.E.PERM;
                     p.extra.amd64.gs = r.si;
                     vcpu.setExtra(&p.extra);
                     break :blk 0;

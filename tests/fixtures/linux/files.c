@@ -922,6 +922,48 @@ static void unaligned(void) {
 	printf("ok unaligned\n");
 }
 
+/* The user address space is 48 bits on arm64 and 47 on amd64, as
+ * Linux gives them with 4 KiB pages: the stack is near the top, a hint
+ * that fits is taken, and an address past the top can't be mapped.
+ * FEX-Emu probes for 48 bits this way. */
+static void va_bits(void) {
+#if defined(__aarch64__) || defined(__x86_64__)
+#if defined(__aarch64__)
+	const unsigned long top = 1ul << 48;
+#else
+	const unsigned long top = 1ul << 47;
+#endif
+	int local;
+	unsigned long sp = (unsigned long)&local;
+	CHECK("va_bits", sp < top && sp > top / 2);
+	void *a = mmap(0, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK("va_bits", a != MAP_FAILED && (unsigned long)a > top / 2 && (unsigned long)a < top);
+	munmap(a, 1 << 16);
+	void *want = (void *)(top - (1ul << 40));
+	a = mmap(want, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK("va_bits", a == want);
+	*(volatile char *)a = 1;
+	munmap(a, 1 << 16);
+	/* An address just under the top maps (between the stack and mmap's
+	 * base), and the top itself doesn't. */
+	a = mmap((void *)(top - (1ul << 26)), 1 << 12, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	CHECK("va_bits", a == (void *)(top - (1ul << 26)));
+	munmap(a, 1 << 12);
+	errno = 0;
+	a = mmap((void *)top, 1 << 12, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	CHECK("va_bits", a == MAP_FAILED && errno == ENOMEM);
+	/* A reservation of an eighth of the space (16 or 32 TiB), as FEX-Emu
+	 * makes of the top half on arm64: made, used a page of, and unmapped
+	 * at once. */
+	char *r = mmap((void *)(top / 2), top / 8, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+	CHECK("va_bits", r == (char *)(top / 2));
+	CHECK("va_bits", mprotect(r + (1ul << 40), 1 << 12, PROT_READ | PROT_WRITE) == 0);
+	r[(1ul << 40) + 1] = 7;
+	CHECK("va_bits", munmap(r, top / 8) == 0);
+#endif
+	printf("ok va_bits\n");
+}
+
 static void cpuid_avx(void) {
 #if defined(__x86_64__)
 	unsigned a, b, c, d, max;
@@ -1620,6 +1662,7 @@ int main(int argc, char **argv) {
 		if (all || !strcmp(n, "madv_release")) madv_release();
 		if (all || !strcmp(n, "id_regs")) id_regs();
 		if (all || !strcmp(n, "unaligned")) unaligned();
+		if (all || !strcmp(n, "va_bits")) va_bits();
 		if (all || !strcmp(n, "hwcaps")) hwcaps();
 		if (all || !strcmp(n, "sysv_shm")) sysv_shm();
 		if (all || !strcmp(n, "map_exit")) map_exit();

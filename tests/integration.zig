@@ -8736,6 +8736,12 @@ test "an unaligned exclusive load on arm64 is SIGBUS with BUS_ADRALN, which a ha
     try netCase(&le, &.{ "/mnt/term/cwd/files", "unaligned" }, "ok unaligned\n");
 }
 
+test "a Linux program's address space is 48 bits on arm64 and 47 on amd64, with the stack at its top [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/files", "va_bits" }, "ok va_bits\n");
+}
+
 test "an arm64 Linux program can read the ID registers, as HWCAP_CPUID says [linux-personality]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);

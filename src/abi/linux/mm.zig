@@ -35,11 +35,21 @@ pub const Layout = struct {
     /// Where a PIE executable is loaded (Linux's ELF_ET_DYN_BASE).
     pie_base: u64,
 
-    /// 47 bits on arm64 and amd64, as on amd64 Linux, which arm64's 48-bit
-    /// space also holds. i386 gets Linux's 3 GiB, below the emulator's
-    /// descriptor table at the top (design/epoch-0/linux-i386.md), with PIEs at 4 MiB as Linux puts them.
+    /// 48 bits on arm64, as arm64 Linux gives a program with 4 KiB pages
+    /// (TASK_SIZE_64), and 47 on amd64, so the stack and mmap's base are
+    /// where each puts them, at the top of the space. A program may not
+    /// rely on less: FEX-Emu, given only 47 bits on arm64, had no room
+    /// above an x86 guest's 47 to keep its own memory in, and searched a
+    /// page at a time below the top for the guest's stack. i386 gets
+    /// Linux's 3 GiB, below the emulator's descriptor table at the top
+    /// (design/epoch-0/linux-i386.md), with PIEs at 4 MiB as Linux puts
+    /// them.
     pub fn of(arch: engine.Arch) Layout {
-        const top: u64 = if (arch == .i386) 0xC000_0000 else 1 << 47;
+        const top: u64 = switch (arch) {
+            .i386 => 0xC000_0000,
+            .arm64 => 1 << 48,
+            .amd64 => 1 << 47,
+        };
         return .{
             .user_top = top,
             .stack_top = top - page,
@@ -49,8 +59,9 @@ pub const Layout = struct {
     }
 };
 
-/// The 64-bit layout, the largest: what a Linux address may be at most.
-pub const user_top: u64 = Layout.of(.amd64).user_top;
+/// The largest layout's top, arm64's: what a Linux address may be at
+/// most, on any architecture.
+pub const user_top: u64 = Layout.of(.arm64).user_top;
 /// Nothing is mapped below this, so a null pointer always faults.
 pub const min_addr: u64 = 0x10000;
 
@@ -88,6 +99,16 @@ pub fn setBrk(m: *Mm, want: u64) u64 {
     }
     m.brk = want;
     return m.brk;
+}
+
+test "arm64's user space is 48 bits and amd64's 47, with the stack and mmap base at the top" {
+    const a = Layout.of(.arm64);
+    try std.testing.expectEqual(@as(u64, 1 << 48), a.user_top);
+    try std.testing.expect(a.stack_top > 1 << 47 and a.mmap_base > 1 << 47);
+    const x = Layout.of(.amd64);
+    try std.testing.expectEqual(@as(u64, 1 << 47), x.user_top);
+    try std.testing.expect(x.stack_top < 1 << 47);
+    try std.testing.expect(user_top >= x.user_top and user_top >= a.user_top);
 }
 
 test "protFromLinux" {
