@@ -343,12 +343,34 @@ fn rdtsc() u64 {
 }
 
 /// The generic timer's virtual count, as a guest on an engine with
-/// hostTsc reads it: KVM's counter offset is zero (kvm.zig).
+/// hostTsc reads it. On Linux that's the host's own CNTVCT_EL0, since
+/// KVM's counter offset is zero (kvm.zig). On macOS it's
+/// mach_absolute_time, which HVF's guests count from less their vtimer
+/// offset, zero too (hvf.zig).
 fn cntvct() u64 {
+    if (comptime builtin.os.tag.isDarwin()) return std.c.mach_absolute_time();
     return asm volatile ("isb; mrs %[c], cntvct_el0"
         : [c] "=r" (-> u64),
         :
         : .{ .memory = true });
+}
+
+/// About a millisecond of counts, for when the fits are tried: the TSC
+/// runs at a GHz or more, and the generic timer at CNTFRQ_EL0 (24 MHz on
+/// Apple silicon, 1 GHz or more on Neoverse), so a fixed number of
+/// counts was 0.4 s on a Mac before the first fit.
+fn countsPerMs() u64 {
+    if (!is_arm) return 1_000_000;
+    if (comptime builtin.os.tag.isDarwin()) {
+        // mach_absolute_time's ticks: numer / denom ns each.
+        var tb: std.c.mach_timebase_info_data = .{ .numer = 0, .denom = 0 };
+        if (std.c.mach_timebase_info(&tb) != 0 or tb.numer == 0) return 24_000;
+        return @max(1_000_000 * @as(u64, tb.denom) / tb.numer, 1);
+    }
+    const f = asm volatile ("mrs %[f], cntfrq_el0"
+        : [f] "=r" (-> u64),
+    );
+    return @max(f / 1000, 1);
 }
 
 fn rdtscX86() u64 {
@@ -424,12 +446,13 @@ pub fn pagesFor(eng: engine.Engine, _: u64) mm.Error!*mm.Pages {
         try clock_pages.append(gpa, .{ .engine = id, .pages = p });
         vvarOf(p).* = line;
         if (t0 == 0) {
-            // The first sample. Fits are tried from 10^7 counts on, and
-            // every 10^6 after, until first_fit_ns has passed.
+            // The first sample. Fits are tried from about 10 ms of
+            // counts on, and every millisecond after, until
+            // first_fit_ns has passed.
             const first = sample();
             t0 = first.t;
             m0 = first.m;
-            next_fit.store(t0 + 10_000_000, .release);
+            next_fit.store(t0 + 10 * countsPerMs(), .release);
         }
         break :blk p;
     };
@@ -488,7 +511,7 @@ fn fit() void {
     const s = sample();
     const dm = s.m - m0;
     if (dm < first_fit_ns) {
-        next_fit.store(s.t + 1_000_000, .release);
+        next_fit.store(s.t + countsPerMs(), .release);
         return;
     }
     // Counts per ns, over all the time since the first sample.

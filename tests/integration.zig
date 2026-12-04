@@ -8749,8 +8749,8 @@ test "the vDSO's clock agrees with clock_gettime's syscall, and makes none on th
     try s.init();
     defer s.deinit();
     // Each engine on its own, traced: the fixture reads the monotonic
-    // clock 100,000 times, which on an engine with the vDSO's clock (KVM
-    // and sud, not the emulator; abi/linux/vclock.zig) makes syscalls
+    // clock 100,000 times, which on an engine with the vDSO's clock (KVM,
+    // HVF, and sud, not the emulator; abi/linux/vclock.zig) makes syscalls
     // only until h9 first fits the clock page's line, about 20 ms in.
     var engines = std.mem.tokenizeScalar(u8, le.engines, ',');
     while (engines.next()) |engine| {
@@ -8759,7 +8759,7 @@ test "the vDSO's clock agrees with clock_gettime's syscall, and makes none on th
         var tb: [std.Io.Dir.max_path_bytes + 16]u8 = undefined;
         const trace = try std.fmt.bufPrint(&tb, "--trace={s}/trace", .{s.path});
         try netCase(&one, &.{ trace, "/mnt/term/cwd/files", "vdso_clock" }, "ok vdso_clock\n");
-        if (!std.mem.eql(u8, engine, "kvm") and !std.mem.eql(u8, engine, "sud")) continue;
+        if (!std.mem.eql(u8, engine, "kvm") and !std.mem.eql(u8, engine, "sud") and !std.mem.eql(u8, engine, "hvf")) continue;
         if (std.mem.eql(u8, le.arch, "386")) continue;
         const io = std.testing.io;
         const t = try s.tmp.dir.readFileAlloc(io, "trace", gpa, .unlimited);

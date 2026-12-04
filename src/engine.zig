@@ -561,11 +561,13 @@ pub const Engine = struct {
     /// (linux/vclock.zig): the sud engine's, which runs guest code on the
     /// host CPU, and KVM's, which zeroes each vCPU's TSC offset on x86 and
     /// the VM's counter offset on arm64. The emulators' counts are their
-    /// own, and HVF's vCPUs count from their own offset.
+    /// own. HVF's vCPUs count from mach_absolute_time less a vtimer
+    /// offset, which hvf.zig zeroes.
     pub fn hostTsc(b: Engine) bool {
         return switch (b.impl) {
             .sud => have_sud,
             .kvm => |p| if (comptime have_kvm) p.host_tsc else false,
+            .hvf => |p| if (comptime have_hvf) p.host_tsc.load(.acquire) else false,
             else => false,
         };
     }

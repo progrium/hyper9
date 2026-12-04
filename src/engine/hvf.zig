@@ -57,6 +57,7 @@ extern "c" fn hv_vcpu_config_create() ?*anyopaque;
 extern "c" fn hv_vcpu_config_get_feature_reg(config: *anyopaque, reg: u32, value: *u64) hv_return_t;
 extern "c" fn os_release(object: *anyopaque) void;
 extern "c" fn hv_vcpus_exit(vcpus: [*]const u64, count: u32) hv_return_t;
+extern "c" fn hv_vcpu_set_vtimer_offset(vcpu: u64, offset: u64) hv_return_t;
 
 fn check(r: hv_return_t) engine.Error!void {
     return switch (r) {
@@ -75,6 +76,11 @@ pub const Engine = struct {
     next_as_id: std.atomic.Value(u64) = .init(1),
     /// The CPU features Linux programs are told about (engine.Engine.hwcaps).
     hwcaps: engine.arm64_hwcap.Hwcaps = .{},
+    /// Every vCPU's vtimer offset is zero, so a guest's CNTVCT_EL0 reads
+    /// the host's mach_absolute_time (engine.Engine.hostTsc), for the
+    /// vDSO's clock (linux/vclock.zig). HVF otherwise starts each vCPU's
+    /// count near zero. Cleared if a vCPU's offset can't be set.
+    host_tsc: std.atomic.Value(bool) = .init(true),
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, opts: engine.Options) engine.CreateError!*Engine {
         if (opts.arch != .arm64) return error.WrongArch;
@@ -173,6 +179,9 @@ pub const Engine = struct {
         errdefer _ = hv_vcpu_destroy(v.id);
         b.ram.runners.setArg(runner, v.id);
         for (pt.sysregs(b.kernel_root, pt.sharedKva(index))) |r| try check(hv_vcpu_set_sys_reg(v.id, r[0], r[1]));
+        // The guest's count is the host's: the vDSO's clock reads it, and
+        // h9 programs no guest timer of its own that the offset would move.
+        if (hv_vcpu_set_vtimer_offset(v.id, 0) != HV_SUCCESS) b.host_tsc.store(false, .release);
         return v;
     }
 };
