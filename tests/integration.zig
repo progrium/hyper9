@@ -9723,6 +9723,12 @@ fn threadCase(le: *const LinuxEnv, name: []const u8) !void {
     try netCase(le, &.{ "/mnt/term/cwd/threads", name }, try std.fmt.bufPrint(&want_buf, "ok {s}\n", .{name}));
 }
 
+test "membarrier's private expedited barrier needs registering, and then fences every running thread [linux-threads]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try threadCase(&le, "membarrier");
+}
+
 test "pthreads program with 8 threads and a mutex [linux-threads]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);

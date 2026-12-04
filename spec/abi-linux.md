@@ -148,6 +148,8 @@ A thread's exit runs its robust list and clears and wakes its `clear_child_tid`.
 
 Memory calls are serialised per `Mm`, and an unmap or protect that narrows access while other threads share the `Mm` frees its pages only after `AddressSpace.shootdown`; a layout change then leaves the other runs of the chunks it touches mapped as they were, and maps new pages as runs of their own, so no other thread's live page is ever briefly unmapped (on a hypervisor that faulted or failed its syscalls with `EFAULT`).
 
+`membarrier` serves the private expedited barrier, plain and `SYNC_CORE`, and `GET_REGISTRATIONS`, which `QUERY` names: each barrier needs its registration first (`EPERM` without it), kept in the `Mm`, so `execve` drops it, and kicks every vCPU running the `Mm` out of its run (`Mm.barrier`, a shootdown's kick and wait), a full barrier and a context synchronization on each. The global commands and RSEQ's are `EINVAL`.
+
 `/proc/<pid>/status` shows `Tgid` and `Threads`. Not yet: sharing `CLONE_FS`, and shared futexes across `fork` (they key on the `Mm`).
 ### IPC for PostgreSQL
 

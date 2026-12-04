@@ -1564,7 +1564,7 @@ fn serve(p: *Process, s: Sys, c: Call, u: *const engine.Ureg) Err!Outcome {
             if (c.a[1] != 0) try p.writeU32(c.a[1], 0);
             return ret(0);
         },
-        .membarrier => return ret(if (c.int(0) == 0) 0 else -E.INVAL),
+        .membarrier => return ret(membarrier(p, c.uint(0), c.uint(1))),
         .rseq => return ret(-E.NOSYS),
         .set_robust_list => {
             // struct robust_list_head: three longs.
@@ -5817,6 +5817,40 @@ fn capget(p: *Process, hdr: u64, data: u64) Err!i64 {
     }
     try p.writeMem(data, b[0 .. words * 12]);
     return 0;
+}
+
+/// membarrier(2)'s commands for the calling process's threads: the
+/// private expedited barrier, plain and SYNC_CORE, once the process has
+/// registered for it (EPERM before, as on Linux), served by kicking every
+/// vCPU running its memory out of its run (mm.Mm.barrier), which is a
+/// full barrier and a context synchronization on each. The global ones,
+/// which reach every process on the machine, and RSEQ's, aren't served:
+/// QUERY doesn't name them, and they're EINVAL.
+fn membarrier(p: *Process, cmd: u32, flags: u32) i64 {
+    const QUERY = 0;
+    const PRIVATE_EXPEDITED = 1 << 3;
+    const REGISTER_PRIVATE_EXPEDITED = 1 << 4;
+    const PRIVATE_EXPEDITED_SYNC_CORE = 1 << 5;
+    const REGISTER_PRIVATE_EXPEDITED_SYNC_CORE = 1 << 6;
+    const GET_REGISTRATIONS = 1 << 9;
+    const served = PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED | PRIVATE_EXPEDITED_SYNC_CORE | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE | GET_REGISTRATIONS;
+    if (flags != 0) return -E.INVAL;
+    const reg = &p.mm.membarrier;
+    switch (cmd) {
+        QUERY => return served,
+        REGISTER_PRIVATE_EXPEDITED, REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
+            _ = reg.fetchOr(cmd, .acq_rel);
+            return 0;
+        },
+        PRIVATE_EXPEDITED, PRIVATE_EXPEDITED_SYNC_CORE => {
+            // Each command needs its own registration, one bit up.
+            if (reg.load(.acquire) & (cmd << 1) == 0) return -E.PERM;
+            p.mm.barrier();
+            return 0;
+        },
+        GET_REGISTRATIONS => return reg.load(.acquire),
+        else => return -E.INVAL,
+    }
 }
 
 fn prctl(p: *Process, op: i32, arg: u64) Err!i64 {

@@ -697,6 +697,71 @@ static void cwd_threads(void) {
 	printf("ok cwd_threads\n");
 }
 
+/* membarrier's private expedited barrier: QUERY names it, it's EPERM
+ * until the process registers, and then it returns with another thread
+ * spinning on its vCPU, as a full barrier on that thread. Store
+ * buffering, the pattern it's for: the spinner stores x and reads y with
+ * only a compiler barrier, the caller stores y, calls membarrier, and
+ * reads x; both reading 0 is what the barrier rules out. */
+#ifndef SYS_membarrier
+#define SYS_membarrier 283
+#endif
+enum { MB_QUERY = 0, MB_PRIV = 8, MB_REG_PRIV = 16, MB_PRIV_SYNC = 32, MB_REG_PRIV_SYNC = 64, MB_GET_REG = 512 };
+static atomic_int mb_round, mb_done;
+static volatile int mb_x, mb_y, mb_r1;
+static atomic_int mb_stop;
+
+static void *mb_spinner(void *arg) {
+	(void)arg;
+	int seen = 0;
+	while (!atomic_load_explicit(&mb_stop, memory_order_relaxed)) {
+		int r = atomic_load_explicit(&mb_round, memory_order_acquire);
+		if (r == seen)
+			continue;
+		seen = r;
+		mb_x = 1;
+		atomic_signal_fence(memory_order_seq_cst);
+		mb_r1 = mb_y;
+		atomic_store_explicit(&mb_done, r, memory_order_release);
+	}
+	return 0;
+}
+
+static void membarrier_case(void) {
+	long q = syscall(SYS_membarrier, MB_QUERY, 0, 0);
+	CHECK("membarrier", q >= 0 && (q & MB_PRIV) && (q & MB_REG_PRIV));
+	errno = 0;
+	CHECK("membarrier", syscall(SYS_membarrier, MB_PRIV, 0, 0) < 0 && errno == EPERM);
+	errno = 0;
+	CHECK("membarrier", syscall(SYS_membarrier, MB_PRIV, 1, 0) < 0 && errno == EINVAL);
+	CHECK("membarrier", syscall(SYS_membarrier, MB_REG_PRIV, 0, 0) == 0);
+	CHECK("membarrier", syscall(SYS_membarrier, MB_GET_REG, 0, 0) == MB_REG_PRIV);
+	/* SYNC_CORE has its own registration. */
+	errno = 0;
+	CHECK("membarrier", syscall(SYS_membarrier, MB_PRIV_SYNC, 0, 0) < 0 && errno == EPERM);
+	pthread_t t;
+	CHECK("membarrier", pthread_create(&t, 0, mb_spinner, 0) == 0);
+	int both_zero = 0;
+	for (int r = 1; r <= 2000; r++) {
+		mb_x = mb_y = 0;
+		atomic_store_explicit(&mb_round, r, memory_order_release);
+		mb_y = 1;
+		if (syscall(SYS_membarrier, MB_PRIV, 0, 0) != 0) {
+			atomic_store(&mb_stop, 1);
+			pthread_join(t, 0);
+			CHECK("membarrier", !"PRIVATE_EXPEDITED failed");
+		}
+		int r2 = mb_x;
+		while (atomic_load_explicit(&mb_done, memory_order_acquire) != r) {}
+		if (mb_r1 == 0 && r2 == 0)
+			both_zero++;
+	}
+	atomic_store(&mb_stop, 1);
+	pthread_join(t, 0);
+	CHECK("membarrier", both_zero == 0);
+	printf("ok membarrier\n");
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
 	for (int i = 1; i < argc; i++) {
@@ -710,6 +775,7 @@ int main(int argc, char **argv) {
 		if (all || !strcmp(n, "tgkill_busy")) tgkill_case("tgkill_busy", spinner);
 		if (all || !strcmp(n, "spin")) spin();
 		if (all || !strcmp(n, "munmap")) munmap_case();
+		if (all || !strcmp(n, "membarrier")) membarrier_case();
 		if (all || !strcmp(n, "remap_race")) remap_race();
 		if (all || !strcmp(n, "fault_race")) fault_race();
 		if (all || !strcmp(n, "proc_threads")) proc_threads();

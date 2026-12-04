@@ -298,6 +298,9 @@ pub const Mm = struct {
     srcs: std.ArrayList(*Src) = .empty,
     /// Srcs no VMA uses any more, put by `settle`. Guarded by `lock`.
     dead_srcs: std.ArrayList(*Src) = .empty,
+    /// The Linux ABI's membarrier registrations, its MEMBARRIER_CMD_
+    /// REGISTER_ bits: an exec's new Mm has none, as on Linux.
+    membarrier: std.atomic.Value(u32) = .init(0),
     /// The pages of copy-on-write chunks that `own` copied or that went,
     /// whose references `settle` drops once no vCPU of this Mm can read
     /// them any more: until then, the other Mm mustn't reuse them as its
@@ -395,6 +398,14 @@ pub const Mm = struct {
 
     fn hostWroteAll(m: *Mm, mem: []const u8) void {
         for (m.spaces.items) |as| as.hostWrote(mem);
+    }
+
+    /// Returns once every vCPU running the Mm's pages, but the caller's,
+    /// has left its run and so passed a full barrier, and a context
+    /// synchronization, before its next guest instruction: the Linux
+    /// ABI's membarrier, which kicks them as a shootdown does.
+    pub fn barrier(m: *Mm) void {
+        m.shootdownAll();
     }
 
     pub fn get(m: *Mm) *Mm {
