@@ -1,22 +1,26 @@
-//! The amd64 vDSO's clock: `clock_gettime`, `gettimeofday`, and
-//! `time` that read the time without a syscall, as Linux's vDSO does, so
-//! Go and glibc, which read the clock constantly, don't trap to h9 for
-//! each read.
+//! The vDSO's clock: on amd64, `clock_gettime`, `gettimeofday`, and
+//! `time`, and on arm64, `__kernel_clock_gettime` and
+//! `__kernel_gettimeofday` (with `__kernel_clock_getres` beside them, a
+//! syscall), that read the time without a syscall, as Linux's vDSO does,
+//! so Go, glibc, and FEX-Emu, which read the clock constantly, don't trap
+//! to h9 for each read.
 //!
 //! A program gets two pages: the vDSO, an ELF shared object (elf.vdsoBuild)
 //! whose functions are the code below, and the page before it, the clock
 //! page (Linux's vvar), which h9 writes and the program can only read.
-//! The clock page holds a line through the CPU's time stamp counter:
+//! The clock page holds a line through the CPU's time stamp counter
+//! (`rdtsc` on amd64, the generic timer's `CNTVCT_EL0` on arm64):
 //! monotonic ns = mono_base + (tsc - tsc_base) * mult / 2^32, and real
 //! time is that plus real_off, under a sequence count the functions retry
 //! on, as Linux's vvar has. A clock the page doesn't cover (the CPU-time
 //! ones), or a page not yet ready, falls back to the syscall.
 //!
-//! It needs an engine whose guest `rdtsc` reads the host's own count
-//! (engine.Engine.hostTsc), and a host whose count is invariant: then h9
-//! reads the same count the program does. On other engines (the
-//! emulators, whose `rdtsc` counts instructions) a program gets no vDSO,
-//! as before.
+//! It needs an engine whose guest reads the host's own count
+//! (engine.Engine.hostTsc), and a host whose count is invariant, as the
+//! arm64 generic timer always is: then h9 reads the same count the
+//! program does. On other engines (the emulators, whose counts are their
+//! own) an amd64 program gets no vDSO, and an arm64 one gets one with
+//! only `__kernel_rt_sigreturn` (elf.vdsoImage), as before.
 //!
 //! The line is h9's for its whole life, one for every program, and its
 //! clock page is one per engine, mapped into each program's address
@@ -40,6 +44,9 @@ const gpa = web.gpa;
 
 const page = engine.page_size;
 const is_x86 = builtin.cpu.arch == .x86_64;
+const is_arm = builtin.cpu.arch == .aarch64;
+/// Whether h9 can read the count here: x86's TSC, or arm64's CNTVCT_EL0.
+const has_count = is_x86 or is_arm;
 
 /// The clock page's layout. The vDSO's code reads it at these offsets.
 pub const Vvar = extern struct {
@@ -169,6 +176,144 @@ pub fn image() [page]u8 {
     }, code_off, &code);
 }
 
+/// The arm64 vDSO's functions, at their offsets in its page.
+const a64_code_off = elf.vdso_sigreturn_off;
+const a64_clock_gettime = 0x340;
+const a64_gettimeofday = 0x3a0;
+const a64_clock_getres = 0x3f4;
+
+/// The arm64 vDSO's code, assembled as if at `a64_code_off` (0x300):
+/// `__kernel_rt_sigreturn` where elf.vdsoImage puts it, then the clock.
+/// The clock page is the page before; `readns` finds it from its own
+/// address. The clocks it covers, and which add `real_off`, are amd64's
+/// (0xbf3 and 0x921); the rest, a clock id past 31 (a negative one is a
+/// CPU clock or a clock fd), a time zone, or a line not ready yet, are
+/// the syscall's. Leaf functions with the C ABI: a call to `readns` keeps
+/// the return address in x6, and `readns` uses x0 and x9 to x17, and no
+/// stack.
+const a64_code = [_]u32{
+    // __kernel_rt_sigreturn, at 0x300
+    0xd2801168, // mov x8, #139
+    0xd4000001, // svc #0
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    0xd503201f, // nop
+    // __kernel_clock_gettime, at 0x340
+    0x71007c1f, // cmp w0, #31
+    0x54000288, // b.hi 1f
+    0x52817e69, // mov w9, #0xbf3
+    0x1ac02529, // lsr w9, w9, w0
+    0x36000229, // tbz w9, #0, 1f
+    0x2a0003e4, // mov w4, w0
+    0x5281242a, // mov w10, #0x921
+    0x1ac0254a, // lsr w10, w10, w0
+    0x1200014a, // and w10, w10, #1
+    0xaa1e03e6, // mov x6, x30
+    0x94000026, // bl readns
+    0xaa0603fe, // mov x30, x6
+    0xb7f80100, // tbnz x0, #63, 2f
+    0xd2994009, // mov x9, #0xca00
+    0xf2a77349, // movk x9, #0x3b9a, lsl #16
+    0x9ac90802, // udiv x2, x0, x9
+    0x9b098043, // msub x3, x2, x9, x0
+    0xa9000c22, // stp x2, x3, [x1]
+    0x52800000, // mov w0, #0
+    0xd65f03c0, // ret
+    0x2a0403e0, // 2: mov w0, w4
+    0xd2800e28, // 1: mov x8, #113
+    0xd4000001, // svc #0
+    0xd65f03c0, // ret
+    // __kernel_gettimeofday, at 0x3a0
+    0xb5000241, // cbnz x1, 1f
+    0xb40001c0, // cbz x0, 3f
+    0xaa0003e4, // mov x4, x0
+    0x5280002a, // mov w10, #1
+    0xaa1e03e6, // mov x6, x30
+    0x94000013, // bl readns
+    0xaa0603fe, // mov x30, x6
+    0xb7f80140, // tbnz x0, #63, 2f
+    0xd2807d09, // mov x9, #1000
+    0x9ac90800, // udiv x0, x0, x9
+    0xd2884809, // mov x9, #0x4240
+    0xf2a001e9, // movk x9, #0xf, lsl #16
+    0x9ac90802, // udiv x2, x0, x9
+    0x9b098043, // msub x3, x2, x9, x0
+    0xa9000c82, // stp x2, x3, [x4]
+    0x52800000, // 3: mov w0, #0
+    0xd65f03c0, // ret
+    0xaa0403e0, // 2: mov x0, x4
+    0xd2801528, // 1: mov x8, #169
+    0xd4000001, // svc #0
+    0xd65f03c0, // ret
+    // __kernel_clock_getres, at 0x3f4
+    0xd2800e48, // mov x8, #114
+    0xd4000001, // svc #0
+    0xd65f03c0, // ret
+    // readns, at 0x400
+    0x10000009, // adr x9, readns
+    0x9274cd29, // and x9, x9, #~0xfff
+    0xd1400529, // sub x9, x9, #0x1000
+    0x88dffd2b, // 1: ldar w11, [x9]
+    0x3700034b, // tbnz w11, #0, 3f
+    0x9100112c, // add x12, x9, #4
+    0x88dffd8d, // ldar w13, [x12]
+    0x3400032d, // cbz w13, 4f
+    0x9100212c, // add x12, x9, #8
+    0xc8dffd8e, // ldar x14, [x12]
+    0x9100412c, // add x12, x9, #16
+    0xc8dffd8f, // ldar x15, [x12]
+    0x9100612c, // add x12, x9, #24
+    0xc8dffd90, // ldar x16, [x12]
+    0x9100812c, // add x12, x9, #32
+    0xc8dffd91, // ldar x17, [x12]
+    0xd5033fdf, // isb
+    0xd53be040, // mrs x0, cntvct_el0
+    0xeb0e0000, // subs x0, x0, x14
+    0x9a8033e0, // csel x0, xzr, x0, lo
+    0x9b0f7c0d, // mul x13, x0, x15
+    0x9bcf7c0c, // umulh x12, x0, x15
+    0x93cd8180, // extr x0, x12, x13, #32
+    0x8b100000, // add x0, x0, x16
+    0x3400004a, // cbz w10, 2f
+    0x8b110000, // add x0, x0, x17
+    0x88dffd2c, // 2: ldar w12, [x9]
+    0x6b0b019f, // cmp w12, w11
+    0x54fffce1, // b.ne 1b
+    0xd65f03c0, // ret
+    0xd503203f, // 3: yield
+    0x17ffffe4, // b 1b
+    0x92800000, // 4: mov x0, #-1
+    0xd65f03c0, // ret
+};
+
+/// The arm64 vDSO image with the clock, the symbols glibc, musl, Go, and
+/// FEX-Emu look up, at version LINUX_2.6.39, as Linux's arm64 vDSO has.
+pub fn imageArm64() [page]u8 {
+    return elf.vdsoBuild(elf.EM_AARCH64, "LINUX_2.6.39", &.{
+        .{ .name = "__kernel_rt_sigreturn", .off = elf.vdso_sigreturn_off, .size = 8 },
+        .{ .name = "__kernel_clock_gettime", .off = a64_clock_gettime, .size = a64_gettimeofday - a64_clock_gettime },
+        .{ .name = "__kernel_gettimeofday", .off = a64_gettimeofday, .size = a64_clock_getres - a64_gettimeofday },
+        .{ .name = "__kernel_clock_getres", .off = a64_clock_getres, .size = 12 },
+    }, a64_code_off, &a64_bytes);
+}
+
+const a64_bytes = blk: {
+    var b: [4 * a64_code.len]u8 = undefined;
+    for (a64_code, 0..) |w, i| std.mem.writeInt(u32, b[4 * i ..][0..4], w, .little);
+    break :blk b;
+};
+
 /// The most the line slews toward the host's clock, in ns per s: 500
 /// ppm, as adjtime's.
 const max_slew = 500_000;
@@ -194,7 +339,38 @@ var clock_pages: std.ArrayListUnmanaged(Page) = .empty;
 var host_ok: std.atomic.Value(u8) = .init(0);
 
 fn rdtsc() u64 {
-    return if (is_x86) rdtscX86() else 0;
+    return if (is_x86) rdtscX86() else if (is_arm) cntvct() else 0;
+}
+
+/// The generic timer's virtual count, as a guest on an engine with
+/// hostTsc reads it. On Linux that's the host's own CNTVCT_EL0, since
+/// KVM's counter offset is zero (kvm.zig). On macOS it's
+/// mach_absolute_time, which HVF's guests count from less their vtimer
+/// offset, zero too (hvf.zig).
+fn cntvct() u64 {
+    if (comptime builtin.os.tag.isDarwin()) return std.c.mach_absolute_time();
+    return asm volatile ("isb; mrs %[c], cntvct_el0"
+        : [c] "=r" (-> u64),
+        :
+        : .{ .memory = true });
+}
+
+/// About a millisecond of counts, for when the fits are tried: the TSC
+/// runs at a GHz or more, and the generic timer at CNTFRQ_EL0 (24 MHz on
+/// Apple silicon, 1 GHz or more on Neoverse), so a fixed number of
+/// counts was 0.4 s on a Mac before the first fit.
+fn countsPerMs() u64 {
+    if (!is_arm) return 1_000_000;
+    if (comptime builtin.os.tag.isDarwin()) {
+        // mach_absolute_time's ticks: numer / denom ns each.
+        var tb: std.c.mach_timebase_info_data = .{ .numer = 0, .denom = 0 };
+        if (std.c.mach_timebase_info(&tb) != 0 or tb.numer == 0) return 24_000;
+        return @max(1_000_000 * @as(u64, tb.denom) / tb.numer, 1);
+    }
+    const f = asm volatile ("mrs %[f], cntfrq_el0"
+        : [f] "=r" (-> u64),
+    );
+    return @max(f / 1000, 1);
 }
 
 fn rdtscX86() u64 {
@@ -211,7 +387,8 @@ fn rdtscX86() u64 {
 /// Whether the host's count is invariant (CPUID.80000007H:EDX[8]): it
 /// runs at one rate in every power state, on every CPU.
 fn hostInvariant() bool {
-    return is_x86 and hostInvariantX86();
+    // The arm64 generic timer runs at one rate (CNTFRQ_EL0) always.
+    return is_arm or (is_x86 and hostInvariantX86());
 }
 
 fn hostInvariantX86() bool {
@@ -269,12 +446,13 @@ pub fn pagesFor(eng: engine.Engine, _: u64) mm.Error!*mm.Pages {
         try clock_pages.append(gpa, .{ .engine = id, .pages = p });
         vvarOf(p).* = line;
         if (t0 == 0) {
-            // The first sample. Fits are tried from 10^7 counts on, and
-            // every 10^6 after, until first_fit_ns has passed.
+            // The first sample. Fits are tried from about 10 ms of
+            // counts on, and every millisecond after, until
+            // first_fit_ns has passed.
             const first = sample();
             t0 = first.t;
             m0 = first.m;
-            next_fit.store(t0 + 10_000_000, .release);
+            next_fit.store(t0 + 10 * countsPerMs(), .release);
         }
         break :blk p;
     };
@@ -293,7 +471,7 @@ fn vvarOf(p: *mm.Pages) *volatile Vvar {
 
 /// Fits the line, if a fit is due. Cheap otherwise: a count read.
 pub fn tick() void {
-    if (!is_x86) return;
+    if (!has_count) return;
     if (rdtsc() < next_fit.load(.acquire)) return;
     if (!lock.tryLock()) return;
     defer lock.unlock();
@@ -333,7 +511,7 @@ fn fit() void {
     const s = sample();
     const dm = s.m - m0;
     if (dm < first_fit_ns) {
-        next_fit.store(s.t + 1_000_000, .release);
+        next_fit.store(s.t + countsPerMs(), .release);
         return;
     }
     // Counts per ns, over all the time since the first sample.
@@ -367,9 +545,10 @@ fn publish(n: Vvar) void {
     for (clock_pages.items) |cp| @atomicStore(u32, &vvarOf(cp.pages).seq, s +% 1, .release);
     var v = n;
     v.seq = s +% 1;
-    // The fields with the count odd, then the count even again: x86
-    // keeps stores in order, so a reader that sees the even count sees
-    // the fields.
+    // The fields with the count odd, then the count even again: each a
+    // release store, so a reader that sees the even count sees the
+    // fields (x86 keeps stores in order anyway; arm64's vDSO reads them
+    // with LDAR).
     writeFields(&line, v);
     for (clock_pages.items) |cp| writeFields(vvarOf(cp.pages), v);
     @atomicStore(u32, &line.seq, s +% 2, .release);
@@ -386,7 +565,7 @@ fn writeFields(dst: anytype, v: Vvar) void {
 
 /// h9's line, once fitted, read as the vDSO reads it.
 fn read(real: bool) ?i64 {
-    if (!is_x86) return null;
+    if (!has_count) return null;
     while (true) {
         const s = @atomicLoad(u32, &line.seq, .acquire);
         if (s & 1 != 0) {
@@ -557,6 +736,82 @@ test "amd64 vDSO code reads the clock page" {
 
     // A line whose count is odd is being written: a reader waits, so
     // only check that an even one is read again after a change.
+    vv.mono_base = 200 * std.time.ns_per_s;
+    vv.seq = 2;
+    try std.testing.expectEqual(@as(i64, 0), cg(1, &ts));
+    try std.testing.expectEqual(@as(i64, 200), ts.sec);
+}
+
+test "arm64 vDSO exports its clock, and keeps __kernel_rt_sigreturn" {
+    const img = imageArm64();
+    try std.testing.expectEqual(@as(?u64, elf.vdso_sigreturn_off), lookup(&img, "__kernel_rt_sigreturn"));
+    try std.testing.expectEqual(@as(?u64, a64_clock_gettime), lookup(&img, "__kernel_clock_gettime"));
+    try std.testing.expectEqual(@as(?u64, a64_gettimeofday), lookup(&img, "__kernel_gettimeofday"));
+    try std.testing.expectEqual(@as(?u64, a64_clock_getres), lookup(&img, "__kernel_clock_getres"));
+    // The functions start where the code says: mov x8, #139; cmp w0,
+    // #31; cbnz x1; mov x8, #114.
+    try std.testing.expectEqual(@as(u32, 0xd2801168), std.mem.readInt(u32, img[elf.vdso_sigreturn_off..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 0x71007c1f), std.mem.readInt(u32, img[a64_clock_gettime..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 0xb5000241), std.mem.readInt(u32, img[a64_gettimeofday..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 0xd2800e48), std.mem.readInt(u32, img[a64_clock_getres..][0..4], .little));
+}
+
+test "arm64 vDSO code reads the clock page" {
+    if (!is_arm or builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const mem = try std.posix.mmap(null, 2 * page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(mem);
+    const img = imageArm64();
+    @memcpy(mem[page..][0..page], &img);
+    // Executable once written, so the instruction cache sees the code.
+    try std.testing.expectEqual(@as(usize, 0), linux.mprotect(mem.ptr + page, page, .{ .READ = true, .EXEC = true }));
+    const vv: *volatile Vvar = @ptrCast(@alignCast(mem.ptr));
+    const Timespec = extern struct { sec: i64, nsec: i64 };
+    const Timeval = extern struct { sec: i64, usec: i64 };
+    const cg: *const fn (i32, *Timespec) callconv(.c) i64 = @ptrCast(mem.ptr + page + a64_clock_gettime);
+    const gtod: *const fn (?*Timeval, ?*anyopaque) callconv(.c) i64 = @ptrCast(mem.ptr + page + a64_gettimeofday);
+    const gres: *const fn (i32, *Timespec) callconv(.c) i64 = @ptrCast(mem.ptr + page + a64_clock_getres);
+
+    // Not ready: the syscall, which answers with the host's clock.
+    var ts: Timespec = undefined;
+    try std.testing.expectEqual(@as(i64, 0), cg(1, &ts));
+    var hts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &hts);
+    try std.testing.expect(@abs(hts.sec - ts.sec) <= 1);
+    try std.testing.expectEqual(@as(i64, 0), gres(1, &ts));
+    try std.testing.expect(ts.sec == 0 and ts.nsec > 0);
+
+    // Ready: a line one ns per count, from now, at 100 s monotonic, real
+    // time 1000 s ahead.
+    const now = rdtsc();
+    vv.* = .{ .ready = 1, .tsc_base = now, .mult = 1 << 32, .mono_base = 100 * std.time.ns_per_s, .real_off = 1000 * std.time.ns_per_s };
+    try std.testing.expectEqual(@as(i64, 0), cg(1, &ts)); // MONOTONIC
+    const elapsed: i64 = @intCast(rdtsc() - now);
+    const got = ts.sec * std.time.ns_per_s + ts.nsec;
+    try std.testing.expect(got >= 100 * std.time.ns_per_s and got <= 100 * std.time.ns_per_s + elapsed);
+    try std.testing.expectEqual(@as(i64, 0), cg(0, &ts)); // REALTIME
+    try std.testing.expectEqual(@as(i64, 1100), ts.sec);
+    try std.testing.expectEqual(@as(i64, 0), cg(7, &ts)); // BOOTTIME
+    try std.testing.expectEqual(@as(i64, 100), ts.sec);
+    try std.testing.expectEqual(@as(i64, 0), cg(5, &ts)); // REALTIME_COARSE
+    try std.testing.expectEqual(@as(i64, 1100), ts.sec);
+    // PROCESS_CPUTIME_ID isn't the line's: the syscall's, small.
+    try std.testing.expectEqual(@as(i64, 0), cg(2, &ts));
+    try std.testing.expect(ts.sec < 100);
+    try std.testing.expectEqual(@as(i64, -22), cg(99, &ts));
+    const closed_fd_clock: i32 = (~@as(i32, 999_999) << 3) | 3;
+    try std.testing.expectEqual(@as(i64, -22), cg(closed_fd_clock, &ts));
+
+    var tv: Timeval = undefined;
+    try std.testing.expectEqual(@as(i64, 0), gtod(&tv, null));
+    try std.testing.expectEqual(@as(i64, 1100), tv.sec);
+    try std.testing.expect(tv.usec >= 0 and tv.usec < 1000000);
+    try std.testing.expectEqual(@as(i64, 0), gtod(null, null));
+    // A time zone: the syscall's, with the host's time.
+    var tz: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(i64, 0), gtod(&tv, &tz));
+    try std.testing.expect(tv.sec > 1100);
+
     vv.mono_base = 200 * std.time.ns_per_s;
     vv.seq = 2;
     try std.testing.expectEqual(@as(i64, 0), cg(1, &ts));

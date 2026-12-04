@@ -34,6 +34,10 @@ pub const CREATE_VCPU = io(0x41);
 pub const SET_USER_MEMORY_REGION = iow(0x46, UserspaceMemoryRegion);
 pub const SET_TSS_ADDR = io(0x47);
 pub const ARM_PREFERRED_TARGET = ior(0xaf, VcpuInit);
+/// KVM_ARM_SET_COUNTER_OFFSET (Linux 6.4): the offset of every vCPU's
+/// counters from the host's, before any vCPU runs.
+pub const ARM_SET_COUNTER_OFFSET = iow(0xb5, CounterOffset);
+pub const CounterOffset = extern struct { counter_offset: u64 = 0, reserved: u64 = 0 };
 
 // vCPU ioctls.
 pub const RUN = io(0x80);
@@ -73,6 +77,7 @@ pub const CAP_MAX_VCPU_ID = 128;
 pub const CAP_VCPU_ATTRIBUTES = 127;
 pub const CAP_IMMEDIATE_EXIT = 136;
 pub const CAP_ARM_VM_IPA_SIZE = 165;
+pub const CAP_COUNTER_OFFSET = 227;
 
 /// KVM_VM_TYPE_ARM_IPA_SIZE.
 pub fn vmTypeArmIpaSize(bits: u8) usize {

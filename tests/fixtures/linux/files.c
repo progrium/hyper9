@@ -867,6 +867,138 @@ static void sigtrap(void) {
 	printf("ok sigtrap\n");
 }
 
+/* On arm64, an exclusive load at an address its size doesn't divide
+ * takes an alignment fault: SIGBUS with BUS_ADRALN and the address in
+ * si_addr, as on Linux, and a handler that steps past the instruction
+ * goes on. Without a handler it kills with SIGBUS. FEX-Emu relies on
+ * this for x86's unaligned locked accesses. */
+#if defined(__aarch64__)
+static volatile int bus_sig, bus_code;
+static void *volatile bus_addr;
+static void onbus(int sig, siginfo_t *si, void *ctx) {
+	ucontext_t *uc = ctx;
+	bus_sig = sig;
+	bus_code = si->si_code;
+	bus_addr = si->si_addr;
+	uc->uc_mcontext.pc += 4;
+}
+
+static void ldaxr(void *a) {
+	unsigned long v;
+	__asm__ volatile("ldaxr %0, [%1]\n\tclrex" : "=&r"(v) : "r"(a) : "memory");
+	(void)v;
+}
+#endif
+
+static void unaligned(void) {
+#if defined(__aarch64__)
+	static _Alignas(16) unsigned char buf[64];
+	/* Eight bytes from 15 cross the 16-byte line at 16. */
+	void *a = buf + 15;
+	struct sigaction sa = {0};
+	sa.sa_sigaction = onbus;
+	sa.sa_flags = SA_SIGINFO;
+	CHECK("unaligned", sigaction(SIGBUS, &sa, 0) == 0);
+	for (int i = 0; i < 2; i++) {
+		bus_sig = bus_code = 0;
+		bus_addr = 0;
+		ldaxr(a);
+		CHECK("unaligned", bus_sig == SIGBUS && bus_code == BUS_ADRALN && bus_addr == a);
+	}
+	/* An aligned one is no fault. */
+	bus_sig = 0;
+	ldaxr(buf + 16);
+	CHECK("unaligned", bus_sig == 0);
+	pid_t c = fork();
+	if (c == 0) {
+		signal(SIGBUS, SIG_DFL);
+		ldaxr(a);
+		_exit(0);
+	}
+	int st;
+	CHECK("unaligned", waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGBUS);
+	signal(SIGBUS, SIG_DFL);
+#endif
+	printf("ok unaligned\n");
+}
+
+/* The user address space is 48 bits on arm64 and 47 on amd64, as
+ * Linux gives them with 4 KiB pages: the stack is near the top, a hint
+ * that fits is taken, and an address past the top can't be mapped.
+ * FEX-Emu probes for 48 bits this way. */
+static void va_bits(void) {
+#if defined(__aarch64__) || defined(__x86_64__)
+#if defined(__aarch64__)
+	const unsigned long top = 1ul << 48;
+#else
+	const unsigned long top = 1ul << 47;
+#endif
+	int local;
+	unsigned long sp = (unsigned long)&local;
+	CHECK("va_bits", sp < top && sp > top / 2);
+	void *a = mmap(0, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK("va_bits", a != MAP_FAILED && (unsigned long)a > top / 2 && (unsigned long)a < top);
+	munmap(a, 1 << 16);
+	void *want = (void *)(top - (1ul << 40));
+	a = mmap(want, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK("va_bits", a == want);
+	*(volatile char *)a = 1;
+	munmap(a, 1 << 16);
+	/* An address just under the top maps (between the stack and mmap's
+	 * base), and the top itself doesn't. */
+	a = mmap((void *)(top - (1ul << 26)), 1 << 12, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	CHECK("va_bits", a == (void *)(top - (1ul << 26)));
+	munmap(a, 1 << 12);
+	errno = 0;
+	a = mmap((void *)top, 1 << 12, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	CHECK("va_bits", a == MAP_FAILED && errno == ENOMEM);
+	/* A reservation of an eighth of the space (16 or 32 TiB), as FEX-Emu
+	 * makes of the top half on arm64: made, used a page of, and unmapped
+	 * at once. */
+	char *r = mmap((void *)(top / 2), top / 8, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+	CHECK("va_bits", r == (char *)(top / 2));
+	CHECK("va_bits", mprotect(r + (1ul << 40), 1 << 12, PROT_READ | PROT_WRITE) == 0);
+	r[(1ul << 40) + 1] = 7;
+	CHECK("va_bits", munmap(r, top / 8) == 0);
+#endif
+	printf("ok va_bits\n");
+}
+
+/* The vDSO's clock, where the engine gives one (linux/vclock.zig),
+ * agrees with the syscall's: libc's clock_gettime and gettimeofday
+ * (musl's take the vDSO's when it has them) read the same clocks as
+ * SYS_clock_gettime, within a millisecond, and never go back. The
+ * [linux-personality] case counts the syscalls this makes. */
+#ifndef SYS_clock_gettime
+#define SYS_clock_gettime SYS_clock_gettime64 /* i386, with musl's 64-bit time_t */
+#endif
+
+static long long tsns(const struct timespec *t) {
+	return t->tv_sec * 1000000000LL + t->tv_nsec;
+}
+
+static void vdso_clock(void) {
+	struct timespec a, b, c, prev = {0, 0};
+	for (int i = 0; i < 100000; i++) {
+		CHECK("vdso_clock", clock_gettime(CLOCK_MONOTONIC, &a) == 0);
+		CHECK("vdso_clock", tsns(&a) >= tsns(&prev));
+		prev = a;
+	}
+	const clockid_t ids[] = {CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_BOOTTIME};
+	for (int i = 0; i < 30; i++) {
+		clockid_t id = ids[i % 3];
+		CHECK("vdso_clock", clock_gettime(id, &a) == 0);
+		CHECK("vdso_clock", syscall(SYS_clock_gettime, id, &b) == 0);
+		CHECK("vdso_clock", clock_gettime(id, &c) == 0);
+		CHECK("vdso_clock", tsns(&a) <= tsns(&b) + 1000000 && tsns(&b) <= tsns(&c) + 1000000);
+	}
+	struct timeval tv;
+	CHECK("vdso_clock", gettimeofday(&tv, 0) == 0 && syscall(SYS_clock_gettime, CLOCK_REALTIME, &b) == 0);
+	long long d = tv.tv_sec * 1000000000LL + tv.tv_usec * 1000LL - tsns(&b);
+	CHECK("vdso_clock", d < 1000000 && d > -1000000);
+	printf("ok vdso_clock\n");
+}
+
 static void cpuid_avx(void) {
 #if defined(__x86_64__)
 	unsigned a, b, c, d, max;
@@ -1564,6 +1696,9 @@ int main(int argc, char **argv) {
 		if (all || !strcmp(n, "madv_free")) madv_free();
 		if (all || !strcmp(n, "madv_release")) madv_release();
 		if (all || !strcmp(n, "id_regs")) id_regs();
+		if (all || !strcmp(n, "unaligned")) unaligned();
+		if (all || !strcmp(n, "va_bits")) va_bits();
+		if (all || !strcmp(n, "vdso_clock")) vdso_clock();
 		if (all || !strcmp(n, "hwcaps")) hwcaps();
 		if (all || !strcmp(n, "sysv_shm")) sysv_shm();
 		if (all || !strcmp(n, "map_exit")) map_exit();

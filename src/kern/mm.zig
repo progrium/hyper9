@@ -298,6 +298,9 @@ pub const Mm = struct {
     srcs: std.ArrayList(*Src) = .empty,
     /// Srcs no VMA uses any more, put by `settle`. Guarded by `lock`.
     dead_srcs: std.ArrayList(*Src) = .empty,
+    /// The Linux ABI's membarrier registrations, its MEMBARRIER_CMD_
+    /// REGISTER_ bits: an exec's new Mm has none, as on Linux.
+    membarrier: std.atomic.Value(u32) = .init(0),
     /// The pages of copy-on-write chunks that `own` copied or that went,
     /// whose references `settle` drops once no vCPU of this Mm can read
     /// them any more: until then, the other Mm mustn't reuse them as its
@@ -395,6 +398,14 @@ pub const Mm = struct {
 
     fn hostWroteAll(m: *Mm, mem: []const u8) void {
         for (m.spaces.items) |as| as.hostWrote(mem);
+    }
+
+    /// Returns once every vCPU running the Mm's pages, but the caller's,
+    /// has left its run and so passed a full barrier, and a context
+    /// synchronization, before its next guest instruction: the Linux
+    /// ABI's membarrier, which kicks them as a shootdown does.
+    pub fn barrier(m: *Mm) void {
+        m.shootdownAll();
     }
 
     pub fn get(m: *Mm) *Mm {
@@ -808,8 +819,9 @@ pub const Mm = struct {
     /// owns them first (`ownRange`).
     fn fillAllocated(m: *Mm, v: *Vma, start: u64, end: u64) void {
         const s = v.src.?;
-        var ci = start / chunk_size;
-        while (ci * chunk_size < end) : (ci += 1) {
+        var w = m.walk(start, end);
+        defer w.deinit();
+        while (w.next()) |ci| {
             const c = m.chunks.get(ci) orelse continue;
             std.debug.assert(!c.cow);
             const cs = ci * chunk_size;
@@ -1054,8 +1066,9 @@ pub const Mm = struct {
     /// Takes the overlays out of [start, end), splitting any that
     /// straddle its ends, after their VMAs went.
     fn trimOverlays(m: *Mm, start: u64, end: u64) Error!void {
-        var ci = start / chunk_size;
-        while (ci * chunk_size < end) : (ci += 1) {
+        var w = m.walk(start, end);
+        defer w.deinit();
+        while (w.next()) |ci| {
             const c = m.chunks.get(ci) orelse continue;
             if (c.overlays.items.len == 0) continue;
             const cs = ci * chunk_size;
@@ -1229,8 +1242,13 @@ pub const Mm = struct {
     /// Removes the padding of the chunks overlapping [start, end) where
     /// it's all that's left.
     fn dropPads(m: *Mm, start: u64, end: u64) void {
-        var ci = start / chunk_size;
-        while (ci * chunk_size < end) : (ci += 1) {
+        // Called once [start, end)'s VMAs are gone, so only the chunks at
+        // its ends can still hold any: not a walk of every chunk between.
+        if (start >= end) return;
+        const first = start / chunk_size;
+        const last = (end - 1) / chunk_size;
+        for ([2]u64{ first, last }, 0..) |ci, k| {
+            if (k == 1 and last == first) break;
             const cs = ci * chunk_size;
             const ce = cs + chunk_size;
             var i = m.indexAfter(cs);
@@ -1435,8 +1453,9 @@ pub const Mm = struct {
     /// Zeroes the allocated pages in [start, end), which the caller has
     /// made the Mm's own (`ownRange`).
     fn zero(m: *Mm, start: u64, end: u64) void {
-        var ci = start / chunk_size;
-        while (ci * chunk_size < end) : (ci += 1) {
+        var w = m.walk(start, end);
+        defer w.deinit();
+        while (w.next()) |ci| {
             const c = m.chunks.get(ci) orelse continue;
             std.debug.assert(!c.cow);
             const cs = ci * chunk_size;
@@ -1460,8 +1479,9 @@ pub const Mm = struct {
     /// Remaps the allocated chunks overlapping [start, end) to match the
     /// VMAs, and frees those no VMA touches any more.
     fn refreshRange(m: *Mm, start: u64, end: u64) Error!void {
-        var ci = start / chunk_size;
-        while (ci * chunk_size < end) : (ci += 1) {
+        var w = m.walk(start, end);
+        defer w.deinit();
+        while (w.next()) |ci| {
             const c = m.chunks.get(ci) orelse continue;
             try m.remap(ci, c);
         }
@@ -1630,9 +1650,59 @@ pub const Mm = struct {
     /// the host writes pages there. With `drop_whole`, a chunk wholly
     /// inside it is dropped instead, for a caller about to unmap all of
     /// its pages: its next touch allocates a fresh one.
+    /// The indices of the allocated chunks in [start, end), in order: a
+    /// range's indices one by one, or, for a range with many more of them
+    /// than the Mm has chunks (a reservation of terabytes, as FEX-Emu
+    /// makes of the 47 bits above an x86 guest's), the allocated ones,
+    /// sorted. A walk of each index of 64 TiB is a billion steps.
+    const Walk = struct {
+        m: *Mm,
+        ci: u64,
+        hi: u64,
+        list: ?[]u64 = null,
+        i: usize = 0,
+
+        fn next(w: *Walk) ?u64 {
+            if (w.list) |l| {
+                if (w.i == l.len) return null;
+                w.i += 1;
+                return l[w.i - 1];
+            }
+            while (w.ci < w.hi) {
+                w.ci += 1;
+                if (w.m.chunks.contains(w.ci - 1)) return w.ci - 1;
+            }
+            return null;
+        }
+
+        fn deinit(w: *Walk) void {
+            if (w.list) |l| w.m.gpa.free(l);
+        }
+    };
+
+    fn walk(m: *Mm, start: u64, end: u64) Walk {
+        const lo = start / chunk_size;
+        const hi = if (end == 0) 0 else (end - 1) / chunk_size + 1;
+        var w: Walk = .{ .m = m, .ci = lo, .hi = @max(lo, hi) };
+        if (w.hi - lo <= 4 * @as(u64, m.chunks.count()) + 1024) return w;
+        var l: std.ArrayList(u64) = .empty;
+        var it = m.chunks.keyIterator();
+        while (it.next()) |k| if (k.* >= lo and k.* < hi) l.append(m.gpa, k.*) catch {
+            l.deinit(m.gpa);
+            return w;
+        };
+        std.mem.sort(u64, l.items, {}, std.sort.asc(u64));
+        w.list = l.toOwnedSlice(m.gpa) catch {
+            l.deinit(m.gpa);
+            return w;
+        };
+        return w;
+    }
+
     fn ownRange(m: *Mm, start: u64, end: u64, drop_whole: bool) Error!void {
-        var ci = start / chunk_size;
-        while (ci * chunk_size < end) : (ci += 1) {
+        var w = m.walk(start, end);
+        defer w.deinit();
+        while (w.next()) |ci| {
             const c = m.chunks.get(ci) orelse continue;
             if (!c.cow) continue;
             if (drop_whole and ci * chunk_size >= start and (ci + 1) * chunk_size <= end) {
@@ -2008,8 +2078,10 @@ pub const Mm = struct {
     /// (a pin, or a fork's shared mapping), is left to be zeroed in place,
     /// unless they're another Mm's copy-on-write.
     fn dropWhole(m: *Mm, start: u64, end: u64) void {
-        var ci = std.math.divCeil(u64, start, chunk_size) catch unreachable;
-        while ((ci + 1) * chunk_size <= end) : (ci += 1) {
+        var w = m.walk(start, end);
+        defer w.deinit();
+        while (w.next()) |ci| {
+            if (ci * chunk_size < start or (ci + 1) * chunk_size > end) continue;
             const c = m.chunks.get(ci) orelse continue;
             if (c.overlays.items.len != 0 or (c.pages.refs.load(.acquire) != 1 and !c.cow)) continue;
             const cs = ci * chunk_size;
@@ -2324,4 +2396,30 @@ test "maps joins a file mapping's pieces, and nothing else" {
     c = b;
     c.kind = .anon;
     try testing.expect(!Mm.joins(a, c));
+}
+
+test "a walk over a range finds its allocated chunks in order, one index at a time or by the chunks a huge range holds" {
+    const gpa = testing.allocator;
+    var m: Mm = undefined;
+    m.gpa = gpa;
+    m.chunks = .empty;
+    defer m.chunks.deinit(gpa);
+    var dummy: Chunk = undefined;
+    for ([_]u64{ 3, 7, 1 << 30, 5 }) |ci| try m.chunks.put(gpa, ci, &dummy);
+    // A small range: index by index.
+    var w = m.walk(2 * chunk_size, 8 * chunk_size);
+    defer w.deinit();
+    try testing.expect(w.list == null);
+    try testing.expectEqual(@as(?u64, 3), w.next());
+    try testing.expectEqual(@as(?u64, 5), w.next());
+    try testing.expectEqual(@as(?u64, 7), w.next());
+    try testing.expectEqual(@as(?u64, null), w.next());
+    // 64 TiB, a range end partway into a chunk: by the chunks, sorted.
+    var h = m.walk(4 * chunk_size, (1 << 46) + 1);
+    defer h.deinit();
+    try testing.expect(h.list != null);
+    try testing.expectEqual(@as(?u64, 5), h.next());
+    try testing.expectEqual(@as(?u64, 7), h.next());
+    try testing.expectEqual(@as(?u64, 1 << 30), h.next());
+    try testing.expectEqual(@as(?u64, null), h.next());
 }

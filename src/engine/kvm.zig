@@ -131,9 +131,11 @@ pub const Engine = struct {
     parked: std.ArrayList(*State) = .empty,
     next_as_id: std.atomic.Value(u64) = .init(1),
     arch: if (is_x86) X86 else Arm = .{},
-    /// x86: every vCPU's TSC offset is zero, so a guest's `rdtsc` reads
-    /// the host's count (engine.Engine.hostTsc). False on a kernel without
-    /// KVM_VCPU_TSC_OFFSET (before 5.16).
+    /// Every vCPU's count is the host's (engine.Engine.hostTsc): on x86
+    /// its TSC offset is zero, so a guest's `rdtsc` reads the host's
+    /// count, and on arm64 the VM's counter offset is, so a guest's
+    /// `CNTVCT_EL0` does. False on a kernel without KVM_VCPU_TSC_OFFSET
+    /// (before 5.16) or KVM_ARM_SET_COUNTER_OFFSET (before 6.4).
     host_tsc: bool = false,
 
     const X86 = struct {
@@ -202,6 +204,14 @@ pub const Engine = struct {
         } else {
             _ = try ioctl(vm, abi.ARM_PREFERRED_TARGET, @intFromPtr(&b.arch.target));
             b.kernel_root = try pt.kernelRoot(&b.ram, doorbell_ipa);
+            // KVM starts the VM's counters near zero; zero their offset
+            // instead, so the guest reads the host's count, as the vDSO's
+            // clock needs (linux/vclock.zig). It has to be before any
+            // vCPU is made.
+            if (checkExtension(vm, abi.CAP_COUNTER_OFFSET) != 0) {
+                const off: abi.CounterOffset = .{};
+                b.host_tsc = if (ioctl(vm, abi.ARM_SET_COUNTER_OFFSET, @intFromPtr(&off))) |_| true else |_| false;
+            }
         }
         b.max_vcpus = vcpuLimit(vm);
         installHandler();

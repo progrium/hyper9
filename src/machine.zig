@@ -3102,6 +3102,19 @@ pub const Machine = struct {
                         last_fault = .{};
                         continue;
                     };
+                    // An arm64 data abort no page can fix, an alignment
+                    // fault, is its own signal (lsig.a64DataAbort), not a
+                    // fault to retry: SIGBUS, as on Linux.
+                    if (u == .arm64 and f.access != .exec) if (lsig.a64DataAbort(f.syndrome)) |e| {
+                        if (m.opts.trace) |w| dumpFault(w, &p.job.trace_lock, &u, f, "");
+                        const a = l.sig.actions[e.signo];
+                        if (a.handler == lsig.SIG_DFL or a.handler == lsig.SIG_IGN or l.sig.mask & lsig.bit(e.signo) != 0) {
+                            return .{ .killed = lsig.deathNote(e.signo, &p.msg_buf) };
+                        }
+                        _ = l.sig.post(e.signo, .{ .code = e.code, .addr = f.addr });
+                        last_fault = .{};
+                        continue;
+                    };
                     // The same fault again at once, with no remap of the
                     // address space in between, means the retry didn't
                     // help: it's real. A remap between them (another
@@ -3869,7 +3882,7 @@ pub const Machine = struct {
             try vcpu.getExtra(&p.extra);
             const v: i64 = switch (r.di) {
                 ARCH_SET_FS => blk: {
-                    if (r.si >= lmm.user_top) break :blk -attr.E.PERM;
+                    if (r.si >= lmm.Layout.of(.amd64).user_top) break :blk -attr.E.PERM;
                     p.extra.amd64.tls = r.si;
                     vcpu.setExtra(&p.extra);
                     break :blk 0;
@@ -3877,7 +3890,7 @@ pub const Machine = struct {
                 ARCH_GET_FS => if (l.writeU64(r.si, p.extra.amd64.tls)) 0 else |_| -attr.E.FAULT,
                 // GS base: 64-bit Wine keeps the Windows TEB there.
                 ARCH_SET_GS => blk: {
-                    if (r.si >= lmm.user_top) break :blk -attr.E.PERM;
+                    if (r.si >= lmm.Layout.of(.amd64).user_top) break :blk -attr.E.PERM;
                     p.extra.amd64.gs = r.si;
                     vcpu.setExtra(&p.extra);
                     break :blk 0;
