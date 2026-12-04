@@ -763,12 +763,20 @@ const asyncify_skip = "interp.*,jit.*,engine.hcpu.h86.*,engine.hcpu.ha64.*,engin
 /// `wasmOpt`'s.
 fn asyncifyWasm(b: *std.Build, exe: *std.Build.Step.Compile, optimize: std.lang.Optimize, cpus: bool) std.Build.LazyPath {
     const run = b.addSystemCommand(&.{ wasmOpt(b), "--enable-exception-handling", "--asyncify", "--pass-arg=asyncify-imports@asyncify.none", "-g" });
+    for (wasm_opt_features) |f| run.addArg(b.fmt("--enable-{s}", .{f}));
     if (cpus) run.addArg("--pass-arg=asyncify-removelist@" ++ asyncify_skip);
     run.addArg(switch (optimize) { .debug => "-O1", .small => "-Oz", else => "-O2" });
     run.addArtifactArg(exe);
     run.addArg("-o");
     return run.addOutputFileArg(b.fmt("{s}.wasm", .{exe.name}));
 }
+
+/// Zig's default wasm32 features (the generic CPU), in Binaryen's names.
+/// wasm-opt reads a module's features from its target_features section,
+/// which a stripped build (ReleaseSmall, as the release's h9ns.wasm is)
+/// has none of, and then rejects the bulk memory and saturating
+/// conversions Zig emits; so every wasm-opt run names them.
+const wasm_opt_features = [_][]const u8{ "bulk-memory", "mutable-globals", "sign-ext", "nontrapping-float-to-int", "multivalue", "reference-types" };
 
 /// Binaryen's wasm-opt: the pinned one `scripts/fetch.sh binaryen` puts
 /// in .local/binaryen if it's there, or else the one on PATH. Not every
@@ -2331,7 +2339,7 @@ fn addSchedTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     const found: ?[]const u8 = if (!std.mem.eql(u8, wasm_opt_path, "wasm-opt")) wasm_opt_path else b.findProgram(.{ .names = &.{"wasm-opt"} });
     if (found) |wasm_opt| {
         const asyncify = b.addSystemCommand(&.{ wasm_opt, "--asyncify" });
-        for ([_][]const u8{ "bulk-memory", "mutable-globals", "sign-ext", "nontrapping-float-to-int", "multivalue", "reference-types" }) |f|
+        for (wasm_opt_features) |f|
             asyncify.addArg(b.fmt("--enable-{s}", .{f}));
         asyncify.addArtifactArg(wasm);
         asyncify.addArg("-o");
