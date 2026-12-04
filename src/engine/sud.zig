@@ -727,7 +727,7 @@ pub const AddressSpace = struct {
     lost_hook: ?engine.LostHook = null,
     hooked: std.atomic.Value(bool) = .init(false),
 
-    const Region = struct { va: u64, mem: []align(engine.page_size) u8 };
+    const Region = struct { va: u64, mem: []align(engine.page_size) u8, perms: engine.Perms = .{} };
 
     /// A stub thread: who ran it last, so a vCPU goes back to the same
     /// one and keeps the FP state `Extra` doesn't carry (AVX's upper
@@ -771,7 +771,7 @@ pub const AddressSpace = struct {
         if (as.queuedUnmap(va, mem.len)) |i| {
             as.ops.items[i] = op;
         } else try as.ops.append(gpa, op);
-        as.regions.appendAssumeCapacity(.{ .va = va, .mem = mem });
+        as.regions.appendAssumeCapacity(.{ .va = va, .mem = mem, .perms = perms });
         as.gen +%= 1;
     }
 
@@ -1205,6 +1205,12 @@ pub const Vcpu = struct {
             // runs (below).
             const gen = as.genNow();
             const exit = try v.runOnce(as, stub, k, ctl);
+            // arm64: an access through a misaligned SP, which h9 carries
+            // out itself (`emulateSp`), and runs on.
+            if (is_arm and exit == .fault and exit.fault.syndrome >> 26 == ec_sp_align) {
+                if (emulateSp(as, &s.ureg, &s.extra)) |e| return e;
+                continue;
+            }
             if (exit != .fault or as.genNow() == gen) return exit;
             // A fault while another thread changed the mappings may be on
             // a page the stub hadn't mapped yet: an RFMEM process (a
@@ -1436,4 +1442,224 @@ fn syncCode(mem: []const u8) void {
         asm volatile ("dsb ish" ::: .{ .memory = true });
     }
     asm volatile ("isb" ::: .{ .memory = true });
+}
+
+/// The SP alignment fault's exception class.
+const ec_sp_align = 0x26;
+
+/// A load or store with SP as its base, decoded (`decodeSpAccess`).
+const SpAccess = struct {
+    load: bool,
+    /// Bytes per register: 1, 2, 4, 8, or 16.
+    size: u8,
+    pair: bool = false,
+    /// A sign-extending load, into X or (`to32`) W.
+    signed: bool = false,
+    to32: bool = false,
+    /// To or from V registers.
+    fp: bool = false,
+    rt: u5,
+    rt2: u5 = 0,
+    off: i64,
+    mode: enum { offset, pre, post },
+    /// A prefetch: nothing to do but step past it.
+    prefetch: bool = false,
+};
+
+/// Decodes `insn` if it's a load or store, or a pair of them, whose base
+/// is SP, in the immediate forms compilers use for the stack: LDR and STR
+/// (unsigned offset, unscaled, pre- and post-index), their byte, half,
+/// signed, and FP/SIMD variants, and LDP and STP.
+fn decodeSpAccess(insn: u32) ?SpAccess {
+    if ((insn >> 5) & 31 != 31) return null;
+    const rt: u5 = @truncate(insn);
+    const v = (insn >> 26) & 1 == 1;
+    if (insn & 0x3A000000 == 0x28000000) {
+        // LDP, STP, LDPSW, and their FP forms.
+        const opc = insn >> 30;
+        const load = (insn >> 22) & 1 == 1;
+        const size: u8 = if (v) switch (opc) {
+            0 => 4,
+            1 => 8,
+            2 => 16,
+            else => return null,
+        } else switch (opc) {
+            0 => 4,
+            1 => if (load) 4 else return null,
+            2 => 8,
+            else => return null,
+        };
+        const imm7: i64 = @as(i7, @bitCast(@as(u7, @truncate(insn >> 15))));
+        return .{
+            .load = load,
+            .size = size,
+            .pair = true,
+            .signed = !v and opc == 1,
+            .fp = v,
+            .rt = rt,
+            .rt2 = @truncate(insn >> 10),
+            .off = imm7 * size,
+            .mode = switch ((insn >> 23) & 3) {
+                1 => .post,
+                3 => .pre,
+                else => .offset,
+            },
+        };
+    }
+    var off: i64 = undefined;
+    var mode: @FieldType(SpAccess, "mode") = .offset;
+    const sz = insn >> 30;
+    const opc = (insn >> 22) & 3;
+    const bytes: u8 = if (v and sz == 0 and opc & 2 != 0) 16 else @as(u8, 1) << @intCast(sz);
+    if (insn & 0x3B000000 == 0x39000000) {
+        off = @as(i64, (insn >> 10) & 0xfff) * bytes;
+    } else if (insn & 0x3B200000 == 0x38000000) {
+        off = @as(i9, @bitCast(@as(u9, @truncate(insn >> 12))));
+        mode = switch ((insn >> 10) & 3) {
+            1 => .post,
+            3 => .pre,
+            else => .offset,
+        };
+    } else return null;
+    if (v) {
+        if (sz != 0 and opc & 2 != 0) return null;
+        return .{ .load = opc & 1 == 1, .size = bytes, .fp = true, .rt = rt, .off = off, .mode = mode };
+    }
+    return switch (opc) {
+        0 => .{ .load = false, .size = bytes, .rt = rt, .off = off, .mode = mode },
+        1 => .{ .load = true, .size = bytes, .rt = rt, .off = off, .mode = mode },
+        2 => if (sz == 3)
+            .{ .load = true, .size = 8, .rt = rt, .off = off, .mode = mode, .prefetch = true }
+        else
+            .{ .load = true, .size = bytes, .signed = true, .rt = rt, .off = off, .mode = mode },
+        else => if (sz < 2) .{ .load = true, .size = bytes, .signed = true, .to32 = true, .rt = rt, .off = off, .mode = mode } else null,
+    };
+}
+
+/// Copies between `buf` and guest memory at `va`, across the regions it
+/// spans, if they're all there and allow the access; otherwise returns
+/// the first address that isn't, for a fault there.
+fn guestAccess(as: *AddressSpace, va: u64, buf: []u8, write: bool) ?u64 {
+    as.lockSpin();
+    defer as.lock.unlock();
+    var done: usize = 0;
+    while (done < buf.len) {
+        const a = va +% done;
+        const r = for (as.regions.items) |r| {
+            if (a >= r.va and a - r.va < r.mem.len) break r;
+        } else return a;
+        if (if (write) !r.perms.write else !r.perms.read) return a;
+        const n = @min(buf.len - done, r.mem.len - (a - r.va));
+        const mem = r.mem[a - r.va ..][0..n];
+        if (write) @memcpy(mem, buf[done..][0..n]) else @memcpy(buf[done..][0..n], mem);
+        done += n;
+    }
+    return null;
+}
+
+/// Carries out an arm64 load or store through a misaligned SP, which
+/// faulted: Linux runs user code with SP alignment checking on
+/// (SCTLR_EL1.SA0), which 9front turns off, and KVM's and HVF's shims
+/// leave off. 9front keeps SP only 8-byte aligned, and a libthread
+/// thread's stack comes from malloc, 8 off a multiple of 16, so its every
+/// SP-based access faults here. Returns null when it's done and the guest
+/// may run on, past the instruction; otherwise the exit to report: the
+/// fault as it was if the instruction isn't one this knows, or a data
+/// abort at a page that isn't there or doesn't allow the access, which
+/// the machine fixes (bringing the page in, breaking copy-on-write) before
+/// the access faults again.
+fn emulateSp(as: *AddressSpace, u: *arm64.Ureg, x: *engine.Arm64Extra) ?engine.Exit {
+    const align_fault: engine.Exit = .{ .fault = .{ .addr = u.pc, .access = .exec, .syndrome = u.type } };
+    var ib: [4]u8 = undefined;
+    if (guestAccess(as, u.pc, &ib, false) != null) return align_fault;
+    const d = decodeSpAccess(std.mem.readInt(u32, &ib, .little)) orelse return align_fault;
+    const n: usize = d.size;
+    const total = if (d.pair) 2 * n else n;
+    const addr = if (d.mode == .post) u.sp else u.sp +% @as(u64, @bitCast(d.off));
+    var buf: [32]u8 = @splat(0);
+    if (!d.prefetch) {
+        if (!d.load) {
+            regBytes(u, x, d, d.rt, buf[0..n]);
+            if (d.pair) regBytes(u, x, d, d.rt2, buf[n..][0..n]);
+        }
+        if (guestAccess(as, addr, buf[0..total], !d.load)) |bad| {
+            // A data abort from EL0, a translation fault, with WnR for a
+            // store, as KVM reports one.
+            const wnr: u64 = if (d.load) 0 else 1 << 6;
+            const esr: u64 = arm64.EC_DABT_LOWER << 26 | 1 << 25 | wnr | 0x07;
+            u.type = esr;
+            return .{ .fault = .{ .addr = bad, .access = if (d.load) .read else .write, .syndrome = esr } };
+        }
+        if (d.load) {
+            setReg(u, x, d, d.rt, buf[0..n]);
+            if (d.pair) setReg(u, x, d, d.rt2, buf[n..][0..n]);
+        }
+    }
+    if (d.mode != .offset) u.sp +%= @as(u64, @bitCast(d.off));
+    u.pc += 4;
+    return null;
+}
+
+/// Register `r`'s low `out.len` bytes, for a store.
+fn regBytes(u: *const arm64.Ureg, x: *const engine.Arm64Extra, d: SpAccess, r: u5, out: []u8) void {
+    if (d.fp) {
+        const v = std.mem.toBytes(x.v[r]);
+        @memcpy(out, v[0..out.len]);
+    } else {
+        const v: u64 = if (r == 31) 0 else u.r[r];
+        const b = std.mem.toBytes(v);
+        @memcpy(out, b[0..out.len]);
+    }
+}
+
+/// Loads `in` into register `r`: zero-extended, or sign-extended into X
+/// or W as `d` says; a V register's other bits are cleared.
+fn setReg(u: *arm64.Ureg, x: *engine.Arm64Extra, d: SpAccess, r: u5, in: []const u8) void {
+    if (d.fp) {
+        var b: [16]u8 = @splat(0);
+        @memcpy(b[0..in.len], in);
+        x.v[r] = std.mem.readInt(u128, &b, .little);
+        return;
+    }
+    if (r == 31) return;
+    var b: [8]u8 = @splat(0);
+    @memcpy(b[0..in.len], in);
+    var v = std.mem.readInt(u64, &b, .little);
+    if (d.signed) {
+        const shift: u6 = @intCast(64 - 8 * in.len);
+        v = @bitCast(@as(i64, @bitCast(v << shift)) >> shift);
+        if (d.to32) v &= 0xffff_ffff;
+    }
+    u.r[r] = v;
+}
+
+test "decodeSpAccess decodes the stack's loads and stores" {
+    // str x30, [sp, #-16]!
+    const a = decodeSpAccess(0xf81f0ffe).?;
+    try std.testing.expect(!a.load and a.size == 8 and a.rt == 30 and a.off == -16 and a.mode == .pre);
+    // ldp x29, x30, [sp], #16
+    const b = decodeSpAccess(0xa8c17bfd).?;
+    try std.testing.expect(b.load and b.pair and b.size == 8 and b.rt == 29 and b.rt2 == 30 and b.off == 16 and b.mode == .post);
+    // stp x29, x30, [sp, #-32]!
+    const c = decodeSpAccess(0xa9be7bfd).?;
+    try std.testing.expect(!c.load and c.pair and c.off == -32 and c.mode == .pre);
+    // ldr w0, [sp, #12]
+    const e = decodeSpAccess(0xb9400fe0).?;
+    try std.testing.expect(e.load and e.size == 4 and e.off == 12 and e.mode == .offset and !e.signed);
+    // ldrsb x1, [sp, #3]
+    const f = decodeSpAccess(0x39800fe1).?;
+    try std.testing.expect(f.load and f.size == 1 and f.signed and !f.to32 and f.off == 3);
+    // str d8, [sp, #8]
+    const g = decodeSpAccess(0xfd0007e8).?;
+    try std.testing.expect(!g.load and g.fp and g.size == 8 and g.off == 8);
+    // ldr q0, [sp, #32]
+    const h = decodeSpAccess(0x3dc00be0).?;
+    try std.testing.expect(h.load and h.fp and h.size == 16 and h.off == 32);
+    // ldur x2, [sp, #-8]
+    const i = decodeSpAccess(0xf85f83e2).?;
+    try std.testing.expect(i.load and i.size == 8 and i.off == -8 and i.mode == .offset);
+    // Not SP-based: ldr x0, [x1]
+    try std.testing.expect(decodeSpAccess(0xf9400020) == null);
+    // Not a load or store: add sp, sp, #16
+    try std.testing.expect(decodeSpAccess(0x910043ff) == null);
 }

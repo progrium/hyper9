@@ -748,6 +748,7 @@ pub const AddressSpace = union(enum) {
 test {
     _ = ia32;
     _ = hcpu_engine;
+    _ = sud;
     _ = @import("engine/gphys.zig");
     _ = arm64_hwcap;
 }

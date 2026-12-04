@@ -3125,7 +3125,10 @@ itself; the host needs 4 KiB pages and a 48-bit user address space. It's
 much faster than the emulator (an awk loop that takes 10.7 s on the
 emulator takes 0.24 s), and a Linux program's threads run in parallel.
 Unlike under KVM, guests see the host CPU's features, such as AVX-512 in
-`CPUID` on x86\_64. One quirk on arm64: a Linux system call whose first
+`CPUID` on x86\_64. 9front programs that use libthread (rio, acme, plumber) run slower in
+their threads on arm64 sud, as h9 carries out each of their stack accesses
+itself: Linux checks the stack pointer's alignment, which 9front doesn't.
+One more quirk on arm64: a Linux system call whose first
 argument is -512, -514, or -516 sees it as -4, since the host kernel
 reads those values in X0 as an interrupted system call's result. Because the stub
 shares h9's own address space, this engine is **not a security boundary**:

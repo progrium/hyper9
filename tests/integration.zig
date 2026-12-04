@@ -7059,6 +7059,22 @@ fn skipNoNine(le: *const LinuxEnv) error{SkipZigTest} {
 
 /// Runs `h9 --dir <alpine>:#L [--dir <9front>] --cwd <fixtures> args...` on
 /// each engine, checking they agree, as `run` does.
+/// The comma-separated `engines` without `drop`, in `buf`.
+fn withoutEngine(engines: []const u8, drop: []const u8, buf: []u8) []const u8 {
+    var n: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, engines, ',');
+    while (it.next()) |e| {
+        if (std.mem.eql(u8, e, drop) or n + e.len + 1 > buf.len) continue;
+        if (n > 0) {
+            buf[n] = ',';
+            n += 1;
+        }
+        @memcpy(buf[n..][0..e.len], e);
+        n += e.len;
+    }
+    return buf[0..n];
+}
+
 fn runLinux(le: *const LinuxEnv, with_nine: bool, args: []const []const u8) !Result {
     return runLinuxEnv(le, with_nine, args, null);
 }
@@ -7399,7 +7415,13 @@ test "an instruction the CPU doesn't have is SIGILL for a Linux program, not SIG
     try std.testing.expectEqual(5, caught.code);
     if (!arm64) return;
     // An SVE instruction, which h9 doesn't enable, as OpenSSL probes for it.
-    const sve = try runLinux(&le, false, &.{ "/mnt/term/cwd/die", "sve" });
+    // Not on sud: the host kernel runs guest code there and turns SVE on at
+    // its first use on a CPU that has it, as it would for any program.
+    var buf: [128]u8 = undefined;
+    var hv = le;
+    hv.engines = withoutEngine(le.engines, "sud", &buf);
+    if (hv.engines.len == 0) return;
+    const sve = try runLinux(&hv, false, &.{ "/mnt/term/cwd/die", "sve" });
     defer sve.deinit();
     try std.testing.expectEqualStrings("caught SIGILL code 1\n", sve.out);
     try std.testing.expectEqual(5, sve.code);
