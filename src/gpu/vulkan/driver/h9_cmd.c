@@ -230,8 +230,8 @@ struct h9_exec {
    VkRect2D scissor;
    bool have_viewport, have_scissor;
    float blend[4];
-   uint32_t stencil_ref;
-   uint32_t stencil_masks[4];
+   uint32_t stencil_ref[2];        /* front, back */
+   uint32_t stencil_masks[2][2];   /* front, back: compare, write */
    float depth_bias[3];
    uint8_t push[H9_MAX_PUSH];
 
@@ -1028,31 +1028,75 @@ h9_apply_viewport(struct h9_exec *x)
    wgpuRenderPassEncoderSetScissorRect(x->rp, sx0, sy0, MAX2(sx1 - sx0, 0), MAX2(sy1 - sy0, 0));
 }
 
+/* WebGPU has one stencil compare mask, write mask, and reference for both
+ * faces. Each is the front face's, or the back face's where the front's
+ * makes no difference. Returns false where both faces need their own. */
 static bool
-h9_flush_draw(struct h9_exec *x, bool indexed)
+h9_stencil_state(struct h9_exec *x, const struct h9_pipeline *p, int only,
+                 uint32_t masks[4], uint32_t *ref)
+{
+   uint32_t v[2][3];
+   for (int i = 0; i < 2; i++) {
+      v[i][0] = (p->dynamic & 1) ? x->stencil_masks[i][0] : p->stencil_masks[i][0];
+      v[i][1] = (p->dynamic & 2) ? x->stencil_masks[i][1] : p->stencil_masks[i][1];
+      v[i][2] = p->static_stencil_ref ? p->stencil_ref[i] : x->stencil_ref[i];
+   }
+   uint32_t out[3];
+   bool ok = true;
+   for (int k = 0; k < 3; k++) {
+      bool f = p->stencil_uses[0][k] && only != 1, b = p->stencil_uses[1][k] && only != 0;
+      out[k] = f || !b ? v[0][k] : v[1][k];
+      if (f && b && v[0][k] != v[1][k])
+         ok = false;
+   }
+   masks[0] = out[0];
+   masks[1] = out[1];
+   masks[2] = masks[3] = 0;
+   *ref = out[2];
+   return ok;
+}
+
+/* Sets the state for a draw. Draw while it returns true, with `pass`
+ * counting from 0: a draw whose faces need different stencil masks or
+ * references is drawn once per face. */
+static bool
+h9_flush_draw(struct h9_exec *x, bool indexed, int pass)
 {
    struct h9_pipeline *p = x->pipeline[0];
-   if (!x->rp || !p || p->cull_all)
+   if (!x->rp || !p || p->cull_all || pass > 1)
       return false;
+   uint32_t masks[4], ref;
+   int only = -1;
+   if (!h9_stencil_state(x, p, -1, masks, &ref))
+      only = pass;
+   else if (pass > 0)
+      return false;
+   if (only >= 0)
+      h9_stencil_state(x, p, only, masks, &ref);
    uint64_t key = 0;
    if (p->dynamic & 1)
-      key ^= (uint64_t)x->stencil_masks[0] * 0x9e3779b97f4a7c15ull;
+      key ^= (uint64_t)masks[0] * 0x9e3779b97f4a7c15ull;
    if (p->dynamic & 2)
-      key ^= ((uint64_t)x->stencil_masks[1] << 8) * 0xc2b2ae3d27d4eb4full;
+      key ^= ((uint64_t)masks[1] << 8) * 0xc2b2ae3d27d4eb4full;
    if (p->dynamic & 4) {
       uint32_t b[3];
       memcpy(b, x->depth_bias, sizeof(b));
       key ^= (b[0] * 31ull + b[1]) * 31ull + b[2] + 1;
    }
    /* The hash keeps clear of the flag bits. */
-   key &= ~(H9_VARIANT_NOFLIP | H9_VARIANT_STRIP16 | H9_VARIANT_STRIP32);
+   key &= ~(H9_VARIANT_NOFLIP | H9_VARIANT_STRIP16 | H9_VARIANT_STRIP32 |
+            H9_VARIANT_CULL_FRONT | H9_VARIANT_CULL_BACK);
+   if (only == 0)
+      key |= H9_VARIANT_CULL_BACK;
+   if (only == 1)
+      key |= H9_VARIANT_CULL_FRONT;
    VkViewport vp = p->static_viewport ? p->viewport : x->viewport;
    if ((p->static_viewport || x->have_viewport) && vp.height < 0)
       key |= H9_VARIANT_NOFLIP;
    if (indexed && x->ibuf && (p->desc.primitive.topology == WGPUPrimitiveTopology_TriangleStrip ||
                               p->desc.primitive.topology == WGPUPrimitiveTopology_LineStrip))
       key |= x->itype == VK_INDEX_TYPE_UINT32 ? H9_VARIANT_STRIP32 : H9_VARIANT_STRIP16;
-   WGPURenderPipeline rp = h9_pipeline_variant(x->dev, p, key, x->stencil_masks, x->depth_bias);
+   WGPURenderPipeline rp = h9_pipeline_variant(x->dev, p, key, masks, x->depth_bias);
    if (rp != x->bound_rpipe) {
       wgpuRenderPassEncoderSetPipeline(x->rp, rp);
       x->bound_rpipe = rp;
@@ -1077,7 +1121,7 @@ h9_flush_draw(struct h9_exec *x, bool indexed)
       wgpuRenderPassEncoderSetBlendConstant(x->rp, &(WGPUColor){ bc[3], bc[3], bc[3], bc[3] });
    else
       wgpuRenderPassEncoderSetBlendConstant(x->rp, &(WGPUColor){ bc[0], bc[1], bc[2], bc[3] });
-   wgpuRenderPassEncoderSetStencilReference(x->rp, p->static_stencil_ref ? p->stencil_ref[0] : x->stencil_ref);
+   wgpuRenderPassEncoderSetStencilReference(x->rp, ref);
    return true;
 }
 
@@ -1247,7 +1291,7 @@ h9_rewrite_draw(struct h9_exec *x, bool indexed, uint32_t count, uint32_t instan
    wgpuBindGroupRelease(bg);
    h9_begin_pass(x, x->rendering, 0, NULL, 0);
 
-   if (h9_flush_draw(x, false)) {
+   for (int pass = 0; h9_flush_draw(x, false, pass); pass++) {
       wgpuRenderPassEncoderSetIndexBuffer(x->rp, out, WGPUIndexFormat_Uint32, 0, bd.size);
       wgpuRenderPassEncoderDrawIndexed(x->rp, prims * per, instances, 0,
                                        indexed ? vertex_offset : 0, first_instance);
@@ -1661,14 +1705,19 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
       memcpy(x->blend, c->u.set_blend_constants.blend_constants, sizeof(x->blend));
       break;
    case VK_CMD_SET_STENCIL_REFERENCE:
-      if (c->u.set_stencil_reference.face_mask & VK_STENCIL_FACE_FRONT_BIT)
-         x->stencil_ref = c->u.set_stencil_reference.reference;
+      for (int i = 0; i < 2; i++)
+         if (c->u.set_stencil_reference.face_mask & (i ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT))
+            x->stencil_ref[i] = c->u.set_stencil_reference.reference;
       break;
    case VK_CMD_SET_STENCIL_COMPARE_MASK:
-      x->stencil_masks[0] = c->u.set_stencil_compare_mask.compare_mask;
+      for (int i = 0; i < 2; i++)
+         if (c->u.set_stencil_compare_mask.face_mask & (i ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT))
+            x->stencil_masks[i][0] = c->u.set_stencil_compare_mask.compare_mask;
       break;
    case VK_CMD_SET_STENCIL_WRITE_MASK:
-      x->stencil_masks[1] = c->u.set_stencil_write_mask.write_mask;
+      for (int i = 0; i < 2; i++)
+         if (c->u.set_stencil_write_mask.face_mask & (i ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT))
+            x->stencil_masks[i][1] = c->u.set_stencil_write_mask.write_mask;
       break;
    case VK_CMD_SET_DEPTH_BIAS:
       x->depth_bias[0] = c->u.set_depth_bias.depth_bias_constant_factor;
@@ -1821,8 +1870,9 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
       if (x->pipeline[0] && x->pipeline[0]->rewrite && x->rp)
          h9_rewrite_draw(x, false, c->u.draw.vertex_count, c->u.draw.instance_count,
                          c->u.draw.first_vertex, 0, c->u.draw.first_instance);
-      else if (h9_flush_draw(x, false))
-         wgpuRenderPassEncoderDraw(x->rp, c->u.draw.vertex_count, c->u.draw.instance_count,
+      else
+         for (int pass = 0; h9_flush_draw(x, false, pass); pass++)
+            wgpuRenderPassEncoderDraw(x->rp, c->u.draw.vertex_count, c->u.draw.instance_count,
                                    c->u.draw.first_vertex, c->u.draw.first_instance);
       break;
    case VK_CMD_DRAW_INDEXED:
@@ -1833,15 +1883,16 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
          h9_rewrite_draw(x, true, c->u.draw_indexed.index_count, c->u.draw_indexed.instance_count,
                          c->u.draw_indexed.first_index, c->u.draw_indexed.vertex_offset,
                          c->u.draw_indexed.first_instance);
-      else if (h9_flush_draw(x, true))
-         wgpuRenderPassEncoderDrawIndexed(x->rp, c->u.draw_indexed.index_count,
+      else
+         for (int pass = 0; h9_flush_draw(x, true, pass); pass++)
+            wgpuRenderPassEncoderDrawIndexed(x->rp, c->u.draw_indexed.index_count,
                                           c->u.draw_indexed.instance_count, c->u.draw_indexed.first_index,
                                           c->u.draw_indexed.vertex_offset, c->u.draw_indexed.first_instance);
       break;
    case VK_CMD_DRAW_INDIRECT: {
       struct vk_cmd_draw_indirect *d = &c->u.draw_indirect;
       VK_FROM_HANDLE(h9_buffer, buf, d->buffer);
-      if (h9_flush_draw(x, false))
+      for (int pass = 0; h9_flush_draw(x, false, pass); pass++)
          for (uint32_t i = 0; i < d->draw_count; i++)
             wgpuRenderPassEncoderDrawIndirect(x->rp, buf->buf, d->offset + (uint64_t)i * d->stride);
       break;
@@ -1849,7 +1900,7 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
    case VK_CMD_DRAW_INDEXED_INDIRECT: {
       struct vk_cmd_draw_indexed_indirect *d = &c->u.draw_indexed_indirect;
       VK_FROM_HANDLE(h9_buffer, buf, d->buffer);
-      if (h9_flush_draw(x, true))
+      for (int pass = 0; h9_flush_draw(x, true, pass); pass++)
          for (uint32_t i = 0; i < d->draw_count; i++)
             wgpuRenderPassEncoderDrawIndexedIndirect(x->rp, buf->buf, d->offset + (uint64_t)i * d->stride);
       break;

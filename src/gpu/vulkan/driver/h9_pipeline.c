@@ -1170,6 +1170,25 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
                                                    h9_stencil_op(b->depthFailOp), h9_stencil_op(b->passOp) };
          ds->stencilReadMask = f->compareMask;
          ds->stencilWriteMask = f->writeMask;
+         const VkStencilOpState *faces[2] = { f, b };
+         bool lines = d->primitive.topology != WGPUPrimitiveTopology_TriangleList &&
+                      d->primitive.topology != WGPUPrimitiveTopology_TriangleStrip;
+         for (int i = 0; i < 2; i++) {
+            const VkStencilOpState *o = faces[i];
+            /* Points and lines are front-facing; culled faces don't count. */
+            bool used = !(i == 1 && lines) &&
+                        !(rs && (rs->cullMode & (i ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT)));
+            bool compares = o->compareOp != VK_COMPARE_OP_ALWAYS && o->compareOp != VK_COMPARE_OP_NEVER;
+            bool writes = o->failOp != VK_STENCIL_OP_KEEP || o->passOp != VK_STENCIL_OP_KEEP ||
+                          o->depthFailOp != VK_STENCIL_OP_KEEP;
+            bool replaces = o->failOp == VK_STENCIL_OP_REPLACE || o->passOp == VK_STENCIL_OP_REPLACE ||
+                            o->depthFailOp == VK_STENCIL_OP_REPLACE;
+            p->stencil_masks[i][0] = o->compareMask;
+            p->stencil_masks[i][1] = o->writeMask;
+            p->stencil_uses[i][0] = used && compares;
+            p->stencil_uses[i][1] = used && writes;
+            p->stencil_uses[i][2] = used && (compares || replaces);
+         }
          p->stencil_ref[0] = f->reference;
          p->stencil_ref[1] = b->reference;
          p->static_stencil_ref = !h9_has_dynamic(ci, VK_DYNAMIC_STATE_STENCIL_REFERENCE);
@@ -1299,6 +1318,10 @@ h9_pipeline_variant(struct h9_device *dev, struct h9_pipeline *p, uint64_t key,
       d.primitive.stripIndexFormat = WGPUIndexFormat_Uint16;
    if (key & H9_VARIANT_STRIP32)
       d.primitive.stripIndexFormat = WGPUIndexFormat_Uint32;
+   if (key & H9_VARIANT_CULL_FRONT)
+      d.primitive.cullMode = WGPUCullMode_Front;
+   if (key & H9_VARIANT_CULL_BACK)
+      d.primitive.cullMode = WGPUCullMode_Back;
    if (key & H9_VARIANT_NOFLIP) {
       if (!p->vs_noflip) {
          struct h9_tint_result res;

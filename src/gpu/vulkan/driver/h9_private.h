@@ -49,6 +49,10 @@
 /* Indexed strips: WebGPU's pipeline names the index format. */
 #define H9_VARIANT_STRIP16 (1ull << 62)
 #define H9_VARIANT_STRIP32 (1ull << 61)
+/* One face only, for faces whose stencil masks or references differ,
+ * which WebGPU shares between them. */
+#define H9_VARIANT_CULL_FRONT (1ull << 60)
+#define H9_VARIANT_CULL_BACK (1ull << 59)
 #define H9_BINDING_LIMIT H9_TINT_SAMPLER_OFFSET
 
 static inline WGPUStringView
@@ -334,6 +338,10 @@ struct h9_pipeline {
    bool constant_alpha, constant_color;  /* blend color factors that use them */
    uint32_t stencil_ref[2];
    bool static_stencil_ref;
+   /* Per face: the static compare and write masks, and which of the
+    * compare mask, write mask, and reference make a difference. */
+   uint32_t stencil_masks[2][2];
+   bool stencil_uses[2][3];
    uint32_t variant_count;
    struct h9_variant variants[8];
    /* The vertex shader as a transform feedback capture (h9_xfb.c),
