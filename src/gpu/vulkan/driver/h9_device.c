@@ -333,6 +333,10 @@ h9_get_features(const struct h9_physical_device *pdev, struct vk_features *f)
       /* VK_EXT_provoking_vertex: the last vertex provokes by rewriting
        * the draw's indices (h9_rewrite_indices). */
       .provokingVertexLast = true,
+
+      /* VK_EXT_primitive_topology_list_restart: indices compacted by a
+       * shader (h9_restart_draw). */
+      .primitiveTopologyListRestart = true,
       .transformFeedbackPreservesProvokingVertex = false,
 
       /* VK_EXT_transform_feedback: vertex shaders captured as compute
@@ -605,6 +609,7 @@ h9_physical_device_try_create(struct h9_instance *instance)
       .EXT_host_query_reset = true,
       .EXT_provoking_vertex = true,
       .EXT_transform_feedback = true,
+      .EXT_primitive_topology_list_restart = true,
    };
 
    h9_get_features(pdev, &pdev->vk.supported_features);
@@ -841,6 +846,8 @@ h9_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       wgpuComputePipelineRelease(dev->query_copy_pipeline);
       wgpuBindGroupLayoutRelease(dev->query_copy_bgl);
    }
+   if (dev->restart_pipeline)
+      wgpuComputePipelineRelease(dev->restart_pipeline);
    if (dev->rewrite_pipeline) {
       wgpuComputePipelineRelease(dev->rewrite_pipeline);
       wgpuBindGroupLayoutRelease(dev->rewrite_bgl);

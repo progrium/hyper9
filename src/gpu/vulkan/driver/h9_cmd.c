@@ -1247,8 +1247,8 @@ h9_close_compute(struct h9_exec *x)
  * (enum h9_rewrite): a compute pass between two halves of the render
  * pass turns the draw's indices, or its vertex numbers when it isn't
  * indexed, into a list whose primitives start with Vulkan's provoking
- * vertex, keeping their winding. Primitive restart isn't honored in
- * the strips and fans it rewrites, nor are indirect draws rewritten. */
+ * vertex, keeping their winding. Primitive restart in them goes through
+ * h9_restart_draw instead, and indirect draws aren't rewritten. */
 static const char h9_rewrite_wgsl[] =
    "struct P { first : u32, prims : u32, mode : u32, kind : u32 }\n"
    "var<immediate> p : P;\n"
@@ -1379,6 +1379,161 @@ h9_rewrite_draw(struct h9_exec *x, bool indexed, uint32_t count, uint32_t instan
                                        indexed ? vertex_offset : 0, first_instance);
    }
    wgpuBufferRelease(out);
+}
+
+/* Primitive restart where WebGPU doesn't honor it: list topologies, and
+ * the strips and fans h9_rewrite_draw turns into lists. One invocation
+ * walks the indices in order, assembling primitives anew after each
+ * restart index, into a list drawn indirectly with the count it found.
+ * Modes: 0 points, 1 lines, 2 line strip, 3 triangles, 4 triangle strip,
+ * 5 fan; `last` orders each primitive to start with its last vertex. */
+static const char h9_restart_wgsl[] =
+   "struct P { first : u32, count : u32, kind : u32, mode : u32, last : u32,\n"
+   "           instances : u32, base_vertex : i32, first_instance : u32 }\n"
+   "var<immediate> p : P;\n"
+   "@group(0) @binding(0) var<storage, read> src : array<u32>;\n"
+   "@group(0) @binding(1) var<storage, read_write> dst : array<u32>;\n"
+   "@group(0) @binding(2) var<storage, read_write> args : array<u32>;\n"
+   "fn idx(i : u32) -> u32 {\n"
+   "  let j = p.first + i;\n"
+   "  if (p.kind == 2u) { return src[j]; }\n"
+   "  let w = src[j / 2u];\n"
+   "  return select(w & 0xffffu, w >> 16u, (j & 1u) == 1u);\n"
+   "}\n"
+   "@compute @workgroup_size(1) fn main() {\n"
+   "  let restart = select(0xffffu, 0xffffffffu, p.kind == 2u);\n"
+   "  var k = 0u; var n = 0u; var a = 0u; var b = 0u; var c = 0u;\n"
+   "  for (var i = 0u; i < p.count; i++) {\n"
+   "    let v = idx(i);\n"
+   "    if (v == restart) { n = 0u; continue; }\n"
+   "    switch p.mode {\n"
+   "      case 0u: { dst[k] = v; k++; }\n"
+   "      case 1u: { if ((n & 1u) == 0u) { a = v; } else {\n"
+   "        dst[k] = select(a, v, p.last != 0u); dst[k + 1u] = select(v, a, p.last != 0u); k += 2u; } }\n"
+   "      case 2u: { if (n > 0u) {\n"
+   "        dst[k] = select(a, v, p.last != 0u); dst[k + 1u] = select(v, a, p.last != 0u); k += 2u; }\n"
+   "        a = v; }\n"
+   "      case 3u: { let r = n % 3u;\n"
+   "        if (r == 0u) { a = v; } else if (r == 1u) { b = v; } else if (p.last != 0u) {\n"
+   "          dst[k] = v; dst[k + 1u] = a; dst[k + 2u] = b; k += 3u;\n"
+   "        } else { dst[k] = a; dst[k + 1u] = b; dst[k + 2u] = v; k += 3u; } }\n"
+   "      case 4u: { if (n >= 2u) {\n"
+   "          let odd = ((n - 2u) & 1u) == 1u;\n"
+   "          if (p.last != 0u) { dst[k] = v; dst[k + 1u] = select(a, b, odd); dst[k + 2u] = select(b, a, odd); }\n"
+   "          else { dst[k] = select(a, b, odd); dst[k + 1u] = select(b, a, odd); dst[k + 2u] = v; }\n"
+   "          k += 3u; }\n"
+   "        a = b; b = v; }\n"
+   "      default: { if (n == 0u) { c = v; } else if (n >= 2u) {\n"
+   "          if (p.last != 0u) { dst[k] = v; dst[k + 1u] = c; dst[k + 2u] = b; }\n"
+   "          else { dst[k] = b; dst[k + 1u] = v; dst[k + 2u] = c; }\n"
+   "          k += 3u; }\n"
+   "        b = v; }\n"
+   "    }\n"
+   "    n++;\n"
+   "  }\n"
+   "  args[0] = k; args[1] = p.instances; args[2] = 0u;\n"
+   "  args[3] = bitcast<u32>(p.base_vertex); args[4] = p.first_instance;\n"
+   "}\n";
+
+/* Whether an indexed draw needs h9_restart_draw. */
+static bool
+h9_needs_restart(const struct h9_pipeline *p)
+{
+   if (!p->primitive_restart)
+      return false;
+   switch (p->topology) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+      return true;
+   default:
+      return p->rewrite != 0;
+   }
+}
+
+static void
+h9_restart_draw(struct h9_exec *x, uint32_t count, uint32_t instances, uint32_t first,
+                int32_t vertex_offset, uint32_t first_instance)
+{
+   struct h9_pipeline *p = x->pipeline[0];
+   struct h9_device *dev = x->dev;
+   if (!count || !instances || !x->ibuf || x->itype == VK_INDEX_TYPE_UINT8_KHR)
+      return;
+   uint32_t mode;
+   switch (p->topology) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: mode = 0; break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: mode = 1; break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: mode = 2; break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: mode = 3; break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: mode = 4; break;
+   default: mode = 5; break;
+   }
+   bool last = p->rewrite == H9_REWRITE_TRI_LIST_LAST || p->rewrite == H9_REWRITE_TRI_STRIP_LAST ||
+               p->rewrite == H9_REWRITE_TRI_FAN_LAST || p->rewrite == H9_REWRITE_LINE_LIST_LAST ||
+               p->rewrite == H9_REWRITE_LINE_STRIP_LAST;
+
+   if (!dev->restart_pipeline) {
+      WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+      src.code = h9_sv(h9_restart_wgsl);
+      WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+      md.nextInChain = &src.chain;
+      WGPUShaderModule mod = wgpuDeviceCreateShaderModule(dev->dev, &md);
+      WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+      cd.compute.module = mod;
+      cd.compute.entryPoint = h9_sv("main");
+      dev->restart_pipeline = wgpuDeviceCreateComputePipeline(dev->dev, &cd);
+      wgpuShaderModuleRelease(mod);
+   }
+
+   uint32_t isize = x->itype == VK_INDEX_TYPE_UINT32 ? 4 : 2;
+   WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+   bd.size = (uint64_t)count * 3 * 4 + 4;
+   bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_Index;
+   WGPUBuffer out = wgpuDeviceCreateBuffer(dev->dev, &bd);
+   WGPUBufferDescriptor ad = WGPU_BUFFER_DESCRIPTOR_INIT;
+   ad.size = 32;
+   ad.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_Indirect;
+   WGPUBuffer args = wgpuDeviceCreateBuffer(dev->dev, &ad);
+
+   uint32_t imm[8] = { (uint32_t)(x->ibuf_offset / isize) + first, count, isize == 4 ? 2 : 1, mode,
+                       last, instances, (uint32_t)vertex_offset, first_instance };
+   WGPUBindGroupEntry be[3] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+                                WGPU_BIND_GROUP_ENTRY_INIT };
+   be[0].binding = 0;
+   be[0].buffer = x->ibuf->buf;
+   be[0].size = x->ibuf->wsize;
+   be[1].binding = 1;
+   be[1].buffer = out;
+   be[1].size = bd.size;
+   be[2].binding = 2;
+   be[2].buffer = args;
+   be[2].size = ad.size;
+   WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+   bgd.layout = wgpuComputePipelineGetBindGroupLayout(dev->restart_pipeline, 0);
+   bgd.entryCount = 3;
+   bgd.entries = be;
+   WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev->dev, &bgd);
+   wgpuBindGroupLayoutRelease(bgd.layout);
+
+   h9_end_passes(x);
+   WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+   WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(x->enc, &cd);
+   wgpuComputePassEncoderSetPipeline(c, dev->restart_pipeline);
+   wgpuComputePassEncoderSetBindGroup(c, 0, bg, 0, NULL);
+   wgpuComputePassEncoderSetImmediates(c, 0, imm, sizeof(imm));
+   wgpuComputePassEncoderDispatchWorkgroups(c, 1, 1, 1);
+   wgpuComputePassEncoderEnd(c);
+   wgpuComputePassEncoderRelease(c);
+   wgpuBindGroupRelease(bg);
+   h9_begin_pass(x, x->rendering, 0, NULL, 0);
+
+   for (int pass = 0; h9_flush_draw(x, false, pass); pass++) {
+      wgpuRenderPassEncoderSetIndexBuffer(x->rp, out, WGPUIndexFormat_Uint32, 0, bd.size);
+      wgpuRenderPassEncoderDrawIndexedIndirect(x->rp, args, 0);
+   }
+   wgpuBufferRelease(out);
+   wgpuBufferRelease(args);
 }
 
 /* vkCmdCopyQueryPoolResults: the pool's results, laid out as Vulkan asks
@@ -1961,7 +2116,11 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
       h9_xfb_draw(x, true, c->u.draw_indexed.index_count, c->u.draw_indexed.instance_count,
                   c->u.draw_indexed.first_index, c->u.draw_indexed.vertex_offset,
                   c->u.draw_indexed.first_instance);
-      if (x->pipeline[0] && x->pipeline[0]->rewrite && x->rp)
+      if (x->pipeline[0] && h9_needs_restart(x->pipeline[0]) && x->rp)
+         h9_restart_draw(x, c->u.draw_indexed.index_count, c->u.draw_indexed.instance_count,
+                         c->u.draw_indexed.first_index, c->u.draw_indexed.vertex_offset,
+                         c->u.draw_indexed.first_instance);
+      else if (x->pipeline[0] && x->pipeline[0]->rewrite && x->rp)
          h9_rewrite_draw(x, true, c->u.draw_indexed.index_count, c->u.draw_indexed.instance_count,
                          c->u.draw_indexed.first_index, c->u.draw_indexed.vertex_offset,
                          c->u.draw_indexed.first_instance);

@@ -128,6 +128,7 @@ struct h9_device {
    /* Buffers whose memory lives in the guest. */
    struct list_head host_buffers;
    WGPUBindGroupLayout empty_bgl;
+   WGPUComputePipeline restart_pipeline;  /* h9_restart_draw */
    WGPUBuffer dummy_buffer;
    /* Built-in shaders for clears and blits. */
    WGPUShaderModule blit_module;
