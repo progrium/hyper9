@@ -27,6 +27,8 @@
 # Environment:
 #   ENGINE   h9's --engine (default: sud on Linux without /dev/kvm, else auto)
 #   THREADS  CPU threads for both runs (default: all of the host's)
+#   MEMORY   h9's --memory for the guest (default 4G: the model and
+#            llama.cpp's buffers don't fit h9's default 1 GB)
 #   PROMPT   the completion's prompt
 #   NGEN     tokens the completion generates (default 64)
 #   BENCH    llama-bench's arguments (default: -p 128 -n 64 -r 3)
@@ -48,6 +50,7 @@ esac
 mcpu=${MCPU:-$mcpu}
 if [ "$(uname)" = Linux ] && [ ! -w /dev/kvm ]; then engine=${ENGINE:-sud}; else engine=${ENGINE:-auto}; fi
 threads=${THREADS:-$(getconf _NPROCESSORS_ONLN)}
+memory=${MEMORY:-4G}
 prompt=${PROMPT:-"Explain in one paragraph why the sky is blue."}
 ngen=${NGEN:-64}
 bench=${BENCH:-"-p 128 -n 64 -r 3"}
@@ -86,12 +89,22 @@ if(NOT TARGET dawn::webgpu_dawn)
 endif()
 set(Dawn_FOUND TRUE)
 EOF
-x86=()
-[ $arch = amd64 ] && x86=(-DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON)
+flags=()
+[ $arch = amd64 ] && flags=(-DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON)
+# On a Mac, CMake would pass Apple flags (-arch, -isysroot) to the Linux
+# compiler unless it knows the build is for Linux, and Apple's ranlib
+# breaks archives of ELF objects, so zig's ar and ranlib make them.
+if [ "$(uname)" = Darwin ]; then
+	for t in ar ranlib; do
+		printf '#!/bin/sh\nexec zig %s "$@"\n' "$t" >"$work/zig-$t"
+		chmod +x "$work/zig-$t"
+	done
+	flags+=(-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=$zarch -DCMAKE_AR="$work/zig-ar" -DCMAKE_RANLIB="$work/zig-ranlib")
+fi
 if [ ! -f "$work/build/build.ninja" ]; then
 	cmake -S "$src" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_C_COMPILER="$work/zig-cc" -DCMAKE_CXX_COMPILER="$work/zig-c++" \
-		-DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF "${x86[@]}" -DGGML_OPENMP=OFF \
+		-DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF ${flags[@]+"${flags[@]}"} -DGGML_OPENMP=OFF \
 		-DGGML_WEBGPU=ON -DDawn_DIR="$work/cmake" \
 		-DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
 		-DLLAMA_BUILD_TESTS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' >/dev/null
@@ -123,13 +136,13 @@ ln -f "$model" "$work/run/model.gguf" 2>/dev/null || cp "$model" "$work/run/mode
 
 # --- the runs ------------------------------------------------------------
 
-guest() { "$h9" --engine "$engine" "$@"; }
+guest() { "$h9" --engine "$engine" --memory "$memory" "$@"; }
 run() { # run cpu|gpu PROGRAM ARGS...
 	local how=$1 prog=$2
 	shift 2
 	local gpu=() ngl=0
 	[ "$how" = gpu ] && gpu=(--gpu) ngl=99
-	guest "${gpu[@]}" --dir "$root:#L" --cwd "$work/run" "/mnt/term/cwd/$prog" "$@" -ngl $ngl
+	guest ${gpu[@]+"${gpu[@]}"} --dir "$root:#L" --cwd "$work/run" "/mnt/term/cwd/$prog" "$@" -ngl $ngl
 }
 
 echo "llama-gpu-demo: $(basename "$model") on $arch, engine $engine, $threads threads"
@@ -143,15 +156,23 @@ for how in cpu gpu; do
 	echo "== $how: llama-completion, greedy"
 	# llama-completion writes its text to standard error with its log:
 	# the text is the lines from the prompt to the next log line.
-	run $how llama-completion -m /mnt/term/cwd/model.gguf -t "$threads" -no-cnv --temp 0 -n "$ngen" -p "$prompt" \
+	# A 2048-token context: the model's own (32768) needs about 400 MB
+	# of KV cache, which with the weights is over h9's 1 GiB --gpu-memory.
+	run $how llama-completion -m /mnt/term/cwd/model.gguf -t "$threads" -no-cnv -c 2048 --temp 0 -n "$ngen" -p "$prompt" \
 		>"$work/completion-$how.log" 2>&1 || true
 	awk -v p="${prompt%%$'\n'*}" 'index($0, p) == 1 { on = 1 } on && /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ [IWE] / { exit } on' \
 		"$work/completion-$how.log" | tee "$work/completion-$how.txt"
-	grep -E 'prompt eval time|^.* eval time' "$work/completion-$how.log" | sed 's/^.*common_perf_print: */  /'
+	grep -E 'prompt eval time|^.* eval time' "$work/completion-$how.log" | sed 's/^.*common_perf_print: */  /' || true
 done
 
-# llama-bench's rows: "| model | size | params | backend | ngl | test | t/s |".
-tps() { awk -F'|' -v t="$2" '$7 ~ t { gsub(/ /, "", $8); split($8, a, "±"); print a[1] }' "$work/bench-$1.md" 2>/dev/null; }
+# llama-bench's rows are a Markdown table whose columns vary with
+# llama.cpp's version and backend (this one has "threads"), so the
+# "test" and "t/s" columns are found by their headers.
+tps() {
+	awk -F'|' -v t="$2" '
+		/\| *model *\|/ { for (i = 1; i <= NF; i++) { h = $i; gsub(/ /, "", h); if (h == "test") ct = i; if (h == "t/s") cs = i } next }
+		ct && $ct ~ t { v = $cs; gsub(/ /, "", v); split(v, a, "±"); print a[1] }' "$work/bench-$1.md" 2>/dev/null
+}
 echo
 echo "== tokens/sec (llama-bench)"
 printf '%-8s %12s %12s\n' "" "prompt" "generation"
