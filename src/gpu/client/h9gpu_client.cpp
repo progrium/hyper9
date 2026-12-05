@@ -363,9 +363,128 @@ struct Wrap<Member, R (*)(A...)> {
     }
 };
 
+// ImplicitDeviceSynchronization says a device can be used from several
+// threads at once. Dawn Wire never passes it through (it's on the wire's
+// list of native-only features), but this library takes one lock around
+// every call, so it holds for every device made through it: report it on
+// every adapter and device, and take it out of a device request before
+// the wire sees it. Programs written for native Dawn ask for it (llama.cpp's
+// ggml-webgpu won't use an adapter without it).
+constexpr WGPUFeatureName kImplicitSync = WGPUFeatureName_ImplicitDeviceSynchronization;
+
+// The feature arrays handed out with kImplicitSync added: ours to free,
+// not the client's.
+std::vector<const WGPUFeatureName*>& OwnFeatureArrays() {
+    static auto* v = new std::vector<const WGPUFeatureName*>;
+    return *v;
+}
+
+void AddImplicitSync(WGPUSupportedFeatures* f) {
+    if (f == nullptr) return;
+    for (size_t i = 0; i < f->featureCount; i++)
+        if (f->features[i] == kImplicitSync) return;
+    auto* a = static_cast<WGPUFeatureName*>(malloc((f->featureCount + 1) * sizeof(WGPUFeatureName)));
+    if (a == nullptr) return;
+    std::copy(f->features, f->features + f->featureCount, a);
+    a[f->featureCount] = kImplicitSync;
+    gClient.supportedFeaturesFreeMembers(*f);
+    f->features = a;
+    f->featureCount++;
+    OwnFeatureArrays().push_back(a);
+}
+
+void AdapterGetFeatures(WGPUAdapter adapter, WGPUSupportedFeatures* features) {
+    Api g(false);
+    gClient.adapterGetFeatures(adapter, features);
+    AddImplicitSync(features);
+}
+
+void DeviceGetFeatures(WGPUDevice device, WGPUSupportedFeatures* features) {
+    Api g(false);
+    gClient.deviceGetFeatures(device, features);
+    AddImplicitSync(features);
+}
+
+void SupportedFeaturesFreeMembers(WGPUSupportedFeatures features) {
+    Api g(false);
+    auto& own = OwnFeatureArrays();
+    auto it = std::find(own.begin(), own.end(), features.features);
+    if (it == own.end()) return gClient.supportedFeaturesFreeMembers(features);
+    own.erase(it);
+    free(const_cast<WGPUFeatureName*>(features.features));
+}
+
+WGPUBool AdapterHasFeature(WGPUAdapter adapter, WGPUFeatureName f) {
+    Api g(false);
+    return f == kImplicitSync || gClient.adapterHasFeature(adapter, f);
+}
+
+WGPUBool DeviceHasFeature(WGPUDevice device, WGPUFeatureName f) {
+    Api g(false);
+    return f == kImplicitSync || gClient.deviceHasFeature(device, f);
+}
+
+// Dawn's toggles (WGPUDawnTogglesDescriptor) are native-only: the wire
+// client refuses an instance descriptor that chains them, and h9's server
+// drops whatever toggles a guest sends with an adapter or device request
+// and applies its own. Programs written for native Dawn chain them anyway
+// (llama.cpp's ggml-webgpu does, on all three), so they're taken out of
+// the chain here. NoToggles unlinks them for the length of one call and
+// puts them back after: the chain is the caller's.
+class NoToggles {
+  public:
+    explicit NoToggles(WGPUChainedStruct** link) {
+        while (*link != nullptr) {
+            WGPUChainedStruct* s = *link;
+            if (s->sType == WGPUSType_DawnTogglesDescriptor) {
+                mUnlinked.push_back({link, s});
+                *link = s->next;
+            } else {
+                link = &s->next;
+            }
+        }
+    }
+    ~NoToggles() {
+        for (auto it = mUnlinked.rbegin(); it != mUnlinked.rend(); ++it) *it->link = it->s;
+    }
+
+  private:
+    struct Unlinked {
+        WGPUChainedStruct** link;
+        WGPUChainedStruct* s;
+    };
+    std::vector<Unlinked> mUnlinked;
+};
+
 WGPUInstance CreateInstance(const WGPUInstanceDescriptor* desc) {
     Api g(true);
-    return Connect(desc);
+    if (desc == nullptr) return Connect(desc);
+    WGPUInstanceDescriptor d = *desc;
+    NoToggles nt(&d.nextInChain);
+    return Connect(&d);
+}
+
+WGPUFuture InstanceRequestAdapter(WGPUInstance inst, const WGPURequestAdapterOptions* options,
+                                  WGPURequestAdapterCallbackInfo info) {
+    Api g(true);
+    if (options == nullptr) return gClient.instanceRequestAdapter(inst, options, info);
+    WGPURequestAdapterOptions o = *options;
+    NoToggles nt(&o.nextInChain);
+    return gClient.instanceRequestAdapter(inst, &o, info);
+}
+
+WGPUFuture AdapterRequestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor* desc,
+                                WGPURequestDeviceCallbackInfo info) {
+    Api g(true);
+    if (desc == nullptr) return gClient.adapterRequestDevice(adapter, desc, info);
+    WGPUDeviceDescriptor d = *desc;
+    NoToggles nt(&d.nextInChain);
+    std::vector<WGPUFeatureName> feats;
+    for (size_t i = 0; i < d.requiredFeatureCount; i++)
+        if (d.requiredFeatures[i] != kImplicitSync) feats.push_back(d.requiredFeatures[i]);
+    d.requiredFeatures = feats.data();
+    d.requiredFeatureCount = feats.size();
+    return gClient.adapterRequestDevice(adapter, &d, info);
 }
 
 // WaitAny with a timeout waits here, with the lock released, for the reader
@@ -420,6 +539,13 @@ DawnProcTable MakeProcs() {
 #include "wrap.inc"
 #undef X
     p.createInstance = CreateInstance;
+    p.instanceRequestAdapter = InstanceRequestAdapter;
+    p.adapterRequestDevice = AdapterRequestDevice;
+    p.adapterGetFeatures = AdapterGetFeatures;
+    p.deviceGetFeatures = DeviceGetFeatures;
+    p.supportedFeaturesFreeMembers = SupportedFeaturesFreeMembers;
+    p.adapterHasFeature = AdapterHasFeature;
+    p.deviceHasFeature = DeviceHasFeature;
     p.instanceWaitAny = InstanceWaitAny;
     p.getProcAddress = GetProcAddress;
     return p;

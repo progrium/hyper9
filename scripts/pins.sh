@@ -300,3 +300,10 @@ DAWN_REV=a8085ae401b810dd83014e3170a0523382193c82
 # scripts/vulkan-driver.sh. The mesa-26.3.1 tag.
 MESA_REPO=https://gitlab.freedesktop.org/mesa/mesa.git
 MESA_REV=fec8830e9c94b1d67f3d8469467d5529fb2978cd
+
+# llama.cpp, for the GPU device's demo (scripts/llama-gpu-demo.sh): built
+# for the guest with ggml's WebGPU backend over libwebgpu_h9. Its
+# ggml-webgpu follows Dawn's webgpu.h closely, so a bump here may need a
+# Dawn bump too.
+LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp
+LLAMA_CPP_REV=0a069810e605f3d5486bfea489164dba46647614

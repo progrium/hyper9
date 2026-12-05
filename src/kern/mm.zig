@@ -1071,6 +1071,45 @@ pub const Mm = struct {
         try m.refreshRange(start - start % chunk_size, std.mem.alignForward(u64, end, chunk_size));
     }
 
+    /// After an unmap of [start, end) that took part of a MAP_SHARED
+    /// mapping (`insertShared`), pads the freed pages in the chunks at its
+    /// ends where a shared mapping is left: those pages are the shared
+    /// chunk's (a file's, for a file mapping), which unmap leaves as they
+    /// are, so a mapping placed there later would see them rather than
+    /// zeros. insertShared pads a new mapping's chunks the same way, and
+    /// dropPads takes the pads out with the last of it. A program that
+    /// unmaps the parts of a mapped file it doesn't need, as llama.cpp
+    /// does a model's header, would otherwise get the file's bytes in its
+    /// next anonymous mapping. munmap and a shrinking mremap call it, not
+    /// MAP_FIXED, which unmaps to map over the same pages.
+    pub fn padShared(m: *Mm, start: u64, end: u64) Error!void {
+        if (start >= end) return;
+        m.lockSpin();
+        defer m.lock.unlock();
+        const first = start / chunk_size;
+        const last = (end - 1) / chunk_size;
+        for ([2]u64{ first, last }, 0..) |ci, k| {
+            if (k == 1 and last == first) break;
+            const cs = ci * chunk_size;
+            const ce = cs + chunk_size;
+            var i = m.indexAfter(cs);
+            if (i > 0 and m.vmas.items[i - 1].end > cs) i -= 1;
+            const left: ?Vma = while (i < m.vmas.items.len and m.vmas.items[i].start < ce) : (i += 1) {
+                const x = m.vmas.items[i];
+                if (x.shared and !x.pad) break x;
+            } else null;
+            var pad = left orelse continue;
+            pad.start = @max(start, cs);
+            pad.end = @min(end, ce);
+            if (!m.isFree(pad.start, pad.end)) continue;
+            pad.pad = true;
+            pad.prot = .none;
+            pad.name = .{};
+            pad.src = null;
+            try m.vmas.insert(m.gpa, m.indexAfter(pad.start), pad);
+        }
+    }
+
     /// Takes the overlays out of [start, end), splitting any that
     /// straddle its ends, after their VMAs went.
     fn trimOverlays(m: *Mm, start: u64, end: u64) Error!void {
@@ -2404,6 +2443,34 @@ test "maps joins a file mapping's pieces, and nothing else" {
     c = b;
     c.kind = .anon;
     try testing.expect(!Mm.joins(a, c));
+}
+
+test "an unmap of part of a shared mapping pads the pages it frees in the chunks the mapping keeps" {
+    const gpa = testing.allocator;
+    var m: Mm = undefined;
+    m.gpa = gpa;
+    m.vmas = .empty;
+    defer m.vmas.deinit(gpa);
+    m.lock = .unlocked;
+    // A shared file mapping over chunks 1 to 3, unmapped up to 0xb000
+    // into chunk 2: the rest of chunk 2 is still the mapping's.
+    const cs = chunk_size;
+    const v: Vma = .{ .start = 2 * cs + 0xb000, .end = 4 * cs, .prot = .{ .read = true }, .kind = .file, .shared = true, .name = .init("/m.gguf") };
+    try m.vmas.append(gpa, v);
+    try m.padShared(cs, 2 * cs + 0xb000);
+    // Chunk 1 is all free: nothing of the mapping is left in it.
+    try testing.expect(m.isFree(cs, 2 * cs));
+    // Chunk 2's freed pages are padded, so no mapping lands there.
+    try testing.expect(!m.isFree(2 * cs, 2 * cs + 0xb000));
+    try testing.expectEqual(@as(usize, 2), m.vmas.items.len);
+    const pad = m.vmas.items[0];
+    try testing.expect(pad.pad and pad.shared);
+    try testing.expectEqual(2 * cs, pad.start);
+    try testing.expectEqual(2 * cs + 0xb000, pad.end);
+    try testing.expectEqual(@as(usize, 0), pad.name.slice().len);
+    // A free range of a chunk's size is found below the mapping, not
+    // ending in chunk 2.
+    try testing.expectEqual(@as(?u64, cs), m.findFree(cs, 0, 4 * cs));
 }
 
 test "a walk over a range finds its allocated chunks in order, one index at a time or by the chunks a huge range holds" {

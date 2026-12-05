@@ -242,6 +242,7 @@ h9_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    instance->vk.physical_devices.enumerate = h9_enumerate_physical_devices;
    instance->vk.physical_devices.destroy = h9_destroy_physical_device;
    instance->debug = getenv("H9VK_DEBUG") != NULL;
+   instance->vk.enable_debug_logging = instance->debug;
 
    WGPUInstanceFeatureName feats[] = { WGPUInstanceFeatureName_TimedWaitAny };
    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
@@ -354,7 +355,10 @@ h9_get_properties(const struct h9_physical_device *pdev, struct vk_properties *p
 
    *p = (struct vk_properties){
       .apiVersion = H9_API_VERSION,
-      .driverVersion = 1,
+      /* Mesa's version, as Mesa's drivers report it: Chrome's GPU driver
+       * bug list takes an older Mesa (this said 0.0.1) for one that
+       * needs workarounds, among them one that turns WebGL 2 off. */
+      .driverVersion = vk_get_driver_version(),
       .vendorID = 0x10005, /* VK_VENDOR_ID_MESA */
       .deviceID = 0x0009,
       .deviceType = VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU,
