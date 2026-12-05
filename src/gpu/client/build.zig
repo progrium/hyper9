@@ -210,8 +210,9 @@ pub fn program(b: *std.Build, dawn: []const u8, g: Gen, lib: *std.Build.Step.Com
     return exe;
 }
 
-// addSteps adds `gpu-client`.
-pub fn addSteps(b: *std.Build) void {
+// addSteps adds `gpu-client`, and returns Dawn's source for others that
+// build from it.
+pub fn addSteps(b: *std.Build) []const u8 {
     const step = b.step("gpu-client", "Build libwebgpu_h9, the guest's webgpu.h over Dawn Wire, and its test programs for amd64 and arm64 Linux, glibc and musl, into zig-out/gpu-client (design/gpu-device.md; -Ddawn-src)");
     const dawn = b.option([]const u8, "dawn-src", "Dawn's source at the pinned revision, for gpu-client (default .local/src/dawn)") orelse
         b.pathJoin(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, ".local/src/dawn" });
@@ -230,4 +231,5 @@ pub fn addSteps(b: *std.Build) void {
             step.dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = dest } }).step);
         }
     }
+    return dawn;
 }

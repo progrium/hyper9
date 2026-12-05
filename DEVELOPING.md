@@ -327,6 +327,17 @@ compare with lavapipe's). Build their shaders with `glslangValidator -V`.
 a build of the Vulkan CTS (`deqp-vk`), with `H9_ICD` naming the driver's
 manifest, and writes each case's result as JSON.
 
+`zig build vulkan-driver` cross-compiles the driver's Tint library,
+`libh9_tint.so`, for the guests: amd64 and arm64, against glibc (2.28
+and later) and musl, into `zig-out/vulkan-driver/<arch>-<libc>/`. It
+builds from the same Dawn checkout as `gpu-client` (`-Ddawn-src`), applies
+`src/gpu/vulkan/tint/tint.patch` to it as `scripts/vulkan-driver.sh` does,
+and makes SPIRV-Tools' tables with `src/gpu/vulkan/tint/gen_spirv_tools.py`.
+`src/gpu/vulkan/tint/sources.txt` lists the files Dawn's CMake build
+compiles for the library; after moving the Dawn pin, regenerate it from
+`ninja -C .local/vulkan-driver/dawn -t commands h9_tint`. The driver
+itself isn't cross-compiled yet.
+
 ### Wayland
 
 h9wl, the Wayland compositor for Linux guests

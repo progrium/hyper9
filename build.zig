@@ -1254,7 +1254,8 @@ pub fn build(b: *std.Build) void {
     b.graph.poisonCache();
     const target = b.standardTargetOptions(.{});
     // libwebgpu_h9, the guest's webgpu.h (design/gpu-device.md).
-    @import("src/gpu/client/build.zig").addSteps(b);
+    const dawn_src = @import("src/gpu/client/build.zig").addSteps(b);
+    @import("src/gpu/vulkan/build.zig").addSteps(b, dawn_src);
     @import("src/h9wl/build.zig").addSteps(b);
     const optimize = b.standardOptimizeOption(.{});
     const os = target.result.os.tag;
