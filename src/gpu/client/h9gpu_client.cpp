@@ -31,6 +31,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -51,6 +52,17 @@ constexpr size_t kFrameMax = 16u << 20;
 constexpr size_t kHeader = 4;
 
 bool gDebug = false;
+bool gTraceCalls = false;
+bool gRemoteDone = false;  // H9_GPU_LOCAL_DONE=0: every work-done goes to the server  // H9_GPU_DEBUG=2: every call, by name
+
+// The proc's name, from Wrap<&DawnProcTable::name, ...>'s signature.
+void TraceCall(const char* pretty) {
+    const char* p = strstr(pretty, "&DawnProcTable::");
+    if (p == nullptr) return;
+    p += 16;
+    size_t n = strcspn(p, ",>] ");
+    fprintf(stderr, "libwebgpu_h9: call %.*s\n", int(n), p);
+}
 bool gFlushAll = false;
 
 #define DBG(...)                                        \
@@ -358,6 +370,7 @@ template <auto Member, typename R, typename... A>
 struct Wrap<Member, R (*)(A...)> {
     template <bool Flush>
     static R Call(A... a) {
+        if (gTraceCalls) TraceCall(__PRETTY_FUNCTION__);
         Api g(Flush);
         return (gClient.*Member)(a...);
     }
@@ -487,11 +500,145 @@ WGPUFuture AdapterRequestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor*
     return gClient.adapterRequestDevice(adapter, &d, info);
 }
 
+// Queue work done without a round trip. Programs wait for their queue's
+// work far more often than they submit any: llama.cpp's scheduler waits
+// after each input it writes, a dozen times a token, with nothing
+// submitted since the last wait. Natively that's a check of a counter;
+// over the wire each one is a round trip, two guest thread wakeups that
+// cost far more than the GPU's work. So the library keeps, per queue, how
+// many submits it has sent and how many a work-done callback from the
+// server has covered. When every submit is covered, a new
+// OnSubmittedWorkDone is done already: its future is the library's own
+// (kLocalFuture set) and completes at once. Writes (WriteBuffer,
+// WriteTexture) aren't submits: everything that could observe them, a
+// later submit or map, is ordered after them on the server anyway.
+constexpr uint64_t kLocalFuture = uint64_t(1) << 63;
+
+struct QueueState {
+    uint64_t submitted = 0;  // submits sent
+    uint64_t done = 0;       // submits a work-done callback has covered
+};
+std::vector<std::pair<WGPUQueue, QueueState>>& Queues() {
+    static auto* v = new std::vector<std::pair<WGPUQueue, QueueState>>;
+    return *v;
+}
+QueueState& StateOf(WGPUQueue q) {
+    for (auto& e : Queues())
+        if (e.first == q) return e.second;
+    Queues().push_back({q, {}});
+    return Queues().back().second;
+}
+
+// A local future whose callback waits for WaitAny or ProcessEvents.
+struct LocalDone {
+    uint64_t id;
+    WGPUQueueWorkDoneCallbackInfo info;
+};
+std::vector<LocalDone>& LocalPending() {
+    static auto* v = new std::vector<LocalDone>;
+    return *v;
+}
+uint64_t gNextLocal = 0;
+
+void FireLocal(const WGPUQueueWorkDoneCallbackInfo& info) {
+    if (info.callback != nullptr)
+        info.callback(WGPUQueueWorkDoneStatus_Success, WGPUStringView{nullptr, 0}, info.userdata1, info.userdata2);
+}
+
+// Runs the pending local callbacks that `pick` accepts. Called with the
+// lock held, as the client runs its own callbacks.
+template <typename Pick>
+void FireLocalPending(Pick pick) {
+    auto& v = LocalPending();
+    for (size_t i = 0; i < v.size();) {
+        if (pick(v[i])) {
+            LocalDone d = v[i];
+            v.erase(v.begin() + i);
+            FireLocal(d.info);
+        } else {
+            i++;
+        }
+    }
+}
+
+struct RemoteDone {
+    WGPUQueue queue;
+    uint64_t covers;
+    WGPUQueueWorkDoneCallbackInfo orig;
+};
+
+void OnRemoteDone(WGPUQueueWorkDoneStatus status, WGPUStringView message, void* u1, void*) {
+    std::unique_ptr<RemoteDone> r(static_cast<RemoteDone*>(u1));
+    if (status == WGPUQueueWorkDoneStatus_Success) {
+        QueueState& qs = StateOf(r->queue);
+        qs.done = std::max(qs.done, r->covers);
+    }
+    if (r->orig.callback != nullptr) r->orig.callback(status, message, r->orig.userdata1, r->orig.userdata2);
+}
+
+void QueueSubmit(WGPUQueue queue, size_t count, const WGPUCommandBuffer* commands) {
+    Api g(true);
+    StateOf(queue).submitted++;
+    gClient.queueSubmit(queue, count, commands);
+}
+
+WGPUFuture QueueOnSubmittedWorkDone(WGPUQueue queue, WGPUQueueWorkDoneCallbackInfo info) {
+    Api g(true);
+    QueueState& qs = StateOf(queue);
+    if (qs.done == qs.submitted && !gRemoteDone) {
+        uint64_t id = kLocalFuture | ++gNextLocal;
+        if (info.mode == WGPUCallbackMode_AllowSpontaneous) {
+            FireLocal(info);
+        } else {
+            LocalPending().push_back({id, info});
+        }
+        return WGPUFuture{id};
+    }
+    auto* r = new RemoteDone{queue, qs.submitted, info};
+    WGPUQueueWorkDoneCallbackInfo w = info;
+    w.callback = OnRemoteDone;
+    w.userdata1 = r;
+    w.userdata2 = nullptr;
+    return gClient.queueOnSubmittedWorkDone(queue, w);
+}
+
+void InstanceProcessEvents(WGPUInstance inst) {
+    Api g(true);
+    gClient.instanceProcessEvents(inst);
+    FireLocalPending([](const LocalDone& d) { return d.info.mode == WGPUCallbackMode_AllowProcessEvents; });
+}
+
+// WaitAny over futures some of which are local: those are complete, so
+// it returns at once, after asking the client about the rest without
+// waiting.
+WGPUWaitStatus WaitAnyWithLocal(WGPUInstance inst, size_t count, WGPUFutureWaitInfo* futures) {
+    Api g(true);
+    std::vector<WGPUFutureWaitInfo> remote;
+    for (size_t i = 0; i < count; i++) {
+        if (futures[i].future.id & kLocalFuture) {
+            futures[i].completed = true;
+            uint64_t id = futures[i].future.id;
+            FireLocalPending([id](const LocalDone& d) { return d.id == id; });
+        } else {
+            remote.push_back(futures[i]);
+        }
+    }
+    if (!remote.empty()) {
+        gClient.instanceWaitAny(inst, remote.size(), remote.data(), 0);
+        size_t k = 0;
+        for (size_t i = 0; i < count; i++)
+            if (!(futures[i].future.id & kLocalFuture)) futures[i].completed = remote[k++].completed;
+    }
+    return WGPUWaitStatus_Success;
+}
+
 // WaitAny with a timeout waits here, with the lock released, for the reader
 // thread to handle more of the server's commands, and asks the client again
 // without a timeout each time. The client's own timed wait would hold the
 // lock the reader needs.
 WGPUWaitStatus InstanceWaitAny(WGPUInstance inst, size_t count, WGPUFutureWaitInfo* futures, uint64_t timeoutNS) {
+    for (size_t i = 0; i < count; i++)
+        if (futures[i].future.id & kLocalFuture) return WaitAnyWithLocal(inst, count, futures);
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     for (;;) {
@@ -505,7 +652,12 @@ WGPUWaitStatus InstanceWaitAny(WGPUInstance inst, size_t count, WGPUFutureWaitIn
             Api g(true);
             st = gClient.instanceWaitAny(inst, count, futures, 0);
         }
-        if (st != WGPUWaitStatus_TimedOut || timeoutNS == 0) return st;
+        if (st != WGPUWaitStatus_TimedOut || timeoutNS == 0) {
+            if (gTraceCalls)
+                fprintf(stderr, "libwebgpu_h9: waitAny %lld us\n",
+                        (long long)std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
+            return st;
+        }
         std::unique_lock<std::mutex> l(G().evmu);
         auto pred = [&] { return G().handled != seen; };
         if (timeoutNS == UINT64_MAX) {
@@ -547,6 +699,9 @@ DawnProcTable MakeProcs() {
     p.adapterHasFeature = AdapterHasFeature;
     p.deviceHasFeature = DeviceHasFeature;
     p.instanceWaitAny = InstanceWaitAny;
+    p.instanceProcessEvents = InstanceProcessEvents;
+    p.queueSubmit = QueueSubmit;
+    p.queueOnSubmittedWorkDone = QueueOnSubmittedWorkDone;
     p.getProcAddress = GetProcAddress;
     return p;
 }
@@ -554,6 +709,9 @@ DawnProcTable MakeProcs() {
 __attribute__((constructor)) void Init() {
     const char* d = getenv("H9_GPU_DEBUG");
     gDebug = d && *d && strcmp(d, "0") != 0;
+    gTraceCalls = d && strcmp(d, "2") == 0;
+    const char* ld = getenv("H9_GPU_LOCAL_DONE");
+    gRemoteDone = ld && strcmp(ld, "0") == 0;
     const char* f = getenv("H9_GPU_FLUSH");
     gFlushAll = f && strcmp(f, "all") == 0;
     static DawnProcTable procs = MakeProcs();

@@ -169,8 +169,15 @@ pub fn tsleepinit() void {
 /// 9front's tsleep; or, if a note arrives, returns error.Interrupted
 /// with "interrupted" as the error string.
 pub fn tsleep(r: *c.Rendez, f: Cond, arg: ?*anyopaque, ms: c_uint) Error!void {
+    return tsleepNs(r, f, arg, @as(u64, ms) * 1000000);
+}
+
+/// tsleep with the timeout in nanoseconds, for the kprocs that poll
+/// faster than a millisecond (#G's, while the GPU finishes work a guest
+/// is waiting on). How close to it the wakeup comes is the host's.
+pub fn tsleepNs(r: *c.Rendez, f: Cond, arg: ?*anyopaque, ns: u64) Error!void {
     var t: Timer = .{ .r = r, .@"fn" = f, .arg = arg };
-    t.when = c.h9_tnow() + @as(u64, ms) * 1000000;
+    t.when = c.h9_tnow() +| ns;
     tadd(&t);
     defer tdel(&t);
     try sync.sleep(r, tfn, &t);

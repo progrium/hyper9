@@ -290,7 +290,10 @@ The library looks for the device at `$H9_GPU`, `/dev/gpu`, then
 `/9/dev/gpu`. `H9_GPU_DEBUG=1` logs each frame to standard error, and
 `H9_GPU_FLUSH=all` sends commands after every call instead of only after
 the ones a program can wait on (submits, `Async` calls, `ProcessEvents`,
-and `WaitAny`).
+and `WaitAny`). `H9_GPU_DEBUG=2` also logs every call by name, and how long each
+`WaitAny` took. A queue's `OnSubmittedWorkDone` is answered in the guest,
+without a round trip, while no submit is outstanding;
+`H9_GPU_LOCAL_DONE=0` sends every one to the server.
 
 `zig-out/gpu-client/include` also has `webgpu/webgpu.h` and
 `webgpu/webgpu_cpp.h` at the pin, for building guest programs against
