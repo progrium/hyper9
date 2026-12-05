@@ -141,9 +141,12 @@ for how in cpu gpu; do
 	run $how llama-bench -m /mnt/term/cwd/model.gguf -t "$threads" $bench 2> >(grep -v 'artificially reduced' >&2) |
 		tee "$work/bench-$how.md"
 	echo "== $how: llama-completion, greedy"
+	# llama-completion writes its text to standard error with its log:
+	# the text is the lines from the prompt to the next log line.
 	run $how llama-completion -m /mnt/term/cwd/model.gguf -t "$threads" -no-cnv --temp 0 -n "$ngen" -p "$prompt" \
-		2>"$work/completion-$how.log" | tee "$work/completion-$how.txt"
-	echo
+		>"$work/completion-$how.log" 2>&1 || true
+	awk -v p="${prompt%%$'\n'*}" 'index($0, p) == 1 { on = 1 } on && /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ [IWE] / { exit } on' \
+		"$work/completion-$how.log" | tee "$work/completion-$how.txt"
 	grep -E 'prompt eval time|^.* eval time' "$work/completion-$how.log" | sed 's/^.*common_perf_print: */  /'
 done
 

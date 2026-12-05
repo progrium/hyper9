@@ -229,6 +229,7 @@ pub fn addSteps(b: *std.Build) Built {
         step.dependOn(&b.addInstallFileWithDir(.{ .cwd_relative = b.pathJoin(&.{ dawn, "include/webgpu", h }) }, .{ .custom = "gpu-client/include/webgpu" }, h).step);
     for ([_][]const u8{ "dawn/webgpu.h", "dawn/webgpu_cpp.h", "dawn/webgpu_cpp_print.h", "webgpu/webgpu_cpp_chained_struct.h" }) |h|
         step.dependOn(&b.addInstallFileWithDir(g.gen.path(b, b.pathJoin(&.{ "include", h })), .{ .custom = "gpu-client/include" }, h).step);
+    step.dependOn(&b.addInstallFileWithDir(g.version.path(b, "include/dawn/dawn_version.h"), .{ .custom = "gpu-client/include" }, "dawn/dawn_version.h").step);
     var libs: [targets.len]*std.Build.Step.Compile = undefined;
     for (targets, 0..) |t, i| {
         const lib = library(b, dawn, g, t, optimize);
