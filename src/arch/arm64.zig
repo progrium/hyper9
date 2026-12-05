@@ -57,7 +57,10 @@ pub fn notifyFrame(u: *const Ureg, handler: u64, errmax: u64) ?NotifyFrame {
     var sp = u.sp;
     sp -%= 256; // debugging: preserve context causing problem
     sp -%= @sizeOf(Ureg);
-    sp &= ~@as(u64, 7); // STACKALIGN
+    // 9front's STACKALIGN is 8, but on the sud engine the host keeps SP
+    // alignment checking on (SCTLR_EL1.SA0), so the handler's SP must be
+    // 16-byte aligned, as the loader's is at entry.
+    sp &= ~@as(u64, 15);
     if (handler & 3 != 0) return null;
     const nureg = sp;
     sp -%= 8 + errmax;

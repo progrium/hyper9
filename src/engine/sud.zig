@@ -1,6 +1,9 @@
-//! Native engine (Linux x86_64): guest code runs on the host CPU in a
-//! stub process, with no hypervisor and no emulator. See
-//! design/epoch-0/native-backend.md.
+//! Native engine (Linux x86_64 and arm64): guest code runs on the host
+//! CPU in a stub process, with no hypervisor and no emulator, for guests
+//! of the host's own architecture. See design/epoch-0/native-backend.md.
+//! On x86_64 a guest syscall traps through Syscall User Dispatch, with
+//! seccomp behind it; on arm64, which has no Syscall User Dispatch, through
+//! the stub's seccomp filter alone (sud_stub.zig).
 //!
 //! Guest memory is one shared memory file (memfd), mapped once in h9 and
 //! handed out in pages by gphys.Ram, so `translate` and `copy` read guest
@@ -35,7 +38,15 @@ const linux = std.os.linux;
 const engine = @import("../engine.zig");
 const gphys = @import("gphys.zig");
 const amd64 = @import("../arch/amd64.zig");
+const arm64 = @import("../arch/arm64.zig");
 const abi = @import("sud_abi.zig");
+const builtin = @import("builtin");
+
+const is_arm = builtin.cpu.arch == .aarch64;
+/// The guests this engine runs: the host's own architecture.
+const guest_arch: engine.Arch = if (is_arm) .arm64 else .amd64;
+const Ureg = if (is_arm) arm64.Ureg else amd64.Ureg;
+const Extra = if (is_arm) engine.Arm64Extra else engine.X86Extra;
 
 const stub_image = @embedFile("sud_stub");
 
@@ -155,10 +166,11 @@ var probe_reason: []const u8 = "";
 /// Why the sud engine can't be used here, or null if it can (as far
 /// as is known before `probe` has run).
 pub fn whyUnavailable() ?[]const u8 {
-    if (failed(linux.prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0)))
+    if (!is_arm and failed(linux.prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0)))
         return "the kernel has no Syscall User Dispatch (Linux 5.11 or later)";
     if (failed(linux.prctl(PR_GET_SECCOMP, 0, 0, 0, 0)))
         return "the kernel has no seccomp";
+    if (is_arm) if (armHostReason()) |why| return why;
     if (probe_state.load(.acquire) == 2) return probe_reason;
     return null;
 }
@@ -185,6 +197,32 @@ const probe_code = [_]u8{
     0x90,
 };
 
+/// arm64's probe: the host's syscall number goes in X8, which 9front
+/// leaves as it was, so the probe puts each of `probe_x8` there, and a
+/// marker in X9. None may reach the host kernel: the numbers of getpid,
+/// exit and exit_group, -1 (which Linux treats specially), and numbers
+/// past the table.
+const probe_x8 = [_]u64{ 0, 172, 0x7fff_ffff, 0x1_0000_00ac, std.math.maxInt(u64), 93, 94 };
+///   adr x1, table; 1: ldr x8, [x1], #8; mov x9, #0x7f7f; svc #0; b 1b; table:
+const probe_code_a64 = [_]u32{ 0x100000a1, 0xf8408428, 0xd28fefe9, 0xd4000001, 0x17fffffd };
+/// Where the SVC's return goes, from the probe's start.
+const probe_ret_a64 = 16;
+
+/// Why an arm64 host can't run the stub, or null: its pages must be 4
+/// KiB, as the guest's mappings are, and its user address space must
+/// reach the Linux layer's 48-bit top, where the guest's stack goes.
+fn armHostReason() ?[]const u8 {
+    if (std.heap.pageSize() != engine.page_size) return "the host's pages aren't 4 KiB";
+    // A hint at the top page: the kernel takes it only if it's below its
+    // TASK_SIZE.
+    const va = abi.user_top - engine.page_size;
+    const rc = linux.mmap(@ptrFromInt(va), engine.page_size, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    if (failed(rc)) return "the host's user address space is smaller than 48 bits";
+    _ = linux.munmap(@ptrFromInt(rc), engine.page_size);
+    if (rc != va) return "the host's user address space is smaller than 48 bits";
+    return null;
+}
+
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -198,7 +236,7 @@ pub const Engine = struct {
     own_lock: std.atomic.Mutex = .unlocked,
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, opts: engine.Options) engine.CreateError!*Engine {
-        if (opts.arch != .amd64) return error.WrongArch;
+        if (opts.arch != guest_arch) return error.WrongArch;
         if (whyUnavailable() != null) return error.HypervisorUnavailable;
 
         const size = opts.memory orelse engine.default_memory;
@@ -250,19 +288,39 @@ pub const Engine = struct {
         probe_state.store(1, .release);
     }
 
-    /// Runs `probe_code`; returns what went wrong, or null.
+    /// Runs `probe_code` (`probe_code_a64` on arm64); returns what went
+    /// wrong, or null.
     fn runProbe(b: *Engine) ?[]const u8 {
         const as = b.newAddressSpace() catch return "out of memory";
         defer as.destroy();
         const page = b.allocPages(1) catch return "out of memory";
         defer b.freePages(page);
-        @memcpy(page[0..probe_code.len], &probe_code);
-        for (probe_ax, 0..) |ax, i| std.mem.writeInt(u64, page[probe_code.len + 8 * i ..][0..8], ax, .little);
         const text = 0x200000;
+        if (is_arm) {
+            const code = std.mem.sliceAsBytes(&probe_code_a64);
+            @memcpy(page[0..code.len], code);
+            for (probe_x8, 0..) |x, i| std.mem.writeInt(u64, page[code.len + 8 * i ..][0..8], x, .little);
+        } else {
+            @memcpy(page[0..probe_code.len], &probe_code);
+            for (probe_ax, 0..) |ax, i| std.mem.writeInt(u64, page[probe_code.len + 8 * i ..][0..8], ax, .little);
+        }
         as.map(text, page, .{ .read = true, .exec = true }) catch return "out of memory";
         var v = b.createVcpu() catch return "out of memory";
         defer v.destroy();
         v.setAddressSpace(as) catch unreachable;
+        if (is_arm) {
+            v.s.ureg = .{ .pc = text };
+            for (probe_x8) |x| {
+                const exit = v.run() catch |e| return switch (e) {
+                    error.HypervisorUnavailable => "the stub can't start (is seccomp or prctl refused here?)",
+                    else => "a guest syscall killed the stub instead of trapping",
+                };
+                const u = &v.s.ureg;
+                if (exit != .syscall or u.r[9] != probe_bp or u.r[8] != x or u.pc != text + probe_ret_a64)
+                    return "a guest syscall didn't trap to h9";
+            }
+            return null;
+        }
         v.s.ureg = .{ .pc = text, .flags = 0x202 };
         for (probe_ax) |ax| {
             const exit = v.run() catch |e| return switch (e) {
@@ -669,7 +727,7 @@ pub const AddressSpace = struct {
     lost_hook: ?engine.LostHook = null,
     hooked: std.atomic.Value(bool) = .init(false),
 
-    const Region = struct { va: u64, mem: []align(engine.page_size) u8 };
+    const Region = struct { va: u64, mem: []align(engine.page_size) u8, perms: engine.Perms = .{} };
 
     /// A stub thread: who ran it last, so a vCPU goes back to the same
     /// one and keeps the FP state `Extra` doesn't carry (AVX's upper
@@ -713,7 +771,7 @@ pub const AddressSpace = struct {
         if (as.queuedUnmap(va, mem.len)) |i| {
             as.ops.items[i] = op;
         } else try as.ops.append(gpa, op);
-        as.regions.appendAssumeCapacity(.{ .va = va, .mem = mem });
+        as.regions.appendAssumeCapacity(.{ .va = va, .mem = mem, .perms = perms });
         as.gen +%= 1;
     }
 
@@ -773,8 +831,21 @@ pub const AddressSpace = struct {
     }
 
     /// x86 keeps instruction fetches coherent with stores, and the stub
-    /// maps the same pages h9 wrote, so there's nothing to drop.
-    pub fn codeChanged(_: *AddressSpace, _: u64, _: u64) void {}
+    /// maps the same pages h9 wrote, so there's nothing to drop. On arm64
+    /// the host's caches are made coherent for what h9 wrote (`syncCode`).
+    pub fn codeChanged(as: *AddressSpace, va: u64, len: u64) void {
+        if (!is_arm) return;
+        as.lockSpin();
+        defer as.lock.unlock();
+        if (as.find(va, len)) |mem| syncCode(mem);
+    }
+
+    /// h9 wrote guest memory that may be run as code (a file read into
+    /// it, a page filled from the page cache): on arm64, made coherent
+    /// for instruction fetches (`syncCode`).
+    pub fn hostWrote(_: *AddressSpace, mem: []const u8) void {
+        if (is_arm) syncCode(mem);
+    }
 
     /// Has the control thread carry out the queued requests now. Its
     /// munmap is the host kernel's, which shoots down the other stub
@@ -1039,8 +1110,8 @@ pub const AddressSpace = struct {
 const State = struct {
     engine: *Engine,
     as: ?*AddressSpace = null,
-    ureg: amd64.Ureg = .{},
-    extra: engine.X86Extra = .init,
+    ureg: Ureg = .{},
+    extra: Extra = if (is_arm) .{} else .init,
     /// The stub thread it last ran on, in whichever space; 0 for none.
     thread: usize = 0,
     /// The space where it owns `thread`, while it's live; under the
@@ -1094,19 +1165,19 @@ pub const Vcpu = struct {
     }
 
     pub fn getUreg(v: *Vcpu, u: *engine.Ureg) void {
-        u.* = .{ .amd64 = v.s.ureg };
+        u.* = if (is_arm) .{ .arm64 = v.s.ureg } else .{ .amd64 = v.s.ureg };
     }
 
     pub fn setUreg(v: *Vcpu, u: *const engine.Ureg) void {
-        v.s.ureg = u.amd64;
+        v.s.ureg = if (is_arm) u.arm64 else u.amd64;
     }
 
     pub fn getExtra(v: *Vcpu, x: *engine.Extra) engine.Error!void {
-        x.* = .{ .amd64 = v.s.extra };
+        x.* = if (is_arm) .{ .arm64 = v.s.extra } else .{ .amd64 = v.s.extra };
     }
 
     pub fn setExtra(v: *Vcpu, x: *const engine.Extra) engine.Error!void {
-        v.s.extra = x.amd64;
+        v.s.extra = if (is_arm) x.arm64 else x.amd64;
     }
 
     /// Safe from any thread. A kick before `run` makes the next run return
@@ -1134,6 +1205,12 @@ pub const Vcpu = struct {
             // runs (below).
             const gen = as.genNow();
             const exit = try v.runOnce(as, stub, k, ctl);
+            // arm64: an access through a misaligned SP, which h9 carries
+            // out itself (`emulateSp`), and runs on.
+            if (is_arm and exit == .fault and exit.fault.syndrome >> 26 == ec_sp_align) {
+                if (emulateSp(as, &s.ureg, &s.extra)) |e| return e;
+                continue;
+            }
             if (exit != .fault or as.genNow() == gen) return exit;
             // A fault while another thread changed the mappings may be on
             // a page the stub hadn't mapped yet: an RFMEM process (a
@@ -1197,7 +1274,8 @@ comptime {
     std.debug.assert(abi.xs_max == engine.xs_max);
 }
 
-fn writeRegs(ctl: *abi.Ctl, u: *const amd64.Ureg, x: *const engine.X86Extra) void {
+fn writeRegs(ctl: *abi.Ctl, u: *const Ureg, x: *const Extra) void {
+    if (is_arm) return writeRegsA64(ctl, u, x);
     const r = &ctl.regs;
     inline for (.{ "ax", "bx", "cx", "dx", "si", "di", "bp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "pc", "sp", "flags" }) |f| {
         @field(r, f) = @field(u, f);
@@ -1217,7 +1295,8 @@ fn writeRegs(ctl: *abi.Ctl, u: *const amd64.Ureg, x: *const engine.X86Extra) voi
     ctl.gs_base = x.gs;
 }
 
-fn readRegs(ctl: *const abi.Ctl, u: *amd64.Ureg, x: *engine.X86Extra) void {
+fn readRegs(ctl: *const abi.Ctl, u: *Ureg, x: *Extra) void {
+    if (is_arm) return readRegsA64(ctl, u, x);
     const r = &ctl.regs;
     inline for (.{ "ax", "bx", "cx", "dx", "si", "di", "bp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "pc", "sp", "flags" }) |f| {
         @field(u, f) = @field(r, f);
@@ -1248,7 +1327,8 @@ fn readRegs(ctl: *const abi.Ctl, u: *amd64.Ureg, x: *engine.X86Extra) void {
     x.gs = ctl.gs_base;
 }
 
-fn decode(ctl: *const abi.Ctl, u: *amd64.Ureg) engine.Exit {
+fn decode(ctl: *const abi.Ctl, u: *Ureg) engine.Exit {
+    if (is_arm) return decodeA64(ctl, u);
     switch (ctl.why) {
         .syscall => {
             u.type = vector_syscall;
@@ -1271,4 +1351,315 @@ fn decode(ctl: *const abi.Ctl, u: *amd64.Ureg) engine.Exit {
     if (ctl.signo == SIGBUS) return .{ .fault = .{ .addr = ctl.addr, .access = .read, .syndrome = ctl.trapno } };
     if (ctl.trapno == vector_bp) return .breakpoint;
     return .{ .fault = .{ .addr = u.pc, .access = .exec, .syndrome = ctl.trapno } };
+}
+
+fn writeRegsA64(ctl: *abi.Ctl, u: *const arm64.Ureg, x: *const engine.Arm64Extra) void {
+    ctl.regs = .{ .r = u.r, .sp = u.sp, .pc = u.pc, .pstate = u.psr };
+    ctl.v = x.v;
+    ctl.fpsr = @truncate(x.fpsr);
+    ctl.fpcr = @truncate(x.fpcr);
+    ctl.tls = x.tls;
+}
+
+fn readRegsA64(ctl: *const abi.Ctl, u: *arm64.Ureg, x: *engine.Arm64Extra) void {
+    const r = &ctl.regs;
+    u.r = r.r;
+    u.sp = r.sp;
+    u.pc = r.pc;
+    u.psr = r.pstate;
+    x.v = ctl.v;
+    x.fpsr = ctl.fpsr;
+    x.fpcr = ctl.fpcr;
+    x.tls = ctl.tls;
+}
+
+/// An arm64 exit as the hypervisor engines report it (kvm.zig), with the
+/// ESR in Ureg.type: the stub's, from the host's signal frame or made
+/// from the signal (sud_stub.zig's `a64.esr`).
+fn decodeA64(ctl: *const abi.Ctl, u: *arm64.Ureg) engine.Exit {
+    switch (ctl.why) {
+        .syscall => {
+            u.type = arm64.EC_SVC64 << 26 | 1 << 25;
+            return .syscall;
+        },
+        .interrupted => return .interrupted,
+        .trap => {},
+        else => return .{ .other = @intFromEnum(ctl.why) },
+    }
+    const esr = ctl.trapno;
+    u.type = esr;
+    return switch (esr >> 26) {
+        arm64.EC_BRK64, arm64.EC_BKPT_LOWER, arm64.EC_BKPT_SAME => .breakpoint,
+        arm64.EC_IABT_LOWER => .{ .fault = .{ .addr = ctl.addr, .access = .exec, .syndrome = esr } },
+        arm64.EC_DABT_LOWER => .{ .fault = .{ .addr = ctl.addr, .access = if (esr & (1 << 6) != 0) .write else .read, .syndrome = esr } },
+        else => .{ .fault = .{ .addr = u.pc, .access = .exec, .syndrome = esr } },
+    };
+}
+
+/// The host's CTR_EL0, which says whether instruction fetches see stores
+/// without cache maintenance (DIC, bit 29) and data without cleaning it
+/// to the point of unification (IDC, bit 28), and the cache lines' sizes.
+var ctr_el0: u64 = 0;
+var ctr_read: std.atomic.Value(bool) = .init(false);
+
+fn ctr() u64 {
+    if (!ctr_read.load(.acquire)) {
+        ctr_el0 = asm volatile ("mrs %[r], ctr_el0"
+            : [r] "=r" (-> u64),
+        );
+        ctr_read.store(true, .release);
+    }
+    return ctr_el0;
+}
+
+/// Makes code h9 wrote through its own mapping of guest memory visible
+/// to the guest's instruction fetches, as Linux's __clear_cache does: the
+/// stub maps the same pages, and the host kernel syncs the caches only
+/// when a page is first mapped executable there. Nothing to do on CPUs
+/// whose caches are coherent for it (CTR_EL0's DIC and IDC, as on
+/// Neoverse cores).
+fn syncCode(mem: []const u8) void {
+    if (!is_arm or mem.len == 0) return;
+    const c = ctr();
+    const start = @intFromPtr(mem.ptr);
+    const end = start + mem.len;
+    if (c & (1 << 28) == 0) {
+        const line = @as(usize, 4) << @intCast((c >> 16) & 0xf);
+        var a = start & ~(line - 1);
+        while (a < end) : (a += line) asm volatile ("dc cvau, %[a]"
+            :
+            : [a] "r" (a),
+            : .{ .memory = true });
+    }
+    asm volatile ("dsb ish" ::: .{ .memory = true });
+    if (c & (1 << 29) == 0) {
+        const line = @as(usize, 4) << @intCast(c & 0xf);
+        var a = start & ~(line - 1);
+        while (a < end) : (a += line) asm volatile ("ic ivau, %[a]"
+            :
+            : [a] "r" (a),
+            : .{ .memory = true });
+        asm volatile ("dsb ish" ::: .{ .memory = true });
+    }
+    asm volatile ("isb" ::: .{ .memory = true });
+}
+
+/// The SP alignment fault's exception class.
+const ec_sp_align = 0x26;
+
+/// A load or store with SP as its base, decoded (`decodeSpAccess`).
+const SpAccess = struct {
+    load: bool,
+    /// Bytes per register: 1, 2, 4, 8, or 16.
+    size: u8,
+    pair: bool = false,
+    /// A sign-extending load, into X or (`to32`) W.
+    signed: bool = false,
+    to32: bool = false,
+    /// To or from V registers.
+    fp: bool = false,
+    rt: u5,
+    rt2: u5 = 0,
+    off: i64,
+    mode: enum { offset, pre, post },
+    /// A prefetch: nothing to do but step past it.
+    prefetch: bool = false,
+};
+
+/// Decodes `insn` if it's a load or store, or a pair of them, whose base
+/// is SP, in the immediate forms compilers use for the stack: LDR and STR
+/// (unsigned offset, unscaled, pre- and post-index), their byte, half,
+/// signed, and FP/SIMD variants, and LDP and STP.
+fn decodeSpAccess(insn: u32) ?SpAccess {
+    if ((insn >> 5) & 31 != 31) return null;
+    const rt: u5 = @truncate(insn);
+    const v = (insn >> 26) & 1 == 1;
+    if (insn & 0x3A000000 == 0x28000000) {
+        // LDP, STP, LDPSW, and their FP forms.
+        const opc = insn >> 30;
+        const load = (insn >> 22) & 1 == 1;
+        const size: u8 = if (v) switch (opc) {
+            0 => 4,
+            1 => 8,
+            2 => 16,
+            else => return null,
+        } else switch (opc) {
+            0 => 4,
+            1 => if (load) 4 else return null,
+            2 => 8,
+            else => return null,
+        };
+        const imm7: i64 = @as(i7, @bitCast(@as(u7, @truncate(insn >> 15))));
+        return .{
+            .load = load,
+            .size = size,
+            .pair = true,
+            .signed = !v and opc == 1,
+            .fp = v,
+            .rt = rt,
+            .rt2 = @truncate(insn >> 10),
+            .off = imm7 * size,
+            .mode = switch ((insn >> 23) & 3) {
+                1 => .post,
+                3 => .pre,
+                else => .offset,
+            },
+        };
+    }
+    var off: i64 = undefined;
+    var mode: @FieldType(SpAccess, "mode") = .offset;
+    const sz = insn >> 30;
+    const opc = (insn >> 22) & 3;
+    const bytes: u8 = if (v and sz == 0 and opc & 2 != 0) 16 else @as(u8, 1) << @intCast(sz);
+    if (insn & 0x3B000000 == 0x39000000) {
+        off = @as(i64, (insn >> 10) & 0xfff) * bytes;
+    } else if (insn & 0x3B200000 == 0x38000000) {
+        off = @as(i9, @bitCast(@as(u9, @truncate(insn >> 12))));
+        mode = switch ((insn >> 10) & 3) {
+            1 => .post,
+            3 => .pre,
+            else => .offset,
+        };
+    } else return null;
+    if (v) {
+        if (sz != 0 and opc & 2 != 0) return null;
+        return .{ .load = opc & 1 == 1, .size = bytes, .fp = true, .rt = rt, .off = off, .mode = mode };
+    }
+    return switch (opc) {
+        0 => .{ .load = false, .size = bytes, .rt = rt, .off = off, .mode = mode },
+        1 => .{ .load = true, .size = bytes, .rt = rt, .off = off, .mode = mode },
+        2 => if (sz == 3)
+            .{ .load = true, .size = 8, .rt = rt, .off = off, .mode = mode, .prefetch = true }
+        else
+            .{ .load = true, .size = bytes, .signed = true, .rt = rt, .off = off, .mode = mode },
+        else => if (sz < 2) .{ .load = true, .size = bytes, .signed = true, .to32 = true, .rt = rt, .off = off, .mode = mode } else null,
+    };
+}
+
+/// Copies between `buf` and guest memory at `va`, across the regions it
+/// spans, if they're all there and allow the access; otherwise returns
+/// the first address that isn't, for a fault there.
+fn guestAccess(as: *AddressSpace, va: u64, buf: []u8, write: bool) ?u64 {
+    as.lockSpin();
+    defer as.lock.unlock();
+    var done: usize = 0;
+    while (done < buf.len) {
+        const a = va +% done;
+        const r = for (as.regions.items) |r| {
+            if (a >= r.va and a - r.va < r.mem.len) break r;
+        } else return a;
+        if (if (write) !r.perms.write else !r.perms.read) return a;
+        const n = @min(buf.len - done, r.mem.len - (a - r.va));
+        const mem = r.mem[a - r.va ..][0..n];
+        if (write) @memcpy(mem, buf[done..][0..n]) else @memcpy(buf[done..][0..n], mem);
+        done += n;
+    }
+    return null;
+}
+
+/// Carries out an arm64 load or store through a misaligned SP, which
+/// faulted: Linux runs user code with SP alignment checking on
+/// (SCTLR_EL1.SA0), which 9front turns off, and KVM's and HVF's shims
+/// leave off. 9front keeps SP only 8-byte aligned, and a libthread
+/// thread's stack comes from malloc, 8 off a multiple of 16, so its every
+/// SP-based access faults here. Returns null when it's done and the guest
+/// may run on, past the instruction; otherwise the exit to report: the
+/// fault as it was if the instruction isn't one this knows, or a data
+/// abort at a page that isn't there or doesn't allow the access, which
+/// the machine fixes (bringing the page in, breaking copy-on-write) before
+/// the access faults again.
+fn emulateSp(as: *AddressSpace, u: *arm64.Ureg, x: *engine.Arm64Extra) ?engine.Exit {
+    const align_fault: engine.Exit = .{ .fault = .{ .addr = u.pc, .access = .exec, .syndrome = u.type } };
+    var ib: [4]u8 = undefined;
+    if (guestAccess(as, u.pc, &ib, false) != null) return align_fault;
+    const d = decodeSpAccess(std.mem.readInt(u32, &ib, .little)) orelse return align_fault;
+    const n: usize = d.size;
+    const total = if (d.pair) 2 * n else n;
+    const addr = if (d.mode == .post) u.sp else u.sp +% @as(u64, @bitCast(d.off));
+    var buf: [32]u8 = @splat(0);
+    if (!d.prefetch) {
+        if (!d.load) {
+            regBytes(u, x, d, d.rt, buf[0..n]);
+            if (d.pair) regBytes(u, x, d, d.rt2, buf[n..][0..n]);
+        }
+        if (guestAccess(as, addr, buf[0..total], !d.load)) |bad| {
+            // A data abort from EL0, a translation fault, with WnR for a
+            // store, as KVM reports one.
+            const wnr: u64 = if (d.load) 0 else 1 << 6;
+            const esr: u64 = arm64.EC_DABT_LOWER << 26 | 1 << 25 | wnr | 0x07;
+            u.type = esr;
+            return .{ .fault = .{ .addr = bad, .access = if (d.load) .read else .write, .syndrome = esr } };
+        }
+        if (d.load) {
+            setReg(u, x, d, d.rt, buf[0..n]);
+            if (d.pair) setReg(u, x, d, d.rt2, buf[n..][0..n]);
+        }
+    }
+    if (d.mode != .offset) u.sp +%= @as(u64, @bitCast(d.off));
+    u.pc += 4;
+    return null;
+}
+
+/// Register `r`'s low `out.len` bytes, for a store.
+fn regBytes(u: *const arm64.Ureg, x: *const engine.Arm64Extra, d: SpAccess, r: u5, out: []u8) void {
+    if (d.fp) {
+        const v = std.mem.toBytes(x.v[r]);
+        @memcpy(out, v[0..out.len]);
+    } else {
+        const v: u64 = if (r == 31) 0 else u.r[r];
+        const b = std.mem.toBytes(v);
+        @memcpy(out, b[0..out.len]);
+    }
+}
+
+/// Loads `in` into register `r`: zero-extended, or sign-extended into X
+/// or W as `d` says; a V register's other bits are cleared.
+fn setReg(u: *arm64.Ureg, x: *engine.Arm64Extra, d: SpAccess, r: u5, in: []const u8) void {
+    if (d.fp) {
+        var b: [16]u8 = @splat(0);
+        @memcpy(b[0..in.len], in);
+        x.v[r] = std.mem.readInt(u128, &b, .little);
+        return;
+    }
+    if (r == 31) return;
+    var b: [8]u8 = @splat(0);
+    @memcpy(b[0..in.len], in);
+    var v = std.mem.readInt(u64, &b, .little);
+    if (d.signed) {
+        const shift: u6 = @intCast(64 - 8 * in.len);
+        v = @bitCast(@as(i64, @bitCast(v << shift)) >> shift);
+        if (d.to32) v &= 0xffff_ffff;
+    }
+    u.r[r] = v;
+}
+
+test "decodeSpAccess decodes the stack's loads and stores" {
+    // str x30, [sp, #-16]!
+    const a = decodeSpAccess(0xf81f0ffe).?;
+    try std.testing.expect(!a.load and a.size == 8 and a.rt == 30 and a.off == -16 and a.mode == .pre);
+    // ldp x29, x30, [sp], #16
+    const b = decodeSpAccess(0xa8c17bfd).?;
+    try std.testing.expect(b.load and b.pair and b.size == 8 and b.rt == 29 and b.rt2 == 30 and b.off == 16 and b.mode == .post);
+    // stp x29, x30, [sp, #-32]!
+    const c = decodeSpAccess(0xa9be7bfd).?;
+    try std.testing.expect(!c.load and c.pair and c.off == -32 and c.mode == .pre);
+    // ldr w0, [sp, #12]
+    const e = decodeSpAccess(0xb9400fe0).?;
+    try std.testing.expect(e.load and e.size == 4 and e.off == 12 and e.mode == .offset and !e.signed);
+    // ldrsb x1, [sp, #3]
+    const f = decodeSpAccess(0x39800fe1).?;
+    try std.testing.expect(f.load and f.size == 1 and f.signed and !f.to32 and f.off == 3);
+    // str d8, [sp, #8]
+    const g = decodeSpAccess(0xfd0007e8).?;
+    try std.testing.expect(!g.load and g.fp and g.size == 8 and g.off == 8);
+    // ldr q0, [sp, #32]
+    const h = decodeSpAccess(0x3dc00be0).?;
+    try std.testing.expect(h.load and h.fp and h.size == 16 and h.off == 32);
+    // ldur x2, [sp, #-8]
+    const i = decodeSpAccess(0xf85f83e2).?;
+    try std.testing.expect(i.load and i.size == 8 and i.off == -8 and i.mode == .offset);
+    // Not SP-based: ldr x0, [x1]
+    try std.testing.expect(decodeSpAccess(0xf9400020) == null);
+    // Not a load or store: add sp, sp, #16
+    try std.testing.expect(decodeSpAccess(0x910043ff) == null);
 }

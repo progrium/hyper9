@@ -1142,11 +1142,20 @@ test "h9.exe starts and falls back to the emulator without the WHP feature [whp]
     }
 }
 
+/// The architecture the sud engine runs: the host's, on Linux x86_64 and
+/// arm64.
+const sud_arch: ?[]const u8 = if (builtin.os.tag != .linux) null else switch (builtin.cpu.arch) {
+    .x86_64 => "amd64",
+    .aarch64 => "arm64",
+    else => null,
+};
+
 /// Skips unless the sud engine runs here (design/epoch-0/native-backend.md):
-/// Linux x86_64 with Syscall User Dispatch and seccomp, and amd64 binaries.
+/// Linux x86_64 with Syscall User Dispatch and seccomp and amd64 binaries,
+/// or Linux arm64 with seccomp and arm64 binaries.
 fn requireSud(e: Env) !void {
-    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return skip("sud is Linux x86-64 only", .{});
-    if (e.arch == null or !std.mem.eql(u8, e.arch.?, "amd64")) return skip("sud runs amd64 only (-Darch=amd64)", .{});
+    const a = sud_arch orelse return skip("sud is Linux x86-64 and arm64 only", .{});
+    if (e.arch == null or !std.mem.eql(u8, e.arch.?, a)) return skip("sud runs the host's architecture only (-Darch={s})", .{a});
     const r = try runOn(e, "sud", &.{"--check"}, null);
     defer r.deinit();
     if (std.mem.indexOf(u8, r.out, "engine sud: ok") == null) return skip("h9 --check says sud can't run here", .{});
@@ -1161,7 +1170,7 @@ test "--check reports sud and runs its trap probe [native-backend]" {
     defer r.deinit();
     try std.testing.expectEqual(0, r.code);
     try expectIn(r.out, "engine sud: ok, hello in ");
-    try expectIn(r.out, "/bin/echo runs (amd64)");
+    try expectIn(r.out, if (builtin.cpu.arch == .aarch64) "/bin/echo runs (arm64)" else "/bin/echo runs (amd64)");
 }
 
 test "auto never selects sud; it stays an explicit opt-in [native-backend]" {
@@ -7048,6 +7057,22 @@ fn skipNoNine(le: *const LinuxEnv) error{SkipZigTest} {
     return skip("no 9front root with {s} programs (H9_TEST_ROOT, zig build mkroot -- --arch {s})", .{ le.arch, le.arch });
 }
 
+/// The comma-separated `engines` without `drop`, in `buf`.
+fn enginesWithout(engines: []const u8, drop: []const u8, buf: []u8) []const u8 {
+    var n: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, engines, ',');
+    while (it.next()) |e| {
+        if (std.mem.eql(u8, e, drop) or n + e.len + 1 > buf.len) continue;
+        if (n > 0) {
+            buf[n] = ',';
+            n += 1;
+        }
+        @memcpy(buf[n..][0..e.len], e);
+        n += e.len;
+    }
+    return buf[0..n];
+}
+
 /// Runs `h9 --dir <alpine>:#L [--dir <9front>] --cwd <fixtures> args...` on
 /// each engine, checking they agree, as `run` does.
 fn runLinux(le: *const LinuxEnv, with_nine: bool, args: []const []const u8) !Result {
@@ -7390,7 +7415,13 @@ test "an instruction the CPU doesn't have is SIGILL for a Linux program, not SIG
     try std.testing.expectEqual(5, caught.code);
     if (!arm64) return;
     // An SVE instruction, which h9 doesn't enable, as OpenSSL probes for it.
-    const sve = try runLinux(&le, false, &.{ "/mnt/term/cwd/die", "sve" });
+    // Not on sud: the host kernel runs guest code there and turns SVE on at
+    // its first use on a CPU that has it, as it would for any program.
+    var buf: [128]u8 = undefined;
+    var hv = le;
+    hv.engines = enginesWithout(le.engines, "sud", &buf);
+    if (hv.engines.len == 0) return;
+    const sve = try runLinux(&hv, false, &.{ "/mnt/term/cwd/die", "sve" });
     defer sve.deinit();
     try std.testing.expectEqualStrings("caught SIGILL code 1\n", sve.out);
     try std.testing.expectEqual(5, sve.code);
@@ -9703,8 +9734,8 @@ fn goLinux(le: *const LinuxEnv) !void {
 /// Skips unless sud is among the engines and runs here (as requireSud
 /// does for the 9front cases), and runs the Linux case on sud alone.
 fn linuxSud(le: *LinuxEnv) !void {
-    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return skip("sud is Linux x86-64 only", .{});
-    if (!std.mem.eql(u8, le.arch, "amd64")) return skip("sud runs amd64 only (-Darch=amd64)", .{});
+    const a = sud_arch orelse return skip("sud is Linux x86-64 and arm64 only", .{});
+    if (!std.mem.eql(u8, le.arch, a)) return skip("sud runs the host's architecture only (-Darch={s})", .{a});
     var it = std.mem.tokenizeScalar(u8, le.engines, ',');
     while (it.next()) |engine| {
         if (!std.mem.eql(u8, engine, "sud")) continue;

@@ -26,8 +26,8 @@ const have_kvm = builtin.os.tag == .linux and (builtin.cpu.arch == .aarch64 or b
 const have_whp = builtin.os.tag == .windows and builtin.cpu.arch == .x86_64;
 /// hcpu is built in on arm64 and x86-64 targets and the web host.
 const have_hcpu = build_options.emu == .hcpu;
-/// The sud engine (design/epoch-0/native-backend.md): Linux x86_64 for now.
-const have_sud = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
+/// The sud engine (design/epoch-0/native-backend.md): Linux x86_64 and arm64.
+const have_sud = builtin.os.tag == .linux and (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64);
 /// The web host (design/epoch-0/browser-host.md), whose engine is hcpu.
 const web = builtin.os.tag == .wasi;
 
@@ -544,8 +544,8 @@ pub const Engine = struct {
     /// The optional CPU features beyond `arch`'s baseline that this
     /// engine runs, as Linux's AT_HWCAP and AT_HWCAP2 bits for that arch
     /// (arm64_hwcap.zig): on arm64, the emulator's Armv8.1 atomics,
-    /// CRC32, AES with PMULL, SHA1, and SHA256, and on HVF and KVM the
-    /// host CPU's own, among those a guest can use. x86 programs ask
+    /// CRC32, AES with PMULL, SHA1, and SHA256, and on HVF, KVM, and sud
+    /// the host CPU's own, among those a guest can use. x86 programs ask
     /// cpuid instead.
     pub fn hwcaps(b: Engine, arch: Arch) arm64_hwcap.Hwcaps {
         if (arch != .arm64) return .{};
@@ -553,6 +553,8 @@ pub const Engine = struct {
             .hcpu => if (!have_hcpu) .{} else .{ .hwcap = hwcap_arm64_aes | hwcap_arm64_pmull | hwcap_arm64_sha1 | hwcap_arm64_sha2 | hwcap_arm64_crc32 | hwcap_arm64_atomics },
             .hvf => |p| if (have_hvf) p.hwcaps else .{},
             .kvm => if (have_kvm and builtin.cpu.arch == .aarch64) arm64_hwcap.host() else .{},
+            // The host CPU runs the guest's code itself.
+            .sud => if (have_sud and builtin.cpu.arch == .aarch64) arm64_hwcap.host() else .{},
             else => .{},
         };
     }
@@ -746,6 +748,7 @@ pub const AddressSpace = union(enum) {
 test {
     _ = ia32;
     _ = hcpu_engine;
+    _ = sud;
     _ = @import("engine/gphys.zig");
     _ = arm64_hwcap;
 }

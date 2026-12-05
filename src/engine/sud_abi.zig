@@ -2,6 +2,12 @@
 //! (sud_stub.zig) share: where the stub sits, the file descriptors it
 //! inherits, and the control page they talk through. See
 //! design/epoch-0/native-backend.md.
+//!
+//! Both sides are built for the same architecture, so the control page
+//! takes the host's layout: x86_64's or arm64's (`Ctl`).
+
+const builtin = @import("builtin");
+const is_arm = builtin.cpu.arch == .aarch64;
 
 /// The stub's image is linked here, and it keeps [stub_base, stub_end)
 /// for itself: its code and data, and the control page. Everything else
@@ -13,9 +19,12 @@ pub const stub_base: u64 = 0x6000_0000_0000;
 pub const stub_end: u64 = stub_base + (1 << 32);
 /// The control pages' address in the stub: one per stub thread.
 pub const ctl_addr: u64 = stub_base + 0xC000_0000;
-/// The top of Linux's x86_64 user address space (TASK_SIZE), which is
-/// also 9front's amd64 USTKTOP.
-pub const user_top: u64 = 0x7FFF_FFFF_F000;
+/// The top of the host's user address space (TASK_SIZE): x86_64's, which
+/// is also 9front's amd64 USTKTOP, or arm64's with 48-bit addresses,
+/// which is the Linux layer's arm64 top too. On arm64 the stub sits where
+/// it does on x86_64, far below the guest's stack and mmap area at the
+/// top, and above 9front's arm64 layout.
+pub const user_top: u64 = if (is_arm) 1 << 48 else 0x7FFF_FFFF_F000;
 
 /// The stub's file descriptors: the machine's guest RAM, which map
 /// requests name offsets in, its control pages, and the spin budget.
@@ -53,7 +62,8 @@ pub const State = enum(u32) { guest = 0, exited = 1, run = 2, ops = 3 };
 pub const Why = enum(u32) {
     /// The stub has started and waits for its first run.
     ready = 0,
-    /// A guest syscall (SIGSYS from Syscall User Dispatch).
+    /// A guest syscall (SIGSYS from Syscall User Dispatch on x86_64, or
+    /// from the seccomp filter's trap on arm64).
     syscall = 1,
     /// A CPU exception: `signo`, `trapno`, `err` and `addr` say which.
     trap = 2,
@@ -86,8 +96,12 @@ pub const ctl_size = 8192;
 /// All the threads' control pages, thread i's at `ctl_addr + i * ctl_size`.
 pub const ctls_size = max_threads * ctl_size;
 
-/// A thread's control page, mapped shared in h9.
-pub const Ctl = extern struct {
+/// A thread's control page, mapped shared in h9: the host's layout.
+pub const Ctl = if (is_arm) CtlArm64 else CtlX86;
+pub const Regs = if (is_arm) RegsArm64 else RegsX86;
+
+/// x86_64's control page.
+pub const CtlX86 = extern struct {
     state: u32 = 0,
     /// Set by a kick: the stub reports a SIGURG as `interrupted` only if
     /// it can take this, so a stale signal resumes the guest.
@@ -107,7 +121,7 @@ pub const Ctl = extern struct {
     addr: u64 = 0,
     /// The guest's registers: written by the stub at each exit, read back
     /// when it resumes.
-    regs: Regs = .{},
+    regs: RegsX86 = .{},
     /// FS base: the stub reports it at each exit and sets it on resume
     /// when it differs.
     fs_base: u64 = 0,
@@ -138,7 +152,7 @@ pub const fx_len = 416;
 /// As engine.zig's: XSAVE's state past FXSAVE's, up to AVX-512, PKRU and AMX's tile configuration.
 pub const xs_max = 2816 - 512;
 
-pub const Regs = extern struct {
+pub const RegsX86 = extern struct {
     ax: u64 = 0,
     bx: u64 = 0,
     cx: u64 = 0,
@@ -159,7 +173,50 @@ pub const Regs = extern struct {
     flags: u64 = 0,
 };
 
-const ctl_head = (72 + @sizeOf(Regs) + 24 + fx_len + 16 + 63) / 64 * 64 + xs_max;
+/// arm64's control page: the general registers, FP/SIMD and TPIDR_EL0,
+/// and the syndrome of an exception.
+pub const CtlArm64 = extern struct {
+    state: u32 = 0,
+    kick: u32 = 0,
+    host_waiting: u32 = 0,
+    stub_waiting: u32 = 0,
+    why: Why = .ready,
+    signo: u32 = 0,
+    awake: u32 = 0,
+    _pad: u32 = 0,
+    /// For `trap`: the ESR the host kernel reported for the exception
+    /// (its signal frame's ESR record), or one the stub made from the
+    /// signal where there was none (an undefined instruction, a BRK).
+    trapno: u64 = 0,
+    /// The signal's si_code.
+    err: u64 = 0,
+    /// The fault address (si_addr), or the PC.
+    addr: u64 = 0,
+    regs: RegsArm64 = .{},
+    /// TPIDR_EL0: the stub reports it at each exit and sets it on resume.
+    tls: u64 = 0,
+    fpsr: u32 = 0,
+    fpcr: u32 = 0,
+    /// V0-V31.
+    v: [32]u128 align(16) = @splat(0),
+    nops: u32 = 0,
+    /// The stub thread's id, for kicks: set before it reports `ready`.
+    tid: u32 = 0,
+    ops: [max_ops]Op = undefined,
+};
+
+pub const RegsArm64 = extern struct {
+    r: [31]u64 = @splat(0),
+    sp: u64 = 0,
+    pc: u64 = 0,
+    /// PSTATE: the stub reports the frame's, and takes only NZCV back.
+    pstate: u64 = 0,
+};
+
+const ctl_head = if (is_arm)
+    (72 + @sizeOf(RegsArm64) + 16 + 15) / 16 * 16 + 32 * 16 + 8
+else
+    (72 + @sizeOf(RegsX86) + 24 + fx_len + 16 + 63) / 64 * 64 + xs_max;
 pub const max_ops = (ctl_size - ctl_head) / @sizeOf(Op);
 
 comptime {

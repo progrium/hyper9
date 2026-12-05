@@ -85,8 +85,8 @@ inside the h9 process: the kernel from drawterm, Plan 9's remote terminal
 program. That kernel decides which of your host's files, and how much of the
 network, the program can see. Chapter 23 covers that sandbox.
 
-On Linux x86\_64 hosts without KVM, such as containers and many cloud VMs,
-h9 can run amd64 programs directly on the CPU, in a small helper process
+On Linux x86\_64 and arm64 hosts without KVM, such as containers and many cloud VMs,
+h9 can run programs of the host's architecture directly on the CPU, in a small helper process
 whose system calls it traps (the sud engine) — but that engine shares
 h9's own process and isn't a sandbox, so you choose it explicitly, with
 `--engine sud`, for a program you trust (chapter 23). On other hosts
@@ -147,7 +147,7 @@ there isn't (chapter 27).
 | Host | Hypervisor | Without one |
 | --- | --- | --- |
 | macOS on Apple Silicon | ✓ (Hypervisor.framework) | The emulator, for amd64 and 386 programs |
-| Linux arm64 | ✓ (KVM) | The emulator |
+| Linux arm64 | ✓ (KVM) | The emulator, or `--engine sud` for a trusted guest |
 | Linux x86\_64 | ✓ (KVM), with an amd64 root tree (`zig build mkroot` on x86\_64) | The emulator, or `--engine sud` for a trusted guest |
 | Windows on ARM | *Not yet available ([whp](design/epoch-0/whp.md))* | *Not yet available: h9 doesn't build for it yet* |
 | Windows x86\_64 | ✓ (WHP, with the Windows Hypervisor Platform feature), with an amd64 root tree | The emulator |
@@ -162,8 +162,8 @@ downloaded one run. The emulator needs nothing special. On Linux, KVM needs
 read and write access to `/dev/kvm` (usually by being in the `kvm` group),
 and in a VM, nested virtualization. Without them, `auto` falls back to the
 emulator; `--engine sud` is faster for a program you trust (the sud
-engine shares h9's process and isn't a sandbox; it needs Linux 5.11 or
-later, for Syscall User Dispatch, and seccomp). `h9 --check` tells you which
+engine shares h9's process and isn't a sandbox; it needs seccomp, and on
+x86\_64 Linux 5.11 or later, for Syscall User Dispatch). `h9 --check` tells you which
 engines work and why the others don't. On Windows x86\_64, the WHP engine
 needs the optional Windows Hypervisor Platform feature; without it, h9
 falls back to the emulator.
@@ -3094,14 +3094,14 @@ A **engine** is what runs guest code:
 | `hvf` | macOS on Apple Silicon (Hypervisor.framework) | arm64 |
 | `kvm` | Linux x86\_64 and arm64, with access to `/dev/kvm` | The host's architecture. |
 | `whp` | Windows x86\_64, with the Windows Hypervisor Platform feature | amd64 |
-| `sud` | Linux x86\_64, 5.11 or later, without a hypervisor | amd64 |
+| `sud` | Linux x86\_64 (5.11 or later) and arm64 (4 KiB pages, 48-bit addresses), without a hypervisor | The host's architecture. |
 | `hcpu` | Any (hcpu: ha64, h86, and hx64) | arm64, amd64, and 386 |
 
 `--engine auto`, the default, uses the host's hypervisor if it's built in,
 usable, and can run the program's architecture, and otherwise the emulator,
 printing `h9: warning: no usable hypervisor; using the emulator`. It never
 chooses the sud engine, which shares h9's process and isn't a security
-boundary, so on Linux x86\_64 without KVM it runs the emulator, and
+boundary, so on Linux without KVM it runs the emulator, and
 `--engine sud` is an explicit choice for a trusted guest. Naming an engine uses
 that one or fails with exit 125, and `--engine sud` warns that it isn't
 a security boundary. `h9 --check` lists each engine built in and whether it
@@ -3112,16 +3112,25 @@ Mac. In a VM it needs nested virtualization, and each system call then goes
 through both hypervisors, so it costs tens of microseconds rather than
 about one.
 
-**The sud engine** runs amd64 guest code directly on the CPU, with no
-hypervisor, so it works in containers without `/dev/kvm` and cloud VMs
-without nested virtualization ([native-backend](design/epoch-0/native-backend.md)).
-Each address space is a tiny stub process that h9 starts; the kernel's
-Syscall User Dispatch turns every system call the guest makes into a signal
-h9 answers, and a seccomp filter kills the stub if guest code reaches the
-host kernel any other way. It's much faster than the emulator (an awk loop
-that takes 10.7 s on the emulator takes 0.24 s), and a Linux program's
-threads run in parallel. Unlike under KVM, guests see the host CPU's
-features, such as AVX-512, in `CPUID`. It runs amd64 only. Because the stub
+**The sud engine** runs guest code of the host's architecture (amd64 on
+x86\_64, arm64 on arm64) directly on the CPU, with no hypervisor, so it
+works in containers without `/dev/kvm` and cloud VMs without nested
+virtualization ([native-backend](design/epoch-0/native-backend.md)).
+Each address space is a tiny stub process that h9 starts. On x86\_64 the
+kernel's Syscall User Dispatch turns every system call the guest makes into
+a signal h9 answers, and a seccomp filter kills the stub if guest code
+reaches the host kernel any other way. arm64 Linux has no Syscall User
+Dispatch, so there the stub's seccomp filter traps the guest's system calls
+itself; the host needs 4 KiB pages and a 48-bit user address space. It's
+much faster than the emulator (an awk loop that takes 10.7 s on the
+emulator takes 0.24 s), and a Linux program's threads run in parallel.
+Unlike under KVM, guests see the host CPU's features, such as AVX-512 in
+`CPUID` on x86\_64. 9front programs that use libthread (rio, acme, plumber) run slower in
+their threads on arm64 sud, as h9 carries out each of their stack accesses
+itself: Linux checks the stack pointer's alignment, which 9front doesn't.
+One more quirk on arm64: a Linux system call whose first
+argument is -512, -514, or -516 sees it as -4, since the host kernel
+reads those values in X0 as an interrupted system call's result. Because the stub
 shares h9's own address space, this engine is **not a security boundary**:
 guest code that gets past the dispatch and seccomp gates reaches the h9
 process. So `auto` never picks it, and you choose it with `--engine sud`
@@ -3323,7 +3332,7 @@ They change faster than this manual, as proposals land.
 
 - **engine**: h9's name for what runs guest code: a hypervisor (`hvf` on macOS, `kvm`
   on Linux, and `whp` on Windows), the host CPU in a stub
-  process (`sud`, on Linux x86\_64), or the emulator (`hcpu`). Chosen with
+  process (`sud`, on Linux x86\_64 and arm64), or the emulator (`hcpu`). Chosen with
   `--engine`; see chapter 27.
 
 - **bind**: Make one name in the namespace refer to another file or directory, like a

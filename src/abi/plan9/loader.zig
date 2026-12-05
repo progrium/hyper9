@@ -165,7 +165,8 @@ fn loadIn(gpa: std.mem.Allocator, b: engine.Engine, as: engine.AddressSpace, byt
     var nbytes: usize = 0;
     for (argv) |a| nbytes += a.len + 1;
     const w: usize = @intCast(h.arch.wordSize());
-    const ssize = tosSize(h.arch) + std.mem.alignForward(usize, nbytes, w) + w * (argv.len + 2);
+    // And 8 bytes for buildStack's gap on arm64.
+    const ssize = tosSize(h.arch) + std.mem.alignForward(usize, nbytes, w) + w * (argv.len + 2) + 8;
     if (ssize > l.stack_size / 2) return error.BadExec;
     const stack_len = pageRound(ssize);
 
@@ -262,7 +263,14 @@ fn buildStack(arch: aout.Arch, stack: []u8, base: u64, argv: []const []const u8,
 
     const w: usize = @intCast(arch.wordSize());
     const ssize = w * (argv.len + 1) + std.mem.alignForward(usize, nbytes, w);
-    const argv_off = tos_off - ssize;
+    var argv_off = tos_off - ssize;
+    // arm64: SP 16-byte aligned at entry, with a gap above argv[] if need
+    // be. 9front aligns it to 8 and turns SP alignment checking off, and
+    // its linker keeps frames a multiple of 16, so the program's SP stays
+    // as aligned as it starts. Linux keeps the check on (SCTLR_EL1.SA0) for
+    // the sud engine's stub, where every SP-based access would fault on
+    // an SP 8 off.
+    if (arch == .arm64 and (base + argv_off - w) & 15 != 0) argv_off -= 8;
     var p = strs_start;
     for (argv, 0..) |a, i| {
         @memcpy(stack[p..][0..a.len], a);

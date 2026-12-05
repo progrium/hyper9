@@ -73,7 +73,7 @@ const Exit = union(enum) { syscall, fault: Fault, breakpoint, interrupted, halte
 
 Each engine is a file under `src/engine/` with the same method set; the unions dispatch to it. Engines not built into a given h9 are replaced by a stub whose `create` fails with `EngineNotBuilt`, so every host builds the same code.
 
-An engine that can't run the binary's architecture fails with `WrongArch`; HVF runs arm64 only, KVM the host's architecture (arm64 or amd64), WHP and sud amd64 only, and only the emulator runs 386.
+An engine that can't run the binary's architecture fails with `WrongArch`; HVF runs arm64 only, KVM and sud the host's architecture (arm64 or amd64), WHP amd64 only, and only the emulator runs 386.
 
 `src/arch/i386.zig` holds the 386 Ureg, notify frame, and `noted` sanitizing without engine details, so a hardware engine could add 386 later with a compatibility-mode code segment and an `INT $64` gate in its shim.
 
@@ -133,13 +133,13 @@ The baseline and `[whp]` integration cases pass on a Windows x86\_64 VM, except 
 
 ## The sud engine (`sud`)
 
-The sud engine ([native-backend](../design/epoch-0/native-backend.md), `src/engine/sud.zig`) runs amd64 guest code directly on the host CPU on Linux x86\_64, with no hypervisor and no emulator, so it runs where KVM can't: containers without `/dev/kvm` and cloud VMs without nested virtualization. It's MIT and built into every Linux x86\_64 `h9`.
+The sud engine ([native-backend](../design/epoch-0/native-backend.md), `src/engine/sud.zig`) runs guest code of the host's architecture directly on the host CPU, amd64 on Linux x86\_64 and arm64 on Linux arm64, with no hypervisor and no emulator, so it runs where KVM can't: containers without `/dev/kvm` and cloud VMs without nested virtualization. It's MIT and built into every Linux x86\_64 and arm64 `h9`; the stub is built for the same architecture as h9.
 
 ### Stubs
 
 Every 9front process is linked at the same address with its stack at the same top, so guest code can't run in h9's own address space. Each address space is a stub process instead (`src/engine/sud_stub.zig`): a freestanding static program of about 4 KB, embedded in h9, written to a sealed memfd and started with `clone(CLONE_VM|CLONE_VFORK)` and `execveat`, with every signal blocked across the clone.
 
-It's linked at `0x6000_0000_0000` and keeps `[stub_base, stub_base + 4 GiB)` for itself, far above 9front's amd64 layout; at startup it unmaps everything else (the kernel's stack, vDSO, and vvar), so the guest's whole range is free.
+It's linked at `0x6000_0000_0000` and keeps `[stub_base, stub_base + 4 GiB)` for itself, far above 9front's amd64 and arm64 layouts and far below the stack and mmap area of a Linux arm64 guest, whose 48-bit space reaches the host's; at startup it unmaps everything else (the kernel's stack, vDSO, and vvar), so the guest's whole range is free.
 
 It runs in its own session, so the terminal's signals go to h9 alone, with only three file descriptors: the machine's guest RAM, one memfd that h9 maps once and hands out in pages through `gphys.Ram`; its control pages (`src/engine/sud_abi.zig`); and the spin budget every stub shares with h9 (see Threads and runs).
 
@@ -147,11 +147,13 @@ It runs in its own session, so the terminal's signals go to h9 alone, with only 
 
 ### Syscalls and the filter
 
-Each stub thread turns on Syscall User Dispatch for everything outside the stub's range, with a read-only selector, so every guest `SYSCALL` (whatever is in AX) raises SIGSYS instead of reaching the host kernel.
+On x86\_64, each stub thread turns on Syscall User Dispatch for everything outside the stub's range, with a read-only selector, so every guest `SYSCALL` (whatever is in AX) raises SIGSYS instead of reaching the host kernel.
 
 A seccomp filter is the backstop: it kills the stub for any call not made from the stub's range, and allows only the few calls the stub makes (`futex`, `mmap` of the RAM file, `munmap`, `clone` with exactly the thread flags, and a handful more).
 
-Engine creation runs a probe once per h9: a guest that makes syscalls with unusual values in AX (0, 39, 335, 336, x32 numbers, high bits) must trap each time, or `--check` says why and the engine is refused.
+arm64 Linux has no Syscall User Dispatch (it's built only where an architecture uses the generic entry code, which arm64 doesn't), so on arm64 the same filter traps: a call from outside the stub's range is `SECCOMP_RET_TRAP`, a SIGSYS with the call not run and the registers as the guest left them (the kernel puts X0 back). The handler reports the syscall's own return address from `si_call_addr`, since the kernel's restart logic rewinds the PC when the guest's X0 happens to be `-ERESTARTNOINTR`; a guest X0 of `-ERESTARTSYS`, `-ERESTARTNOHAND`, or `-ERESTART_RESTARTBLOCK` comes back as `-EINTR`, which can't be told apart from a real one. Engine creation also refuses an arm64 host whose pages aren't 4 KiB or whose user address space doesn't reach 48 bits.
+
+Engine creation runs a probe once per h9: a guest that makes syscalls with unusual numbers (in AX on x86\_64: 0, 39, 335, 336, x32 numbers, high bits; in X8 on arm64: 0, getpid, exit, exit\_group, -1, numbers past the table) must trap each time, with the PC after the instruction, or `--check` says why and the engine is refused.
 
 ### Threads and runs
 
@@ -160,6 +162,8 @@ A stub's first thread is its control thread, which never runs guest code; it sta
 One signal handler, on a per-thread alternate stack, is the only way in or out of guest code: SIGSYS, a CPU exception (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP), or a kick's SIGURG writes the registers, the first 416 bytes of the FXSAVE image, the XSAVE state past it (only its header when those components are in their initial state), and the FS and GS bases to the thread's control page, tells h9 through a futex (spinning first), and waits.
 
 `run` writes the Ureg back, hands the thread `run`, and waits for the next exit; a page fault's access comes from the error code.
+
+On arm64 the handler saves X0-X30, SP, PC, PSTATE, the FP/SIMD record (V0-V31, FPSR, FPCR), and TPIDR\_EL0, and takes back only NZCV of PSTATE, as the kernel refuses a frame that isn't EL0's. When a stub thread has used SVE, its frame holds Z registers, from whose low halves the kernel restores V, so the handler writes V there too; the rest of SVE state stays with the stub thread (h9 doesn't advertise SVE). An exception's syndrome is the frame's ESR record for the signals that carry a fresh one (SIGSEGV, SIGBUS, SIGILL), so a data abort, an alignment fault (SIGBUS for FEX's unaligned atomics), or a trapped instruction reaches the Linux layer as it does from KVM and HVF; otherwise the stub makes one from the signal (BRK for SIGTRAP, an unknown instruction for SIGILL). The guest sees the host CPU's AT\_HWCAP features, as on KVM, and its `CNTVCT_EL0` is the host's, so the Linux layer's vDSO clock reads the counter without a syscall. Linux runs user code with SP alignment checking on (`SCTLR_EL1.SA0`), which 9front and the hypervisor engines' shims leave off. So the 9front loader starts an arm64 program with SP 16-byte aligned (an 8-byte gap above `argv[]` when needed), and note handlers' frames are aligned to 16; 9front's linker keeps frames a multiple of 16, so ordinary programs never fault. A libthread thread's stack comes from `malloc`, 8 off a multiple of 16, so its SP-based accesses do fault; the engine carries out each such load or store itself (the immediate forms of LDR, STR, LDP, and STP, with their byte, half, signed, and FP/SIMD variants) against the space's regions, and runs on. A page that isn't there or doesn't allow the access is reported as a data abort there, which the machine fixes before the access faults again. Code h9 writes into guest memory is made visible to instruction fetches with `DC CVAU` and `IC IVAU` (`hostWrote`, `codeChanged`) on CPUs whose `CTR_EL0` doesn't say they're coherent.
 
 Each side spins briefly for the other before it sleeps on the futex, which saves a futex round trip per guest syscall, but only while there's a CPU to spare. h9 and every stub share one page (`abi.Sched`) that counts the threads on a CPU for guests: stub threads not asleep (running guest code, or spinning for h9) and h9 threads spinning for a stub. Either side spins only while that count, itself included, leaves one of h9's CPUs (its affinity, capped by a cgroup CPU quota) free for the h9 threads serving syscalls, which it doesn't count, since they may be blocked in the kernel. Otherwise both sleep at once, so a guest with more threads than there are CPUs doesn't have half of them taken by spinners. When h9 reaps a stub, it takes the stub's threads that were still counted back out.
 
@@ -173,7 +177,7 @@ A stub can die from outside h9: the OOM killer, or a `kill -9` on the host. (One
 
 ### Speed
 
-On a 4-CPU cloud VM without KVM, an awk loop that takes 10.7 s on hcpu takes 0.24 s on sud, and the amd64 integration suite runs in about 5½ minutes against 7 on hcpu. arm64 isn't built yet.
+On a 4-CPU cloud VM without KVM, an awk loop that takes 10.7 s on hcpu takes 0.24 s on sud, and the amd64 integration suite runs in about 5½ minutes against 7 on hcpu.
 
 ## The hcpu engine (`hcpu`)
 
