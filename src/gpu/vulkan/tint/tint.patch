@@ -121,7 +121,7 @@ index cf9536ff5..9490204e1 100644
                      new_member->SetMatrixStride(member->MatrixStride());
                  }
 diff --git a/src/tint/lang/spirv/reader/parser/parser.cc b/src/tint/lang/spirv/reader/parser/parser.cc
-index bc9906357..606fd398d 100644
+index bc9906357..3a2d37d56 100644
 --- a/src/tint/lang/spirv/reader/parser/parser.cc
 +++ b/src/tint/lang/spirv/reader/parser/parser.cc
 @@ -155,6 +155,8 @@ class Parser {
@@ -257,7 +257,7 @@ index bc9906357..606fd398d 100644
              return Failure(std::string(spv::OpToString(inst.opcode())) +
                             " on a texture with sampled type " + elem->FriendlyName() +
                             " is not supported");
-@@ -3649,19 +3683,512 @@ class Parser {
+@@ -3649,19 +3683,532 @@ class Parser {
  
          auto sampled_image = Value(inst.GetSingleWordInOperand(0));
          auto* coord = Value(inst.GetSingleWordInOperand(1));
@@ -552,8 +552,10 @@ index bc9906357..606fd398d 100644
 +        if (mask & kLod) {
 +            lod_f = Value(inst.GetSingleWordInOperand(next++));
 +        }
++        core::ir::Value* grad[2] = {nullptr, nullptr};
 +        if (mask & kGrad) {
-+            next += 2;
++            grad[0] = Value(inst.GetSingleWordInOperand(next++));
++            grad[1] = Value(inst.GetSingleWordInOperand(next++));
 +        }
 +        if (mask & kConstOffset) {
 +            offset = Value(inst.GetSingleWordInOperand(next++));
@@ -652,6 +654,24 @@ index bc9906357..606fd398d 100644
 +        core::ir::Value* lod = nullptr;
 +        if (lod_f) {
 +            lod = lod_f;
++        } else if (grad[0]) {
++            // The level the gradients give.
++            if (Is1D(inst.GetSingleWordInOperand(0))) {
++                grad[0] = Widen1DOperand(grad[0]);
++                grad[1] = Widen1DOperand(grad[1]);
++            }
++            auto* size0 = size_at(b_.Constant(core::i32(0)));
++            core::ir::Value* rho = nullptr;
++            for (auto* g : grad) {
++                core::ir::Value* sum = b_.Constant(core::f32(0.0f));
++                for (uint32_t i = 0; i < dims; i++) {
++                    auto* t = E(b_.Multiply(comp(g, i), E(b_.Convert(f32, comp(size0, i)))));
++                    sum = E(b_.Add(sum, E(b_.Multiply(t, t))));
++                }
++                rho = rho ? E(b_.Call(f32, core::BuiltinFn::kMax, rho, sum)) : sum;
++            }
++            lod = E(b_.Multiply(E(b_.Call(f32, core::BuiltinFn::kLog2, rho)),
++                                b_.Constant(core::f32(0.5f))));
 +        } else if (OnlyFragmentEntryPoints()) {
 +            auto* size0 = size_at(b_.Constant(core::i32(0)));
 +            core::ir::Value* rho = nullptr;
@@ -773,7 +793,7 @@ index bc9906357..606fd398d 100644
      bool HasLod(uint32_t mask) {
          return (mask & static_cast<uint32_t>(spv::ImageOperandsMask::Lod)) != 0;
      }
-@@ -3670,23 +4197,39 @@ class Parser {
+@@ -3670,23 +4217,39 @@ class Parser {
          auto sampled_image = Value(inst.GetSingleWordInOperand(0));
          auto* coord = Value(inst.GetSingleWordInOperand(1));
          auto* dref = Value(inst.GetSingleWordInOperand(2));
@@ -810,7 +830,7 @@ index bc9906357..606fd398d 100644
 +        args.Push(Literal(out_mask));
 +        if (literal_mask & kBias) {
 +            i++;
-         }
++        }
 +        if (literal_mask & kLod) {
 +            i++;
 +        }
@@ -819,12 +839,12 @@ index bc9906357..606fd398d 100644
 +        }
 +        if (out_mask & kLod) {
 +            args.Push(b_.Constant(core::f32(0.0f)));
-+        }
+         }
 +        PushImageOperands(inst, i, literal_mask & ~(kBias | kLod | kGrad), one_d, args);
  
          Emit(b_.Call<spirv::ir::BuiltinCall>(Type(inst.type_id()), fn, args), inst.result_id());
      }
-@@ -3694,6 +4237,10 @@ class Parser {
+@@ -3694,6 +4257,10 @@ class Parser {
      void EmitImageWrite(const spvtools::opt::Instruction& inst) {
          auto* image = Value(inst.GetSingleWordInOperand(0));
          auto* coord = Value(inst.GetSingleWordInOperand(1));
@@ -835,7 +855,7 @@ index bc9906357..606fd398d 100644
          core::ir::Value* texel = Value(inst.GetSingleWordInOperand(2));
  
          // Our intrinsic has a vec4 type, which matches what WGSL expects. Instead of creating more
-@@ -3730,16 +4277,129 @@ class Parser {
+@@ -3730,16 +4297,129 @@ class Parser {
  
      void EmitImageQuery(const spvtools::opt::Instruction& inst, spirv::BuiltinFn fn) {
          auto* image = Value(inst.GetSingleWordInOperand(0));
@@ -965,7 +985,7 @@ index bc9906357..606fd398d 100644
  
          auto* ty = Type(inst.type_id());
          Emit(b_.CallExplicit<spirv::ir::BuiltinCall>(
-@@ -3855,6 +4515,177 @@ class Parser {
+@@ -3855,6 +4535,177 @@ class Parser {
          EmitOrAdd(b_.Bitcast(ty, val), inst.result_id());
      }
  
@@ -1143,7 +1163,7 @@ index bc9906357..606fd398d 100644
      core::ir::ControlInstruction* StopWalkingAt(uint32_t id) {
          auto iter = walk_stop_blocks_.find(id);
          if (iter != walk_stop_blocks_.end()) {
-@@ -4669,6 +5500,28 @@ class Parser {
+@@ -4669,6 +5520,28 @@ class Parser {
      /// @param inst the SPIR-V instruction for OpAccessChain
      void EmitAccess(const spvtools::opt::Instruction& inst) {
          Vector indices = Args(inst, 3);
@@ -1172,7 +1192,7 @@ index bc9906357..606fd398d 100644
          auto* base = Value(inst.GetSingleWordOperand(2));
  
          if (indices.IsEmpty()) {
-@@ -4864,6 +5717,7 @@ class Parser {
+@@ -4864,6 +5737,7 @@ class Parser {
          std::optional<uint32_t> binding;
          core::Access access_mode = core::Access::kUndefined;
          core::IOAttributes io_attributes;
@@ -1180,7 +1200,7 @@ index bc9906357..606fd398d 100644
          auto interpolation = [&]() -> core::Interpolation& {
              // Create the interpolation field with the default values on first call.
              if (!io_attributes.interpolation.has_value()) {
-@@ -4904,6 +5758,11 @@ class Parser {
+@@ -4904,6 +5778,11 @@ class Parser {
                  case spv::Decoration::Location:
                      io_attributes.location = deco->GetSingleWordOperand(2);
                      break;
@@ -1192,7 +1212,7 @@ index bc9906357..606fd398d 100644
                  case spv::Decoration::NoPerspective:
                      interpolation().type = core::InterpolationType::kLinear;
                      break;
-@@ -4931,6 +5790,10 @@ class Parser {
+@@ -4931,6 +5810,10 @@ class Parser {
              }
          }
  
@@ -1203,7 +1223,7 @@ index bc9906357..606fd398d 100644
          if (io_attributes.interpolation.has_value()) {
              // WGSL requires that '@interpolate(flat)' needs to be paired with '@location', however
              // SPIR-V requires all fragment shader integer Inputs are 'flat'. If the decorations do
-@@ -4965,6 +5828,34 @@ class Parser {
+@@ -4965,6 +5848,34 @@ class Parser {
              }
          }
  
@@ -1238,7 +1258,7 @@ index bc9906357..606fd398d 100644
          auto* var = b_.Var(element_ty);
          if (inst.NumOperands() > 3) {
              var->SetInitializer(Value(inst.GetSingleWordOperand(3)));
-@@ -5040,6 +5931,12 @@ class Parser {
+@@ -5040,6 +5951,12 @@ class Parser {
      Hashmap<uint32_t, uint32_t, 4> max_binding;
      /// A map of binding point to the count of usages
      Hashmap<BindingPoint, uint32_t, 4> used_bindings;
