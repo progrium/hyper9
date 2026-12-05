@@ -35,6 +35,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -84,6 +86,61 @@ struct Scope {
     explicit Scope(h9gpu_conn* c) : prev(tlsConn) { tlsConn = c; }
     ~Scope() { tlsConn = prev; }
 };
+
+// ---- H9_GPU_PROFILE ---------------------------------------------------
+
+bool gProfile = false;
+
+uint64_t nowNs() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+}
+
+// Times one call into Dawn, adding it to a counter of the connection's
+// profile, if profiling.
+struct Timed {
+    uint64_t* total;
+    uint64_t t0;
+    Timed(uint64_t h9gpu_conn::Profile::*field, uint64_t h9gpu_conn::Profile::*count) : total(nullptr), t0(0) {
+        if (!gProfile || tlsConn == nullptr) return;
+        total = &(tlsConn->prof.*field);
+        if (count != nullptr) (tlsConn->prof.*count)++;
+        t0 = nowNs();
+    }
+    ~Timed() {
+        if (total != nullptr) *total += nowNs() - t0;
+    }
+};
+
+// Every few seconds: the share of the window each part took, and per
+// submit, which for llama.cpp's generation is close to per token over
+// its submit batch count.
+void profileReport(h9gpu_conn* c) {
+    auto& p = c->prof;
+    uint64_t now = nowNs();
+    if (p.since == 0) {
+        p = {};
+        p.since = now;
+        return;
+    }
+    uint64_t wall = now - p.since;
+    if (wall < 3000000000ull) return;
+    auto ms = [](uint64_t ns) { return double(ns) / 1e6; };
+    double sw = double(wall) / 1e9;
+    fprintf(stderr,
+            "h9 gpu profile: %.1f s: %llu frames (%.0f KB/s); handle %.1f ms/s (submit %.1f, finish %.1f, "
+            "bind groups %.1f, writes %.1f), tick %.1f ms/s (%llu ticks); %llu submits, %llu bind groups, "
+            "%llu writes; GPU busy %.1f ms/s, submit to GPU done %.0f us on average\n",
+            sw, (unsigned long long)p.frames, double(p.bytes) / 1024 / sw, ms(p.handle) / sw, ms(p.submit) / sw,
+            ms(p.finish) / sw, ms(p.bindgroup) / sw, ms(p.write) / sw, ms(p.tick) / sw,
+            (unsigned long long)p.ticks, (unsigned long long)p.submits, (unsigned long long)p.bindgroups,
+            (unsigned long long)p.writes, ms(p.busy) / sw, p.gpudone ? double(p.gpu) / 1e3 / double(p.gpudone) : 0.0);
+    uint64_t last = p.lastdone;
+    p = {};
+    p.since = now;
+    p.lastdone = last;
+}
 
 // ---- sizes, for the accounting --------------------------------------
 
@@ -421,7 +478,48 @@ WRAP_LIFE(WGPUBuffer, buffer)
 WRAP_LIFE(WGPUTexture, texture)
 WRAP_LIFE(WGPUQuerySet, querySet)
 
+void wQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer* cbs) {
+    Timed t(&h9gpu_conn::Profile::submit, &h9gpu_conn::Profile::submits);
+    g.native.queueSubmit(q, n, cbs);
+    if (!gProfile || tlsConn == nullptr) return;
+    // How long the GPU takes from this submit to its work done, which is
+    // the GPU's own time plus any queueing behind earlier submits.
+    WGPUQueueWorkDoneCallbackInfo info = {};
+    info.mode = WGPUCallbackMode_AllowProcessEvents;
+    info.callback = [](WGPUQueueWorkDoneStatus status, WGPUStringView, void* c, void* t0) {
+        if (status != WGPUQueueWorkDoneStatus_Success) return;
+        auto& p = static_cast<h9gpu_conn*>(c)->prof;
+        uint64_t now = nowNs(), start = uint64_t(reinterpret_cast<uintptr_t>(t0));
+        p.gpu += now - start;
+        p.gpudone++;
+        // The queue runs in order, so the GPU was busy from the later of
+        // this submit and the one before it finishing.
+        p.busy += now - std::max(start, std::min(p.lastdone, now));
+        p.lastdone = now;
+    };
+    info.userdata1 = tlsConn;
+    info.userdata2 = reinterpret_cast<void*>(uintptr_t(nowNs()));
+    g.native.queueOnSubmittedWorkDone(q, info);
+}
+
+WGPUCommandBuffer wCommandEncoderFinish(WGPUCommandEncoder e, const WGPUCommandBufferDescriptor* d) {
+    Timed t(&h9gpu_conn::Profile::finish, nullptr);
+    return g.native.commandEncoderFinish(e, d);
+}
+
+WGPUBindGroup wDeviceCreateBindGroup(WGPUDevice dev, const WGPUBindGroupDescriptor* d) {
+    Timed t(&h9gpu_conn::Profile::bindgroup, &h9gpu_conn::Profile::bindgroups);
+    return g.native.deviceCreateBindGroup(dev, d);
+}
+
+void wQueueWriteBuffer(WGPUQueue q, WGPUBuffer b, uint64_t off, const void* data, size_t n) {
+    Timed t(&h9gpu_conn::Profile::write, &h9gpu_conn::Profile::writes);
+    g.native.queueWriteBuffer(q, b, off, data, n);
+}
+
 void initProcs() {
+    const char* pe = getenv("H9_GPU_PROFILE");
+    gProfile = pe != nullptr && *pe != 0 && strcmp(pe, "0") != 0;
     g.native = dawn::native::GetProcs();
     g.wrapped = g.native;
     DawnProcTable& p = g.wrapped;
@@ -447,6 +545,10 @@ void initProcs() {
     p.querySetAddRef = wquerySetAddRef;
     p.querySetRelease = wquerySetRelease;
     p.querySetDestroy = wquerySetDestroy;
+    p.queueSubmit = wQueueSubmit;
+    p.commandEncoderFinish = wCommandEncoderFinish;
+    p.deviceCreateBindGroup = wDeviceCreateBindGroup;
+    p.queueWriteBuffer = wQueueWriteBuffer;
 }
 
 const char* const kInstanceDisabledToggles[] = {
@@ -607,8 +709,14 @@ int h9gpu_conn_handle(h9gpu_conn* c, const uint8_t* frame, size_t len, char* err
         seterr(err, nerr, "no instance injected");
         return -1;
     }
+    uint64_t t0 = gProfile ? nowNs() : 0;
     bool ok = c->server->HandleCommands(
         std::span<const volatile std::byte>(reinterpret_cast<const volatile std::byte*>(frame), len));
+    if (gProfile) {
+        c->prof.handle += nowNs() - t0;
+        c->prof.frames++;
+        c->prof.bytes += len;
+    }
     c->drain();
     if (!ok) {
         seterr(err, nerr, "dawn wire: malformed commands");
@@ -636,7 +744,13 @@ size_t h9gpu_conn_reply(h9gpu_conn* c, char* buf, size_t n) {
 
 int h9gpu_conn_tick(h9gpu_conn* c) {
     Scope s(c);
+    uint64_t t0 = gProfile ? nowNs() : 0;
     bool busy = dawn::native::InstanceProcessEvents(c->instance);
+    if (gProfile) {
+        c->prof.tick += nowNs() - t0;
+        c->prof.ticks++;
+        profileReport(c);
+    }
     busy = h9gpu_dawn_scanout_tick(c) != 0 || busy;
     c->drain();
     return busy ? 1 : 0;

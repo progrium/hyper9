@@ -53,7 +53,40 @@ constexpr size_t kHeader = 4;
 
 bool gDebug = false;
 bool gTraceCalls = false;
-bool gRemoteDone = false;  // H9_GPU_LOCAL_DONE=0: every work-done goes to the server  // H9_GPU_DEBUG=2: every call, by name
+bool gRemoteDone = false;
+bool gProfile = false;  // H9_GPU_PROFILE=1: where the guest's time goes, every few seconds
+
+uint64_t NowNs() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+}
+
+// Under the lock. calls: time inside API calls (outermost), which
+// includes flush, the time writing frames to wire; wait: time WaitAny
+// spent waiting for the server.
+struct Profile {
+    uint64_t since = 0, calls = 0, ncalls = 0, flush = 0, frames = 0, bytes = 0, wait = 0, waits = 0;
+} gProf;
+
+void ProfileReport() {
+    uint64_t now = NowNs();
+    if (gProf.since == 0) {
+        gProf.since = now;
+        return;
+    }
+    uint64_t wall = now - gProf.since;
+    if (wall < 3000000000ull) return;
+    double sw = double(wall) / 1e9;
+    fprintf(stderr,
+            "libwebgpu_h9 profile: %.1f s: in calls %.1f ms/s (%llu calls; writing wire %.1f ms/s, %llu frames, "
+            "%.0f KB/s); waiting %.1f ms/s (%llu waits)\n",
+            sw, double(gProf.calls) / 1e6 / sw, (unsigned long long)gProf.ncalls, double(gProf.flush) / 1e6 / sw,
+            (unsigned long long)gProf.frames, double(gProf.bytes) / 1024 / sw, double(gProf.wait) / 1e6 / sw,
+            (unsigned long long)gProf.waits);
+    gProf = {};
+    gProf.since = now;
+}  // H9_GPU_LOCAL_DONE=0: every work-done goes to the server  // H9_GPU_DEBUG=2: every call, by name
 
 // The proc's name, from Wrap<&DawnProcTable::name, ...>'s signature.
 void TraceCall(const char* pretty) {
@@ -104,15 +137,21 @@ void FlushAll();
 // buffered commands go out if the call asked for it (or H9_GPU_FLUSH=all).
 struct Api {
     bool flush;
+    uint64_t t0 = 0;
     explicit Api(bool f) : flush(f) {
         G().mu.lock();
-        tDepth++;
+        if (tDepth++ == 0 && gProfile) t0 = NowNs();
     }
     ~Api() {
         if (flush) G().flushWanted = true;
         if (--tDepth == 0 && (G().flushWanted || gFlushAll)) {
             G().flushWanted = false;
             FlushAll();
+        }
+        if (tDepth == 0 && gProfile) {
+            gProf.calls += NowNs() - t0;
+            gProf.ncalls++;
+            ProfileReport();
         }
         G().mu.unlock();
     }
@@ -201,6 +240,7 @@ bool Serializer::Flush() {
         return false;
     }
     if (mConn->wire < 0) return true;  // before wire is open: keep it for the first flush
+    uint64_t t0 = gProfile ? NowNs() : 0;
     uint8_t h[kHeader] = {uint8_t(len), uint8_t(len >> 8), uint8_t(len >> 16), uint8_t(len >> 24)};
     // Small frames go in one write with their length, big ones in two.
     bool ok;
@@ -211,6 +251,11 @@ bool Serializer::Flush() {
         ok = WriteAll(mConn->wire, h, kHeader) && WriteAll(mConn->wire, mBuf.data(), len);
     }
     DBG("conn %d: sent frame of %zu bytes\n", mConn->n, len);
+    if (gProfile) {
+        gProf.flush += NowNs() - t0;
+        gProf.frames++;
+        gProf.bytes += len;
+    }
     mBuf.clear();
     if (!ok) mConn->Lose(strerror(errno));
     return ok;
@@ -636,9 +681,21 @@ WGPUWaitStatus WaitAnyWithLocal(WGPUInstance inst, size_t count, WGPUFutureWaitI
 // thread to handle more of the server's commands, and asks the client again
 // without a timeout each time. The client's own timed wait would hold the
 // lock the reader needs.
+WGPUWaitStatus WaitAnyRemote(WGPUInstance inst, size_t count, WGPUFutureWaitInfo* futures, uint64_t timeoutNS);
+
 WGPUWaitStatus InstanceWaitAny(WGPUInstance inst, size_t count, WGPUFutureWaitInfo* futures, uint64_t timeoutNS) {
     for (size_t i = 0; i < count; i++)
         if (futures[i].future.id & kLocalFuture) return WaitAnyWithLocal(inst, count, futures);
+    if (!gProfile) return WaitAnyRemote(inst, count, futures, timeoutNS);
+    uint64_t t0 = NowNs();
+    WGPUWaitStatus st = WaitAnyRemote(inst, count, futures, timeoutNS);
+    std::lock_guard<std::recursive_mutex> l(G().mu);
+    gProf.wait += NowNs() - t0;
+    gProf.waits++;
+    return st;
+}
+
+WGPUWaitStatus WaitAnyRemote(WGPUInstance inst, size_t count, WGPUFutureWaitInfo* futures, uint64_t timeoutNS) {
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     for (;;) {
@@ -712,6 +769,8 @@ __attribute__((constructor)) void Init() {
     gTraceCalls = d && strcmp(d, "2") == 0;
     const char* ld = getenv("H9_GPU_LOCAL_DONE");
     gRemoteDone = ld && strcmp(ld, "0") == 0;
+    const char* pf = getenv("H9_GPU_PROFILE");
+    gProfile = pf && *pf && strcmp(pf, "0") != 0;
     const char* f = getenv("H9_GPU_FLUSH");
     gFlushAll = f && strcmp(f, "all") == 0;
     static DawnProcTable procs = MakeProcs();

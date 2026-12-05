@@ -295,6 +295,15 @@ and `WaitAny`). `H9_GPU_DEBUG=2` also logs every call by name, and how long each
 without a round trip, while no submit is outstanding;
 `H9_GPU_LOCAL_DONE=0` sends every one to the server.
 
+`H9_GPU_PROFILE=1` prints a profile every three seconds. Set in h9's own
+environment, the server prints its time decoding and running commands
+(with submits, command buffers, bind groups, and buffer writes broken
+out), its time in `ProcessEvents`, how busy the GPU's queue was, and how
+long a submit took to finish. Set in the guest's (`--env
+H9_GPU_PROFILE=1`), the library prints its time in calls, writing to the
+device, and waiting. On lavapipe, for example, llama.cpp's generation
+shows the GPU busy 92% of the time and the server's own work at 2%.
+
 `zig-out/gpu-client/include` also has `webgpu/webgpu.h` and
 `webgpu/webgpu_cpp.h` at the pin, for building guest programs against
 the library. Programs written for native Dawn work unchanged: the
