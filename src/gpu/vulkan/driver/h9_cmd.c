@@ -976,7 +976,7 @@ h9_bind_groups(struct h9_exec *x, int bp, struct h9_pipeline *p)
          const struct h9_bgl_entry *e = &grp->entries[i];
          struct h9_descriptor *d = NULL;
          if (set && e->vk_binding < set->layout->binding_count && set->layout->bindings[e->vk_binding].count)
-            d = &set->descriptors[set->layout->bindings[e->vk_binding].first];
+            d = &set->descriptors[set->layout->bindings[e->vk_binding].first + e->vk_element];
          if (d && d->buffer && (d->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
                                 d->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC))
             h9_written(x, d->buffer);

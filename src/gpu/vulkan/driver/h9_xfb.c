@@ -127,6 +127,8 @@ h9_xfb_get_pipeline(struct h9_device *dev, struct h9_pipeline *p)
    struct h9_tint_options opts = {
       .samplers = p->shader_layout.samplers,
       .sampler_count = p->shader_layout.sampler_count,
+      .buffer_arrays = p->shader_layout.buffer_arrays,
+      .buffer_array_count = p->shader_layout.buffer_array_count,
    };
    struct h9_xfb_options xo = {
       .attrs = attrs, .attr_count = nattr, .bindings = binds, .binding_count = nbind,
@@ -327,12 +329,12 @@ h9_xfb_entry(struct h9_device *dev, const struct h9_xfb_draw *d, const struct h9
    *e = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
    e->binding = r->binding;
    struct h9_descriptor_set *set = r->group < H9_MAX_SETS ? d->sets[r->group] : NULL;
-   bool sampler_half = r->binding >= H9_TINT_SAMPLER_OFFSET;
-   uint32_t vkb = sampler_half ? r->binding - H9_TINT_SAMPLER_OFFSET : r->binding;
+   uint32_t vkb, elem;
+   h9_vk_slot(&d->pipeline->shader_layout, r->group, r->binding, &vkb, &elem);
    const struct h9_descriptor_set_binding_layout *bl =
       set && vkb < set->layout->binding_count && set->layout->bindings[vkb].count ?
       &set->layout->bindings[vkb] : NULL;
-   struct h9_descriptor *desc = bl ? &set->descriptors[bl->first] : NULL;
+   struct h9_descriptor *desc = bl && elem < bl->count ? &set->descriptors[bl->first + elem] : NULL;
    switch (r->type) {
    case H9_TINT_SAMPLER:
    case H9_TINT_COMPARISON_SAMPLER: {
@@ -352,8 +354,8 @@ h9_xfb_entry(struct h9_device *dev, const struct h9_xfb_draw *d, const struct h9
       }
       e->buffer = desc->buffer->buf;
       e->offset = desc->offset;
-      if (bl->dynamic_index >= 0 && bl->dynamic_index < 32)
-         e->offset += d->dyn[r->group][bl->dynamic_index];
+      if (bl->dynamic_index >= 0 && bl->dynamic_index + elem < 32)
+         e->offset += d->dyn[r->group][bl->dynamic_index + elem];
       uint64_t range = desc->range == VK_WHOLE_SIZE ? desc->buffer->vk.size - desc->offset : desc->range;
       e->size = MIN2(range, desc->buffer->wsize - e->offset);
       return true;

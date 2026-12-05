@@ -82,10 +82,31 @@ index 490cc8af8..67537e792 100644
                  // Load instructions are OK.
              } else if (auto* let = inst->As<core::ir::Let>()) {
 diff --git a/src/tint/lang/spirv/reader/parser/parser.cc b/src/tint/lang/spirv/reader/parser/parser.cc
-index bc9906357..755ed0639 100644
+index bc9906357..20a000f92 100644
 --- a/src/tint/lang/spirv/reader/parser/parser.cc
 +++ b/src/tint/lang/spirv/reader/parser/parser.cc
-@@ -3642,6 +3642,11 @@ class Parser {
+@@ -254,6 +254,9 @@ class Parser {
+         }
+ 
+         TINT_CHECK_RESULT(EmitFunctions());
++        if (!h9_failure_.empty()) {
++            return Failure(h9_failure_);
++        }
+         TINT_CHECK_RESULT(EmitEntryPointAttributes());
+ 
+         RemapSamplers();
+@@ -1047,9 +1050,7 @@ class Parser {
+                     if (IsHandleType(arr_ty->element_type())) {
+                         return Failure("arrays of handle types are not supported");
+                     }
+-                    if (IsBlockOrBufferBlock(arr_ty->element_type())) {
+-                        return Failure("arrays of buffer types are not supported");
+-                    }
++                    // h9: arrays of buffers become a variable per element (EmitVar).
+                     const auto& length = arr_ty->length_info();
+                     if (length.words.empty() ||
+                         length.words[0] != spvtools::opt::analysis::Array::LengthInfo::kConstant) {
+@@ -3642,6 +3643,11 @@ class Parser {
          // textures can only be read with textureLoad or textureGather.
          const core::type::Type* elem = Type(inst.type_id())->DeepestElement();
          if (!elem->Is<core::type::F32>()) {
@@ -97,7 +118,7 @@ index bc9906357..755ed0639 100644
              return Failure(std::string(spv::OpToString(inst.opcode())) +
                             " on a texture with sampled type " + elem->FriendlyName() +
                             " is not supported");
-@@ -3662,6 +3667,133 @@ class Parser {
+@@ -3662,6 +3668,133 @@ class Parser {
          return Success;
      }
  
@@ -231,7 +252,36 @@ index bc9906357..755ed0639 100644
      bool HasLod(uint32_t mask) {
          return (mask & static_cast<uint32_t>(spv::ImageOperandsMask::Lod)) != 0;
      }
-@@ -4864,6 +4996,7 @@ class Parser {
+@@ -4669,6 +4802,28 @@ class Parser {
+     /// @param inst the SPIR-V instruction for OpAccessChain
+     void EmitAccess(const spvtools::opt::Instruction& inst) {
+         Vector indices = Args(inst, 3);
++        if (auto elems = buffer_arrays_.Get(inst.GetSingleWordOperand(2))) {
++            // h9: an element of an array of buffers is a variable of its own.
++            auto* idx = indices.IsEmpty() ? nullptr : indices[0]->As<core::ir::Constant>();
++            if (!idx) {
++                h9_failure_ = "arrays of buffers indexed dynamically are not supported";
++                idx = b_.Constant(core::u32(0));
++            }
++            auto i = idx->Value()->ValueAs<uint32_t>();
++            auto* var = (*elems)[i < elems->Length() ? i : 0];
++            Vector<core::ir::Value*, 4> rest;
++            for (size_t k = 1; k < indices.Length(); k++) {
++                rest.Push(indices[k]);
++            }
++            if (rest.IsEmpty()) {
++                AddValue(inst.result_id(), var->Result());
++                return;
++            }
++            auto access_mode = var->Result()->Type()->As<core::type::Pointer>()->Access();
++            EmitOrAdd(b_.Access(Type(inst.type_id(), access_mode), var->Result(), std::move(rest)),
++                      inst.result_id());
++            return;
++        }
+         auto* base = Value(inst.GetSingleWordOperand(2));
+ 
+         if (indices.IsEmpty()) {
+@@ -4864,6 +5019,7 @@ class Parser {
          std::optional<uint32_t> binding;
          core::Access access_mode = core::Access::kUndefined;
          core::IOAttributes io_attributes;
@@ -239,7 +289,7 @@ index bc9906357..755ed0639 100644
          auto interpolation = [&]() -> core::Interpolation& {
              // Create the interpolation field with the default values on first call.
              if (!io_attributes.interpolation.has_value()) {
-@@ -4904,6 +5037,11 @@ class Parser {
+@@ -4904,6 +5060,11 @@ class Parser {
                  case spv::Decoration::Location:
                      io_attributes.location = deco->GetSingleWordOperand(2);
                      break;
@@ -251,7 +301,7 @@ index bc9906357..755ed0639 100644
                  case spv::Decoration::NoPerspective:
                      interpolation().type = core::InterpolationType::kLinear;
                      break;
-@@ -4931,6 +5069,10 @@ class Parser {
+@@ -4931,6 +5092,10 @@ class Parser {
              }
          }
  
@@ -262,3 +312,49 @@ index bc9906357..755ed0639 100644
          if (io_attributes.interpolation.has_value()) {
              // WGSL requires that '@interpolate(flat)' needs to be paired with '@location', however
              // SPIR-V requires all fragment shader integer Inputs are 'flat'. If the decorations do
+@@ -4965,6 +5130,34 @@ class Parser {
+             }
+         }
+ 
++        // h9: an array of buffers becomes a variable for each element, element i at binding
++        // binding + 4096 * i, which h9_tint maps to the bindings the driver gives.
++        if (auto* arr = element_ty->StoreType()->As<core::type::Array>();
++            arr && group && binding && arr->ElemType()->Is<core::type::Struct>() &&
++            (element_ty->AddressSpace() == core::AddressSpace::kUniform ||
++             element_ty->AddressSpace() == core::AddressSpace::kStorage)) {
++            auto count = arr->ConstantCount();
++            if (!count) {
++                return Failure("arrays of buffers of unknown length are not supported");
++            }
++            Vector<core::ir::Var*, 4> elems;
++            for (uint32_t i = 0; i < *count; i++) {
++                auto* ev = b_.Var(ty_.ptr(element_ty->AddressSpace(), arr->ElemType(),
++                                          element_ty->Access()));
++                auto attrs = io_attributes;
++                attrs.binding_point = {group.value(), binding.value() + 4096 * i};
++                used_bindings.GetOrAddZero(*attrs.binding_point) += 1;
++                ev->SetAttributes(std::move(attrs));
++                var_to_original_access_mode_.insert({ev, access_mode});
++                current_block_->Append(ev);
++                elems.Push(ev);
++            }
++            auto& grp = max_binding.GetOrAddZero(group.value());
++            grp = std::max(grp, binding.value());
++            buffer_arrays_.Add(inst.result_id(), std::move(elems));
++            return Success;
++        }
++
+         auto* var = b_.Var(element_ty);
+         if (inst.NumOperands() > 3) {
+             var->SetInitializer(Value(inst.GetSingleWordOperand(3)));
+@@ -5040,6 +5233,10 @@ class Parser {
+     Hashmap<uint32_t, uint32_t, 4> max_binding;
+     /// A map of binding point to the count of usages
+     Hashmap<BindingPoint, uint32_t, 4> used_bindings;
++    /// h9: the element variables of each array of buffers, by SPIR-V id
++    Hashmap<uint32_t, Vector<core::ir::Var*, 4>, 4> buffer_arrays_;
++    /// h9: why a module can't be translated, found where a Failure can't be returned
++    std::string h9_failure_;
+ 
+     /// The SPIR-V context containing the SPIR-V tools intermediate representation.
+     std::unique_ptr<spvtools::opt::IRContext> spirv_context_;

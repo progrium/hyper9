@@ -83,7 +83,12 @@ struct h9_shader_layout {
    uint32_t samplers[256], sampler_count;
    uint32_t storage_uniforms[128], storage_uniform_count;
    uint32_t flat_outputs;  /* the vertex shader's, from the fragment shader */
+   /* (set, binding, count, first WebGPU binding of elements past 0) */
+   uint32_t buffer_arrays[4 * 64], buffer_array_count;
 };
+
+void h9_vk_slot(const struct h9_shader_layout *sl, uint32_t group, uint32_t binding,
+                uint32_t *vk_binding, uint32_t *element);
 
 struct h9_physical_device {
    struct vk_physical_device vk;
@@ -252,6 +257,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(h9_descriptor_pool, base, VkDescriptorPool,
 struct h9_bgl_entry {
    uint32_t binding;          /* WebGPU binding */
    uint32_t vk_binding;       /* the Vulkan binding it reads */
+   uint32_t vk_element;       /* and the element of it, for arrays of buffers */
    bool sampler_half;         /* the sampler of a combined image sampler */
    bool dynamic;
    int32_t dynamic_index;

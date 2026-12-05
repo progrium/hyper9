@@ -96,7 +96,7 @@ void StorageUniforms(core::ir::Module& mod, const uint32_t* bps, uint32_t count)
         auto bp = *var->BindingPoint();
         bool want = false;
         for (uint32_t i = 0; i < count && !want; i++)
-            want = bps[2 * i] == bp.group && bps[2 * i + 1] == bp.binding;
+            want = bps[2 * i] == bp.group && bps[2 * i + 1] == bp.binding % 4096;
         if (!want) continue;
 
         Vector<core::ir::Value*, 8> todo;
@@ -347,6 +347,26 @@ const char* Format(inspector::ResourceBinding::TexelFormat f) {
 
 }  // namespace
 
+// The reader puts element i of an array of buffers at binding
+// binding + 4096 * i: move the elements past the first to the bindings
+// the driver gives them. Returns false if one has none.
+bool h9_remap_buffer_arrays(core::ir::Module& mod, const h9_tint_options* opts) {
+    for (auto* inst : *mod.root_block) {
+        auto* var = inst->As<core::ir::Var>();
+        if (!var || !var->BindingPoint() || var->BindingPoint()->binding < 4096) continue;
+        auto bp = *var->BindingPoint();
+        uint32_t i = bp.binding / 4096, b = bp.binding % 4096;
+        const uint32_t* a = nullptr;
+        for (uint32_t k = 0; k < opts->buffer_array_count && !a; k++) {
+            const uint32_t* t = opts->buffer_arrays + 4 * k;
+            if (t[0] == bp.group && t[1] == b && i < t[2]) a = t;
+        }
+        if (!a) return false;
+        var->SetBindingPoint(bp.group, a[3] + i - 1);
+    }
+    return true;
+}
+
 extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(const uint32_t* words, size_t word_count, const char* entry,
                                      h9_tint_stage stage, const h9_tint_options* opts,
                                      h9_tint_result* out) {
@@ -379,6 +399,10 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(cons
     if (opts->flat_outputs) FlatOutputs(ir.Get(), opts->flat_outputs);
     if (opts->storage_uniform_count)
         StorageUniforms(ir.Get(), opts->storage_uniforms, opts->storage_uniform_count);
+    if (!h9_remap_buffer_arrays(ir.Get(), opts)) {
+        out->error = Dup("an array of buffers the layout doesn't have");
+        return -1;
+    }
 
     wgsl::writer::Options wopts;
     wopts.allowed_features = wgsl::AllowedFeatures::Everything();

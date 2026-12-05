@@ -108,6 +108,11 @@ struct h9_tint_options {
    /* Vertex: locations to output flat, where the fragment shader reads
     * them flat, as WebGPU wants the two to agree and Vulkan doesn't. */
    uint32_t flat_outputs;
+   /* Arrays of buffers: (group, binding, count, first) for each, 4 * count
+    * words. Element 0 stays at its binding; element i > 0 is at binding
+    * first + i - 1, as WebGPU has no arrays of buffers. */
+   const uint32_t *buffer_arrays;
+   uint32_t buffer_array_count;
 };
 
 /* Translates SPIR-V words into WGSL for the entry point named `entry` at

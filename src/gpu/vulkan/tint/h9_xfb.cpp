@@ -228,6 +228,8 @@ std::vector<uint32_t> PointSizeOutput(const std::vector<uint32_t>& w) {
 // XfbBuffer, XfbStride, and (on outputs) Offset decorations, as ANGLE
 // emits them), Component 0, which says nothing, and integer vertex
 // outputs without Flat, which gain it.
+bool h9_remap_buffer_arrays(core::ir::Module& mod, const h9_tint_options* opts);  // h9_tint.cpp
+
 std::vector<uint32_t> h9_xfb_strip(const uint32_t* w, size_t n) {
     std::vector<uint32_t> out(w, w + (n < 5 ? n : 5));
     if (n < 5) return out;
@@ -495,6 +497,10 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_xfb_to_wgsl(
         return -1;
     }
     core::ir::Module& mod = ir.Get();
+    if (!h9_remap_buffer_arrays(mod, opts)) {
+        out->r.error = Dup("an array of buffers the layout doesn't have");
+        return -1;
+    }
     core::ir::Builder b(mod);
     auto& ty = mod.Types();
 

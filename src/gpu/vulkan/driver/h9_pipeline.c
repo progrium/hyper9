@@ -298,7 +298,7 @@ h9_descriptor_set_bind_group(struct h9_device *dev, struct h9_descriptor_set *se
       WGPUBindGroupEntry *e = &entries[n++];
       *e = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
       e->binding = ge->binding;
-      struct h9_descriptor *d = set ? h9_set_descriptor(set, ge->vk_binding, 0) : NULL;
+      struct h9_descriptor *d = set ? h9_set_descriptor(set, ge->vk_binding, ge->vk_element) : NULL;
       if (ge->sampler_half || (d && d->type == VK_DESCRIPTOR_TYPE_SAMPLER)) {
          if (d && d->sampler)
             e->sampler = d->sampler->sampler;
@@ -360,14 +360,31 @@ h9_shader_layout(struct h9_device *dev, struct vk_pipeline_layout *layout,
    uint32_t uniforms = 0;
    out->sampler_count = 0;
    out->storage_uniform_count = 0;
+   out->buffer_array_count = 0;
    for (uint32_t s = 0; s < layout->set_count; s++) {
       if (!layout->set_layouts[s])
          continue;
       struct h9_descriptor_set_layout *l = h9_descriptor_set_layout(layout->set_layouts[s]);
+      /* Elements past the first of arrays of buffers take the bindings
+       * after the set's own. */
+      uint32_t next = l->binding_count;
       for (uint32_t b = 0; b < l->binding_count; b++) {
          VkDescriptorType t = l->bindings[b].type;
          if (l->bindings[b].count == 0)
             continue;
+         bool buffer = t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                       t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                       t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                       t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+         if (buffer && l->bindings[b].count > 1 && out->buffer_array_count < 64 &&
+             next + l->bindings[b].count - 1 <= H9_TINT_SAMPLER_OFFSET) {
+            uint32_t *a = &out->buffer_arrays[4 * out->buffer_array_count++];
+            a[0] = s;
+            a[1] = b;
+            a[2] = l->bindings[b].count;
+            a[3] = next;
+            next += l->bindings[b].count - 1;
+         }
          if (t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && out->sampler_count < 128) {
             out->samplers[2 * out->sampler_count] = s;
             out->samplers[2 * out->sampler_count + 1] = b;
@@ -387,6 +404,25 @@ h9_shader_layout(struct h9_device *dev, struct vk_pipeline_layout *layout,
    }
 }
 
+void
+h9_vk_slot(const struct h9_shader_layout *sl, uint32_t group, uint32_t binding,
+           uint32_t *vk_binding, uint32_t *element)
+{
+   *element = 0;
+   if (binding >= H9_TINT_SAMPLER_OFFSET) {
+      *vk_binding = binding - H9_TINT_SAMPLER_OFFSET;
+      return;
+   }
+   *vk_binding = binding;
+   for (uint32_t i = 0; i < sl->buffer_array_count; i++) {
+      const uint32_t *a = &sl->buffer_arrays[4 * i];
+      if (a[0] == group && binding >= a[3] && binding < a[3] + a[2] - 1) {
+         *vk_binding = a[1];
+         *element = binding - a[3] + 1;
+      }
+   }
+}
+
 static struct h9_tint_options
 h9_tint_options(const struct h9_shader_layout *sl, uint32_t flags)
 {
@@ -397,6 +433,8 @@ h9_tint_options(const struct h9_shader_layout *sl, uint32_t flags)
       .storage_uniform_count = sl->storage_uniform_count,
       .flags = flags,
       .flat_outputs = sl->flat_outputs,
+      .buffer_arrays = sl->buffer_arrays,
+      .buffer_array_count = sl->buffer_array_count,
    };
 }
 
@@ -417,6 +455,18 @@ h9_compile(struct h9_device *dev, struct vk_pipeline_layout *layout,
    struct h9_tint_options opts = h9_tint_options(&sl, H9_TINT_FLIP_Y);
    if (h9_tint_spirv_to_wgsl(spv, words, st->pName, stage, &opts, res) != 0) {
       fprintf(stderr, "h9vk: shader translation failed: %s\n", res->error);
+      if (dev->instance->debug) {
+         /* Keep the SPIR-V to reproduce it with. */
+         static unsigned n;
+         char path[64];
+         snprintf(path, sizeof(path), "/tmp/h9vk-failed-%d-%u.spv", (int)getpid(), n++);
+         FILE *f = fopen(path, "wb");
+         if (f) {
+            fwrite(spv, 4, words, f);
+            fclose(f);
+            fprintf(stderr, "h9vk: its SPIR-V is in %s\n", path);
+         }
+      }
       *result = VK_ERROR_INVALID_SHADER_NV;
       return NULL;
    }
@@ -526,14 +576,14 @@ h9_pipeline_build_layout(struct h9_device *dev, struct h9_pipeline *p,
          struct h9_bgl_entry *ge = &grp->entries[grp->entry_count++];
          ge->binding = r->binding;
          ge->sampler_half = is_sampler_half;
-         ge->vk_binding = is_sampler_half ? r->binding - H9_TINT_SAMPLER_OFFSET : r->binding;
+         h9_vk_slot(&p->shader_layout, g, r->binding, &ge->vk_binding, &ge->vk_element);
          ge->dynamic_index = -1;
          ge->min_size = r->type == H9_TINT_UNIFORM_BUFFER ? align64(r->min_size, 16) : r->min_size;
          VkDescriptorType vtype = sl && ge->vk_binding < sl->binding_count ?
             sl->bindings[ge->vk_binding].type : VK_DESCRIPTOR_TYPE_MAX_ENUM;
          if (h9_is_dynamic(vtype)) {
             ge->dynamic = true;
-            ge->dynamic_index = sl->bindings[ge->vk_binding].dynamic_index;
+            ge->dynamic_index = sl->bindings[ge->vk_binding].dynamic_index + ge->vk_element;
             grp->dynamic_count++;
          }
 
@@ -728,6 +778,7 @@ h9_create_compute(struct h9_device *dev, const VkComputePipelineCreateInfo *ci,
    }
    struct h9_tint_result *resp = &res;
    WGPUShaderStage vis = WGPUShaderStage_Compute;
+   h9_shader_layout(dev, p->layout, &p->shader_layout);
    result = h9_pipeline_build_layout(dev, p, &resp, &vis, 1);
    if (result != VK_SUCCESS) {
       wgpuShaderModuleRelease(mod);
