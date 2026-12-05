@@ -253,9 +253,15 @@ revision on `clone`, and reads the server's frames on a thread of its own.
 Dawn's generators need Python 3 (`-Dpython`). It builds for amd64 and
 arm64, against glibc (2.28 and later) and musl, with libc++ linked in, into
 `zig-out/gpu-client/<arch>-<libc>/`, beside a copy named
-`libwebgpu_dawn.so` and three test programs: `clear` (a texture cleared
-and read back), `compute` (a compute shader's result read back), and
-`bigwrite` (an 8 MiB `writeTexture` read back). The integration cases run
+`libwebgpu_dawn.so` and four test programs: `clear` (a texture cleared
+and read back), `compute` (a compute shader's result read back),
+`bigwrite` (an 8 MiB `writeTexture` read back), and `share` (two
+connections handing a texture back and forth,
+[gpu-sharing](design/gpu-sharing.md)). `include/h9gpu_client.h` declares
+the library's own calls, for the device's other `ctl` commands. `share`
+needs a Vulkan driver that exports semaphores, which lavapipe doesn't, so
+its case uses SwiftShader (`H9_TEST_SHARE_ICD`, default
+`/opt/swiftshader-llvm-fast/vk_swiftshader_icd.json`) and skips without it. The integration cases run
 those from the Alpine root with `--gpu`, and skip unless h9 is built with
 `-Dgpu=dawn` and `zig build gpu-client` has run:
 

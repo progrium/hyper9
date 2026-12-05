@@ -63,6 +63,9 @@ typedef struct h9gpu_conn_config {
 	 * later proposals (gpu-screen's scanout events). May be NULL. */
 	void (*event)(void *ctx, const char *line);
 	void *ctx;
+	/* The same for every connection of one machine, and different for
+	 * another's: gpu-sharing's tokens are good only within a machine. */
+	const void *machine;
 } h9gpu_conn_config;
 
 /* A connection: a WireServer over the process's instance. NULL with err
@@ -80,6 +83,10 @@ int h9gpu_conn_handle(h9gpu_conn *c, const uint8_t *frame, size_t len, char *err
  * or H9GPU_EUNKNOWN for a command the backend doesn't know either. */
 #define H9GPU_EUNKNOWN (-2)
 int h9gpu_conn_ctl(h9gpu_conn *c, int argc, const char *const *argv, char *err, size_t nerr);
+/* The reply of the ctl command that just succeeded, such as
+ * gpu-sharing's export token, copied into buf (at most n bytes, not
+ * NUL-terminated); 0 for none. #G returns it on the next read of ctl. */
+size_t h9gpu_conn_reply(h9gpu_conn *c, char *buf, size_t n);
 /* Processes the instance's events and flushes return frames. Returns 1
  * while work is outstanding (a MapAsync, OnSubmittedWorkDone, or a
  * pipeline compile), so #G calls it again on a timer, or 0 when idle. */

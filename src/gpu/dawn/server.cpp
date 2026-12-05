@@ -316,6 +316,15 @@ WGPUFuture wAdapterRequestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor
         }
     }
 
+    // gpu-sharing's features, which only h9 uses: the guest can't ask for
+    // them, and doesn't see them.
+    std::vector<WGPUFeatureName> feats(d.requiredFeatures, d.requiredFeatures + d.requiredFeatureCount);
+    if (d.requiredFeatureCount == 0 || featureAllowed(d.requiredFeatures[0])) {
+        h9gpu_dawn_sharing_features(adapter, feats);
+        d.requiredFeatures = feats.data();
+        d.requiredFeatureCount = feats.size();
+    }
+
     // h9's toggles, and nothing the client chained.
     WGPUDawnTogglesDescriptor toggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
     toggles.enabledToggles = kDeviceEnabledToggles;
@@ -611,9 +620,18 @@ int h9gpu_conn_handle(h9gpu_conn* c, const uint8_t* frame, size_t len, char* err
 
 int h9gpu_conn_ctl(h9gpu_conn* c, int argc, const char* const* argv, char* err, size_t nerr) {
     Scope s(c);
-    int rc = h9gpu_dawn_scanout_ctl(c, argc, argv, err, nerr);
+    c->reply.clear();
+    int rc = h9gpu_dawn_sharing_ctl(c, argc, argv, err, nerr);
+    if (rc == H9GPU_EUNKNOWN) rc = h9gpu_dawn_scanout_ctl(c, argc, argv, err, nerr);
     c->drain();
     return rc;
+}
+
+size_t h9gpu_conn_reply(h9gpu_conn* c, char* buf, size_t n) {
+    size_t len = c->reply.size() < n ? c->reply.size() : n;
+    memcpy(buf, c->reply.data(), len);
+    c->reply.clear();
+    return len;
 }
 
 int h9gpu_conn_tick(h9gpu_conn* c) {
@@ -678,6 +696,8 @@ void h9gpu_conn_free(h9gpu_conn* c) {
     if (c == nullptr) return;
     {
         Scope s(c);
+        // Shared textures end their access while their devices live.
+        h9gpu_dawn_sharing_free(c);
         // Destroy the devices first, so their memory goes now even if
         // something inside Dawn still holds a reference.
         for (WGPUDevice d : std::vector<WGPUDevice>(c->devices.begin(), c->devices.end())) {
@@ -696,6 +716,14 @@ void h9gpu_conn_free(h9gpu_conn* c) {
 }
 
 }  // extern "C"
+
+// Replaced by sharing.cpp's where it's built.
+__attribute__((weak)) int h9gpu_dawn_sharing_ctl(h9gpu_conn*, int, const char* const*, char*, size_t) {
+    return H9GPU_EUNKNOWN;
+}
+__attribute__((weak)) void h9gpu_dawn_sharing_features(WGPUAdapter, std::vector<WGPUFeatureName>&) {}
+__attribute__((weak)) void h9gpu_dawn_sharing_released(h9gpu_conn*, void*) {}
+__attribute__((weak)) void h9gpu_dawn_sharing_free(h9gpu_conn*) {}
 
 // Replaced by scanout.cpp's, once gpu-screen's commands are built.
 __attribute__((weak)) int h9gpu_dawn_scanout_ctl(h9gpu_conn*, int, const char* const*, char*, size_t) {

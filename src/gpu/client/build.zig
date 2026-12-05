@@ -106,7 +106,7 @@ const absl_srcs = [_][]const u8{
     "absl/time/time.cc",
 };
 
-pub const tests = [_][]const u8{ "clear", "compute", "bigwrite" };
+pub const tests = [_][]const u8{ "clear", "compute", "bigwrite", "share" };
 
 pub const Target = struct { dir: []const u8, arch: std.Target.Cpu.Arch, abi: std.Target.Abi };
 pub const targets = [_]Target{
@@ -200,6 +200,7 @@ pub fn library(b: *std.Build, dawn: []const u8, g: Gen, t: Target, optimize: std
 pub fn program(b: *std.Build, dawn: []const u8, g: Gen, lib: *std.Build.Step.Compile, name: []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
     const m = b.createModule(.{ .target = lib.root_module.resolved_target, .optimize = optimize, .link_libc = true });
     includes(b, m, dawn, g);
+    m.addIncludePath(b.path("src/gpu/client"));
     m.addCSourceFile(.{ .file = b.path(b.fmt("src/gpu/client/test/{s}.c", .{name})), .flags = &.{ "-std=c11", "-Wall" } });
     m.linkLibrary(lib);
     const exe = b.addExecutable(.{ .name = name, .root_module = m });
@@ -216,6 +217,7 @@ pub fn addSteps(b: *std.Build) void {
         b.pathJoin(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, ".local/src/dawn" });
     const optimize: std.builtin.OptimizeMode = .ReleaseSmall;
     const g = generate(b, dawn);
+    step.dependOn(&b.addInstallFileWithDir(b.path("src/gpu/client/h9gpu_client.h"), .{ .custom = "gpu-client/include" }, "h9gpu_client.h").step);
     for (targets) |t| {
         const lib = library(b, dawn, g, t, optimize);
         const dest: std.Build.InstallDir = .{ .custom = b.fmt("gpu-client/{s}", .{t.dir}) };
