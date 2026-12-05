@@ -186,6 +186,10 @@ void input_pointer_motion(double x, double y, uint32_t ms) {
 		server.moving->y = (int)y - server.move_dy;
 		return;
 	}
+	if (server.resizing) {
+		resize_motion(x, y);
+		return;
+	}
 	double sx = 0, sy = 0;
 	struct surface *s = surface_at(x, y, &sx, &sy);
 	if (s && sx < 0) s = NULL;  // a title bar
@@ -217,7 +221,13 @@ void input_pointer_button(uint32_t button, bool pressed, uint32_t ms) {
 	uint32_t bit = button == BTN_LEFT ? 1 : button == BTN_MIDDLE ? 2 : 4;
 	if (pressed) server.buttons |= bit;
 	else server.buttons &= ~bit;
-	if (!pressed && !server.buttons) server.moving = NULL;
+	if (!pressed && !server.buttons) {
+		server.moving = NULL;
+		if (server.resizing) {
+			resize_end();
+			return;
+		}
+	}
 	if (pressed) {
 		double sx, sy;
 		struct surface *s = surface_at(server.cx, server.cy, &sx, &sy);

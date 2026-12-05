@@ -35,14 +35,22 @@ want alpinearm64web && parts+="alpine-arm64 "
 want workloads && parts+="alpine-amd64 "
 want gui && parts+="alpine-amd64 alpine-arm64 "
 
-# clone repo dir [rev]: a shallow clone at rev, or tracking the default
-# branch if rev is empty.
+# clone repos dir [rev]: a shallow clone at rev, or tracking the default
+# branch if rev is empty. With a rev, repos can be a space-separated list
+# of URLs, tried in order until one has it. A repository that's gone or
+# private fails instead of asking for credentials.
 clone() {
-	local repo=$1 dir="$H9_LOCAL/src/$2" rev=${3:-}
+	local repos=$1 dir="$H9_LOCAL/src/$2" rev=${3:-} repo=${1%% *}
+	export GIT_TERMINAL_PROMPT=0
 	if [ -n "$rev" ]; then
 		[ -d "$dir/.git" ] || git init -q "$dir"
 		if [ "$(git -C "$dir" rev-parse -q --verify HEAD || true)" != "$rev" ]; then
-			git -C "$dir" fetch -q --depth 1 "$repo" "$rev"
+			for repo in $repos; do
+				git -C "$dir" fetch -q --depth 1 "$repo" "$rev" && break
+				echo "fetch: $rev not fetched from $repo" >&2
+				repo=
+			done
+			[ -n "$repo" ] || { echo "fetch: src/$2: no source had $rev" >&2; exit 1; }
 			git -C "$dir" checkout -q --detach "$rev"
 		fi
 	elif [ -d "$dir/.git" ]; then
@@ -54,7 +62,7 @@ clone() {
 }
 
 if want src; then
-clone "$NINEFRONT_REPO" 9front "$NINEFRONT_REV"
+clone "$NINEFRONT_REPOS" 9front "$NINEFRONT_REV"
 fi
 
 if want image; then

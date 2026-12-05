@@ -106,6 +106,37 @@ void ToReadOnlyStorage(core::ir::Module& mod, core::ir::Value* root, core::Addre
     }
 }
 
+// Read-only storage buffers of compute shaders become read-write.
+// WebGPU forbids a buffer bound both ways in one dispatch, which Vulkan
+// allows, and ANGLE does in its conversions, which read one range of a
+// buffer and write another.
+void WritableStorage(core::ir::Module& mod) {
+    auto& ty = mod.Types();
+    for (auto* inst : *mod.root_block) {
+        auto* var = inst->As<core::ir::Var>();
+        if (!var) continue;
+        Vector<core::ir::Value*, 8> todo;
+        todo.Push(var->Result());
+        while (!todo.IsEmpty()) {
+            auto* v = todo.Pop();
+            auto* p = v->Type()->As<core::type::Pointer>();
+            if (!p || p->AddressSpace() != core::AddressSpace::kStorage ||
+                p->Access() != core::Access::kRead)
+                continue;
+            v->SetType(ty.ptr(core::AddressSpace::kStorage, p->StoreType(), core::Access::kReadWrite));
+            for (auto usage : v->UsagesUnsorted()) {
+                if (auto* call = usage->instruction->As<core::ir::UserCall>()) {
+                    todo.Push(call->Target()->Params()[usage->operand_index - 1]);
+                    continue;
+                }
+                if (usage->instruction->Is<core::ir::Let>() ||
+                    usage->instruction->Is<core::ir::Access>())
+                    todo.Push(usage->instruction->Result());
+            }
+        }
+    }
+}
+
 bool HasArray(const core::type::Type* t) {
     if (t->Is<core::type::Array>()) return true;
     if (auto* str = t->As<core::type::Struct>()) {
@@ -424,6 +455,7 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(cons
         return -1;
     }
     PackLocations(ir.Get());
+    if (stage == H9_TINT_STAGE_COMPUTE) WritableStorage(ir.Get());
     if (flags & H9_TINT_FLIP_Y) FlipY(ir.Get());
     if (opts->flat_outputs) FlatOutputs(ir.Get(), opts->flat_outputs);
     if (opts->storage_uniform_count)
@@ -526,7 +558,9 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(cons
             default: r.type = H9_TINT_OTHER; break;
         }
     }
-    out->wgsl = Dup(wgsl->wgsl);
+    // Vulkan leaves derivatives in non-uniform control flow undefined, where
+    // WGSL rejects the shader: SPIR-V from GLSL has them, in sampling.
+    out->wgsl = Dup("diagnostic(off, derivative_uniformity);\n" + wgsl->wgsl);
     return 0;
 }
 

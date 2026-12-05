@@ -7264,11 +7264,10 @@ test "a Linux WebGPU program's 8 MiB writeTexture crosses wire as one frame and 
 // two connections handing a texture back and forth. On Linux, Dawn's
 // Vulkan backend can only end access to shared memory with a driver that
 // exports semaphores, which lavapipe doesn't, so they run on SwiftShader:
-// H9_TEST_SHARE_ICD, default /opt/swiftshader-llvm-fast's. Sharing on
-// macOS (IOSurface) isn't written yet, so `export` fails there.
+// H9_TEST_SHARE_ICD, default /opt/swiftshader-llvm-fast's. On macOS they
+// run on Metal, with IOSurfaces and MTLSharedEvents.
 
 fn runShare(le: *const LinuxEnv) !void {
-    if (builtin.os.tag == .macos) return skip("sharing textures on macOS (IOSurface) isn't written yet (design/gpu-sharing.md)", .{});
     var environ = try std.testing.environ.createMap(gpa);
     defer environ.deinit();
     if (builtin.os.tag == .linux) {

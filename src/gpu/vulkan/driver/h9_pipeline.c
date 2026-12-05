@@ -106,6 +106,8 @@ h9_set_free(struct h9_device *dev, struct h9_descriptor_set *set)
    for (unsigned i = 0; i < H9_BG_CACHE; i++)
       if (set->cache[i].group)
          wgpuBindGroupRelease(set->cache[i].group);
+   if (set->wraps)
+      wgpuBufferRelease(set->wraps);
    list_del(&set->pool_link);
    vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
    vk_object_free(&dev->vk, NULL, set);
@@ -281,6 +283,34 @@ h9_UpdateDescriptorSetWithTemplate(VkDevice _device, VkDescriptorSet descriptorS
 
 /* ---- bind groups ---- */
 
+/* The set's samplers' wrap words (H9_TINT_WRAP_BINDING), written as the bind
+ * group is made, which is after the set's last update. */
+WGPUBuffer
+h9_set_wraps(struct h9_device *dev, struct h9_descriptor_set *set)
+{
+   if (!set->wraps) {
+      WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+      bd.size = H9_TINT_WRAP_SIZE;
+      bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+      set->wraps = wgpuDeviceCreateBuffer(dev->dev, &bd);
+   }
+   uint32_t words[H9_TINT_WRAP_SIZE / 4] = { 0 };
+   const struct h9_descriptor_set_layout *l = set->layout;
+   for (uint32_t b = 0; b < l->binding_count; b++) {
+      if (!l->bindings[b].count)
+         continue;
+      const struct h9_descriptor *d = &set->descriptors[l->bindings[b].first];
+      uint32_t slot = l->bindings[b].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ?
+                      b + H9_TINT_SAMPLER_OFFSET : b;
+      if ((l->bindings[b].type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+           l->bindings[b].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
+          d->sampler && slot < ARRAY_SIZE(words))
+         words[slot] = d->sampler->wrap;
+   }
+   wgpuQueueWriteBuffer(dev->q, set->wraps, 0, words, sizeof(words));
+   return set->wraps;
+}
+
 WGPUBindGroup
 h9_descriptor_set_bind_group(struct h9_device *dev, struct h9_descriptor_set *set,
                              struct h9_group *group, uint32_t push_size, WGPUBuffer push_buf)
@@ -298,10 +328,16 @@ h9_descriptor_set_bind_group(struct h9_device *dev, struct h9_descriptor_set *se
       WGPUBindGroupEntry *e = &entries[n++];
       *e = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
       e->binding = ge->binding;
+      if (ge->wraps) {
+         e->buffer = set ? h9_set_wraps(dev, set) : dev->dummy_buffer;
+         e->size = H9_TINT_WRAP_SIZE;
+         continue;
+      }
       struct h9_descriptor *d = set ? h9_set_descriptor(set, ge->vk_binding, ge->vk_element) : NULL;
       if (ge->sampler_half || (d && d->type == VK_DESCRIPTOR_TYPE_SAMPLER)) {
          if (d && d->sampler)
-            e->sampler = d->sampler->sampler;
+            e->sampler = ge->plain_sampler && d->sampler->plain ? d->sampler->plain
+                                                                : d->sampler->sampler;
       } else if (d && d->buffer) {
          e->buffer = d->buffer->buf;
          e->offset = d->offset;
@@ -579,13 +615,18 @@ h9_pipeline_build_layout(struct h9_device *dev, struct h9_pipeline *p,
          const struct h9_tint_resource *r = &merged[j].r;
          if (r->group != g || n >= ARRAY_SIZE(entries))
             continue;
-         bool is_sampler_half = r->binding >= H9_TINT_SAMPLER_OFFSET;
-         if ((pass == 0) == is_sampler_half)
+         bool wraps = r->binding == H9_TINT_WRAP_BINDING;
+         bool is_sampler_half = r->binding >= H9_TINT_SAMPLER_OFFSET && !wraps;
+         if ((pass == 0) == (is_sampler_half || wraps))
             continue;
          struct h9_bgl_entry *ge = &grp->entries[grp->entry_count++];
          ge->binding = r->binding;
          ge->sampler_half = is_sampler_half;
+         ge->wraps = wraps;
+         ge->plain_sampler = r->type == H9_TINT_SAMPLER;
          h9_vk_slot(&p->shader_layout, g, r->binding, &ge->vk_binding, &ge->vk_element);
+         if (wraps)
+            ge->vk_binding = UINT32_MAX;
          ge->dynamic_index = -1;
          ge->min_size = r->type == H9_TINT_UNIFORM_BUFFER ? align64(r->min_size, 16) : r->min_size;
          VkDescriptorType vtype = sl && ge->vk_binding < sl->binding_count ?
@@ -1055,7 +1096,9 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
                 a->offset + vk_format_get_blocksize(a->format) > stride)
                fits = false;
          }
-         p->vbufs[b] = (WGPUVertexBufferLayout){ .arrayStride = stride, .stepMode = step,
+         /* Strides that aren't multiples of 4 draw from a copy with the
+          * stride rounded up (h9_vertex_repack). */
+         p->vbufs[b] = (WGPUVertexBufferLayout){ .arrayStride = align(stride, 4), .stepMode = step,
                                                  .attributes = &p->attrs[nattr] };
          p->vslot_binding[b] = b;
          p->vslot_offset[b] = 0;
@@ -1078,7 +1121,7 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
                if (extra >= H9_MAX_VBUFS)
                   continue;
                slot = extra++;
-               p->vbufs[slot] = (WGPUVertexBufferLayout){ .arrayStride = stride, .stepMode = step,
+               p->vbufs[slot] = (WGPUVertexBufferLayout){ .arrayStride = align(stride, 4), .stepMode = step,
                                                           .attributes = &p->attrs[nattr] };
                p->vslot_binding[slot] = b;
                p->vslot_offset[slot] = a->offset;
@@ -1087,6 +1130,8 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
                p->vslot_offset[b] = a->offset;
             }
             first = false;
+            p->vslot_span[slot] = MAX2(p->vslot_span[slot],
+                                       attr.offset + vk_format_get_blocksize(a->format));
             p->attrs[nattr++] = attr;
             p->vbufs[slot].attributeCount++;
          }
@@ -1094,8 +1139,49 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
             p->vbufs[b].stepMode = WGPUVertexStepMode_Undefined;
       }
    }
-   p->vertex.bufferCount = p->vbuf_count;
-   p->vertex.buffers = p->vbufs;
+   p->vbuf_merge = p->vbuf_count;
+   uint32_t wmax = MIN2(pdev->limits.maxVertexBuffers, H9_MAX_VBUFS);
+   if (p->vbuf_count > wmax && wmax >= 3) {
+      p->vbuf_merge = wmax - 2;
+      memcpy(p->wbufs, p->vbufs, sizeof(p->vbufs[0]) * p->vbuf_merge);
+      uint32_t nm = 0;
+      for (uint32_t g = 0; g < 2; g++) {
+         struct h9_vmerge *m = &p->vmerge[g];
+         WGPUVertexStepMode step = g ? WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
+         WGPUVertexBufferLayout *w = &p->wbufs[p->vbuf_merge + g];
+         *w = (WGPUVertexBufferLayout){ .stepMode = WGPUVertexStepMode_Undefined,
+                                        .attributes = &p->mattrs[nm] };
+         uint32_t base = 0;
+         bool strided = false;
+         for (uint32_t s = p->vbuf_merge; s < p->vbuf_count; s++) {
+            const WGPUVertexBufferLayout *v = &p->vbufs[s];
+            if (!v->attributeCount || v->stepMode != step)
+               continue;
+            m->slot[m->n] = s;
+            m->base[m->n] = base;
+            m->width[m->n] = align(p->vslot_span[s], 4);
+            strided |= p->vbuf_strides[p->vslot_binding[s]] != 0;
+            for (uint32_t k = 0; k < v->attributeCount && nm < ARRAY_SIZE(p->mattrs); k++) {
+               p->mattrs[nm] = v->attributes[k];
+               p->mattrs[nm].offset += base;
+               nm++;
+               w->attributeCount++;
+            }
+            base += m->width[m->n];
+            m->n++;
+         }
+         /* Bindings that all repeat one element stay that way. */
+         m->stride = strided ? base : 0;
+         if (m->n)
+            w->stepMode = step;
+         w->arrayStride = m->stride;
+      }
+      p->vertex.bufferCount = p->vbuf_merge + 2;
+      p->vertex.buffers = p->wbufs;
+   } else {
+      p->vertex.bufferCount = p->vbuf_count;
+      p->vertex.buffers = p->vbufs;
+   }
    d->vertex = p->vertex;
 
    /* Primitive */

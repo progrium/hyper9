@@ -1951,6 +1951,8 @@ files are on `/dev`, with 9front's names and formats, so a script written for
 
 - `/dev/screen` is the screen as an uncompressed image(6) file, so `topng`,
   `page`, and `crop` read it. Each open takes a copy of one whole frame.
+  On the headless screen, with the presenter, it's the frame the presenter
+  last showed, so it holds a scanout client's frames too.
 - `/dev/mousein` takes mouse events, one per write, in `/dev/mouse`'s format:
   `A x y buttons msec` puts the pointer at x, y, `m x y buttons msec` moves it
   by x, y, and `a` scales x and y from 0 to 2³¹ across the screen. A msec of 0
@@ -2086,8 +2088,10 @@ On an arm64 host (a Mac, or arm64 Linux with KVM), use `gui-arm64` and
 `zig-out/h9wl/arm64-musl`, which run on the hypervisor.
 
 - Windows float, in the order they were opened; clicking one raises it,
-  and h9wl draws a title bar for programs that ask for one
-  (`xdg-decoration`), which drags the window.
+  and h9wl draws a title bar, which drags the window, for programs that
+  use `xdg-decoration` and don't ask to draw their own frame. Programs that
+  draw their own, such as Chromium, move and resize their windows from it,
+  and their menus flip, slide, or shrink to stay on the screen.
 - `--xwayland` starts Xwayland when an X11 program first connects to `:0`.
   Xwayland runs rootful and fullscreen, so X11 programs' windows are inside
   its root window, under whatever X11 window manager the guest runs.
@@ -2102,6 +2106,18 @@ On an arm64 host (a Mac, or arm64 Linux with KVM), use `gui-arm64` and
   `/usr/share/wayland-protocols/h9/h9-gpu-buffer-v1.xml` in the layer.
 - `--offscreen` renders without scanout, and `--dump FILE.ppm` writes each
   frame out, which is how h9wl runs on a host with Dawn for development.
+- On the headless screen, `/9/dev/screen` reads what h9wl shows, so a
+  script can save a screenshot with `cat /9/dev/screen >FILE`.
+
+Chromium runs as a Wayland client with `--ozone-platform=wayland
+--no-sandbox`, compositing on the CPU, with Alpine's `chromium` package
+in the root:
+
+```sh
+h9 --gfx --gpu --dir ROOT:#L --cwd zig-out/h9wl/amd64-musl \
+  /bin/sh -c 'export XDG_RUNTIME_DIR=/tmp/xdg HOME=/tmp/home; mkdir -p $XDG_RUNTIME_DIR $HOME;
+    /mnt/term/cwd/h9wl -- chromium-browser --no-sandbox --ozone-platform=wayland'
+```
 
 ### 18. Building software inside h9
 
@@ -3677,8 +3693,7 @@ server works too (chapter 16), and so does a Linux root, such as Alpine's
   [section 8](https://fqa.9front.org/fqa8.html) (using 9front: rc, rio, text
   editors, the internet).
 - [9front man pages](https://man.9front.org/), the same pages as `/sys/man`.
-- [9front source](http://git.9front.org/plan9front/9front/HEAD/info.html),
-  and its [GitHub mirror](https://github.com/9front/9front).
+- [9front source](https://git.9front.org/plan9front/9front/HEAD/info.html).
 
 **Papers.** These are in `/sys/doc` on a 9front system, which h9's root tree
 leaves out; the [9p.io copies](https://9p.io/sys/doc/) are the Bell Labs

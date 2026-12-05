@@ -360,14 +360,32 @@ compiles for the library; after moving the Dawn pin, regenerate it from
 `ninja -C .local/vulkan-driver/dawn -t commands h9_tint`. The driver
 builds from Mesa at the pin (`scripts/fetch.sh mesa`, or `-Dmesa-src`),
 with `mesa.patch` applied, by Meson with zig cc as its cross compiler
-(`src/gpu/vulkan/mesa-cross.sh` and `zigcc.sh`), headless and without
-libdrm, in `.local/vulkan-driver/cross/<arch>-<libc>` so rebuilds are
-incremental. It needs meson, ninja, pkg-config, glslang, and Python 3
-with Mako on the build machine:
+(`src/gpu/vulkan/mesa-cross.sh` and `zigcc.sh`), without libdrm, in
+`.local/vulkan-driver/cross/<arch>-<libc>` so rebuilds are incremental.
+The musl builds have Wayland WSI (`VK_KHR_wayland_surface`, presenting
+through `wl_shm`) when h9wl's Alpine roots are there (`scripts/fetch.sh
+gui`), built against their libwayland-client, and are headless
+otherwise, as the glibc builds are. It needs meson, ninja, pkg-config,
+glslang, and Python 3 with Mako on the build machine, and for Wayland a
+wayland-scanner of the roots' version (or a Linux build machine that can
+run the root's own):
 
 ```sh
-scripts/fetch.sh dawn mesa
+scripts/fetch.sh dawn mesa gui
 zig build vulkan-driver
+```
+
+To run it in a guest, put `libvulkan_h9.so`, `libh9_tint.so`, and
+`gpu-client`'s `libwebgpu_h9.so` in a root's `/usr/lib`, and the
+manifest in `/usr/share/vulkan/icd.d`, with Alpine's `vulkan-loader`;
+then run h9 with `--gpu`. vkcube (`vulkan-tools`) under h9wl, with
+`zig-out/h9wl/amd64-musl` copied to the root's `/opt/h9wl` and lavapipe on
+the host:
+
+```sh
+VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json zig-out/bin/h9 --engine sud --gfx=headless --gpu \
+  --dir root:#L /bin/sh -c 'export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; \
+  chmod 700 $XDG_RUNTIME_DIR; cd /opt/h9wl && ./h9wl -- vkcube --wsi wayland'
 ```
 
 ### Wayland

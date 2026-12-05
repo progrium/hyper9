@@ -4,8 +4,12 @@
 // reports what it gets: "key K STATE", "button B STATE", "enter X Y", and
 // "paste TEXT" (the selection when it gets keyboard focus), one per line.
 // "wlfill copy TEXT" sets the selection to TEXT instead of filling.
+// -csd asks xdg-decoration for a client-side frame and reports the mode it
+// gets, "deco client" or "deco server". -resize starts an interactive
+// resize from the bottom-right corner on a button press, and refills at
+// each size the compositor configures, reporting "size WxH".
 //
-//   wlfill [-s WxH] [-c RRGGBB] [-t SECONDS] [-copy TEXT]
+//   wlfill [-s WxH] [-c RRGGBB] [-t SECONDS] [-copy TEXT] [-csd] [-resize]
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -19,6 +23,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
+#include "../proto/xdg-decoration-unstable-v1-client-protocol.h"
 #include "../proto/xdg-shell-client-protocol.h"
 
 static struct wl_compositor *compositor;
@@ -27,6 +32,10 @@ static struct wl_seat *seat;
 static struct xdg_wm_base *wm;
 static struct wl_data_device_manager *ddm;
 static struct wl_data_device *ddev;
+static struct zxdg_decoration_manager_v1 *decomgr;
+static struct xdg_toplevel *toplevel;
+static bool csd, resize;
+static int cfg_w, cfg_h;  // the last toplevel configure's size
 static struct wl_surface *surface;
 static int W = 200, H = 150;
 static uint32_t color = 0x00c03080;
@@ -41,6 +50,7 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *if
 	else if (!strcmp(iface, wl_seat_interface.name)) seat = wl_registry_bind(r, name, &wl_seat_interface, 5);
 	else if (!strcmp(iface, xdg_wm_base_interface.name)) wm = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
 	else if (!strcmp(iface, wl_data_device_manager_interface.name)) ddm = wl_registry_bind(r, name, &wl_data_device_manager_interface, 3);
+	else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name)) decomgr = wl_registry_bind(r, name, &zxdg_decoration_manager_v1_interface, 1);
 }
 static void global_remove(void *d, struct wl_registry *r, uint32_t name) {}
 static const struct wl_registry_listener registry_l = {global, global_remove};
@@ -48,13 +58,26 @@ static const struct wl_registry_listener registry_l = {global, global_remove};
 static void ping(void *d, struct xdg_wm_base *w, uint32_t serial) { xdg_wm_base_pong(w, serial); }
 static const struct xdg_wm_base_listener wm_l = {ping};
 
+static struct wl_buffer *make_buffer(void);
+
 static void xs_configure(void *d, struct xdg_surface *xs, uint32_t serial) {
 	xdg_surface_ack_configure(xs, serial);
+	if (configured && resize && cfg_w > 0 && cfg_h > 0 && (cfg_w != W || cfg_h != H)) {
+		W = cfg_w;
+		H = cfg_h;
+		wl_surface_attach(surface, make_buffer(), 0, 0);
+		wl_surface_damage_buffer(surface, 0, 0, W, H);
+		wl_surface_commit(surface);
+		printf("size %dx%d\n", W, H);
+	}
 	configured = true;
 }
 static const struct xdg_surface_listener xs_l = {xs_configure};
 
-static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) {}
+static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) {
+	cfg_w = w;
+	cfg_h = h;
+}
 static void tl_close(void *d, struct xdg_toplevel *t) { exit(0); }
 static void tl_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) {}
 static void tl_caps(void *d, struct xdg_toplevel *t, struct wl_array *c) {}
@@ -91,6 +114,11 @@ static struct wl_buffer *make_buffer(void) {
 	return b;
 }
 
+static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) {
+	printf("deco %s\n", mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE ? "client" : "server");
+}
+static const struct zxdg_toplevel_decoration_v1_listener deco_l = {deco_configure};
+
 // ---- input ----
 
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
@@ -102,6 +130,7 @@ static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl
 static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st) {
 	printf("button %u %u\n", b, st);
 	fflush(stdout);
+	if (resize && st == WL_POINTER_BUTTON_STATE_PRESSED) xdg_toplevel_resize(toplevel, seat, s, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT);
 }
 static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {}
 static void p_frame(void *d, struct wl_pointer *p) {}
@@ -192,8 +221,10 @@ int main(int argc, char **argv) {
 		else if (!strcmp(argv[i], "-c") && i + 1 < argc) color = strtoul(argv[++i], NULL, 16);
 		else if (!strcmp(argv[i], "-t") && i + 1 < argc) secs = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-copy") && i + 1 < argc) copy = argv[++i];
+		else if (!strcmp(argv[i], "-csd")) csd = true;
+		else if (!strcmp(argv[i], "-resize")) resize = true;
 		else {
-			fprintf(stderr, "usage: wlfill [-s WxH] [-c RRGGBB] [-t SECONDS] [-copy TEXT]\n");
+			fprintf(stderr, "usage: wlfill [-s WxH] [-c RRGGBB] [-t SECONDS] [-copy TEXT] [-csd] [-resize]\n");
 			return 2;
 		}
 	}
@@ -223,8 +254,14 @@ int main(int argc, char **argv) {
 	struct xdg_surface *xs = xdg_wm_base_get_xdg_surface(wm, surface);
 	xdg_surface_add_listener(xs, &xs_l, NULL);
 	struct xdg_toplevel *tl = xdg_surface_get_toplevel(xs);
+	toplevel = tl;
 	xdg_toplevel_add_listener(tl, &tl_l, NULL);
 	xdg_toplevel_set_title(tl, "wlfill");
+	if (csd && decomgr) {
+		struct zxdg_toplevel_decoration_v1 *deco = zxdg_decoration_manager_v1_get_toplevel_decoration(decomgr, tl);
+		zxdg_toplevel_decoration_v1_add_listener(deco, &deco_l, NULL);
+		zxdg_toplevel_decoration_v1_set_mode(deco, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+	}
 	wl_surface_commit(surface);
 	while (!configured)
 		if (wl_display_dispatch(display) < 0) return 1;

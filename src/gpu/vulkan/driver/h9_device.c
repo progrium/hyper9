@@ -404,9 +404,10 @@ h9_get_properties(const struct h9_physical_device *pdev, struct vk_properties *p
       .maxDescriptorSetStorageImages = l->maxStorageTexturesPerShaderStage * 2,
       .maxDescriptorSetInputAttachments = 4,
       /* No more attributes than bindings: ANGLE gives each attribute a
-       * binding of its own, and asserts it can. */
-      .maxVertexInputAttributes = MIN2(l->maxVertexAttributes, MIN2(l->maxVertexBuffers, H9_MAX_VBUFS)),
-      .maxVertexInputBindings = MIN2(l->maxVertexBuffers, H9_MAX_VBUFS),
+       * binding of its own, and asserts it can. Bindings past WebGPU's
+       * vertex buffers draw from merged copies (h9_vertex_merge). */
+      .maxVertexInputAttributes = MIN2(l->maxVertexAttributes, H9_MAX_VBUFS),
+      .maxVertexInputBindings = MIN2(l->maxVertexAttributes, H9_MAX_VBUFS),
       .maxVertexInputAttributeOffset = 2047,
       .maxVertexInputBindingStride = l->maxVertexBufferArrayStride,
       .maxVertexOutputComponents = l->maxInterStageShaderVariables * 4,
@@ -570,6 +571,7 @@ h9_physical_device_try_create(struct h9_instance *instance)
    pdev->has_float32_filterable = wgpuAdapterHasFeature(adapter, WGPUFeatureName_Float32Filterable);
    pdev->has_timestamp = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery);
    pdev->has_clip_distances = wgpuAdapterHasFeature(adapter, WGPUFeatureName_ClipDistances);
+   pdev->has_swizzle = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TextureComponentSwizzle);
    pdev->has_indirect_first_instance = wgpuAdapterHasFeature(adapter, WGPUFeatureName_IndirectFirstInstance);
    pdev->has_depth32s8 = wgpuAdapterHasFeature(adapter, WGPUFeatureName_Depth32FloatStencil8);
    pdev->has_rg11b10_rt = wgpuAdapterHasFeature(adapter, WGPUFeatureName_RG11B10UfloatRenderable);
@@ -753,7 +755,7 @@ h9_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCrea
       WGPUFeatureName_IndirectFirstInstance, WGPUFeatureName_Depth32FloatStencil8,
       WGPUFeatureName_RG11B10UfloatRenderable, WGPUFeatureName_BGRA8UnormStorage,
       WGPUFeatureName_Float32Blendable, WGPUFeatureName_TextureFormatsTier1,
-      WGPUFeatureName_TextureFormatsTier2,
+      WGPUFeatureName_TextureFormatsTier2, WGPUFeatureName_TextureComponentSwizzle,
    };
    WGPUFeatureName have[ARRAY_SIZE(want)];
    uint32_t nhave = 0;
@@ -794,7 +796,7 @@ h9_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCrea
    WGPUBindGroupLayoutDescriptor ebgl = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
    dev->empty_bgl = wgpuDeviceCreateBindGroupLayout(dev->dev, &ebgl);
    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-   bd.size = 256;
+   bd.size = 4096; /* zeros: H9_TINT_WRAP_SIZE of them for sets without wraps */
    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage | WGPUBufferUsage_Vertex |
               WGPUBufferUsage_CopyDst;
    dev->dummy_buffer = wgpuDeviceCreateBuffer(dev->dev, &bd);
@@ -837,9 +839,18 @@ h9_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    _mesa_hash_table_destroy(dev->clear_pipelines, NULL);
    if (dev->blit_module)
       wgpuShaderModuleRelease(dev->blit_module);
+   for (unsigned i = 0; i < ARRAY_SIZE(dev->blit_kind_modules); i++)
+      if (dev->blit_kind_modules[i])
+         wgpuShaderModuleRelease(dev->blit_kind_modules[i]);
    wgpuBindGroupLayoutRelease(dev->empty_bgl);
+   if (dev->depth_read_pipeline) {
+      wgpuComputePipelineRelease(dev->depth_read_pipeline);
+      wgpuBindGroupLayoutRelease(dev->depth_read_bgl);
+   }
    if (dev->repack_pipeline) {
       wgpuComputePipelineRelease(dev->repack_pipeline);
+      if (dev->pack16_pipeline)
+         wgpuComputePipelineRelease(dev->pack16_pipeline);
       wgpuBindGroupLayoutRelease(dev->repack_bgl);
    }
    if (dev->query_copy_pipeline) {
@@ -1147,13 +1158,11 @@ h9_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    td.sampleCount = pCreateInfo->samples;
    switch (pCreateInfo->imageType) {
    case VK_IMAGE_TYPE_1D:
-      td.dimension = WGPUTextureDimension_1D;
-      td.size = (WGPUExtent3D){ pCreateInfo->extent.width, 1, 1 };
-      if (pCreateInfo->arrayLayers > 1 || pCreateInfo->mipLevels > 1) {
-         /* WebGPU's 1D textures have one level and layer: use 2D. */
-         td.dimension = WGPUTextureDimension_2D;
-         td.size.depthOrArrayLayers = pCreateInfo->arrayLayers;
-      }
+      /* WebGPU's 1D textures have one level and layer, no depth form, and no
+       * filtering on some backends: a 1D image is a 2D texture one texel high,
+       * and the shader translation samples its middle row. */
+      td.dimension = WGPUTextureDimension_2D;
+      td.size = (WGPUExtent3D){ pCreateInfo->extent.width, 1, pCreateInfo->arrayLayers };
       break;
    case VK_IMAGE_TYPE_3D:
       td.dimension = WGPUTextureDimension_3D;
@@ -1347,8 +1356,6 @@ h9_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
    vd.format = h9_view_format(view->vk.view_format, view->vk.aspects);
    vd.dimension = h9_view_dim(view->vk.view_type);
-   if (img->vk.image_type == VK_IMAGE_TYPE_1D && wgpuTextureGetDimension(img->tex) == WGPUTextureDimension_1D)
-      vd.dimension = WGPUTextureViewDimension_1D;
    vd.baseMipLevel = view->vk.base_mip_level;
    vd.mipLevelCount = view->vk.level_count;
    vd.baseArrayLayer = view->vk.base_array_layer;
@@ -1358,6 +1365,27 @@ h9_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
       vd.arrayLayerCount = 1;
    }
    vd.aspect = h9_aspect(view->vk.aspects, img->vk.format);
+   /* The view's component mapping, for sampling: attachments use rt_view,
+    * and storage views must have the identity mapping in Vulkan too. */
+   WGPUTextureComponentSwizzleDescriptor sw = WGPU_TEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_INIT;
+   struct h9_physical_device *pdev = container_of(dev->vk.physical, struct h9_physical_device, vk);
+   const VkComponentSwizzle *cs = &view->vk.swizzle.r;
+   bool identity = cs[0] == VK_COMPONENT_SWIZZLE_R && cs[1] == VK_COMPONENT_SWIZZLE_G &&
+                   cs[2] == VK_COMPONENT_SWIZZLE_B && cs[3] == VK_COMPONENT_SWIZZLE_A;
+   if (!identity && pdev->has_swizzle) {
+      WGPUComponentSwizzle *out = &sw.swizzle.r;
+      for (int i = 0; i < 4; i++) {
+         switch (cs[i]) {
+         case VK_COMPONENT_SWIZZLE_ZERO: out[i] = WGPUComponentSwizzle_Zero; break;
+         case VK_COMPONENT_SWIZZLE_ONE: out[i] = WGPUComponentSwizzle_One; break;
+         case VK_COMPONENT_SWIZZLE_R: out[i] = WGPUComponentSwizzle_R; break;
+         case VK_COMPONENT_SWIZZLE_G: out[i] = WGPUComponentSwizzle_G; break;
+         case VK_COMPONENT_SWIZZLE_B: out[i] = WGPUComponentSwizzle_B; break;
+         default: out[i] = WGPUComponentSwizzle_A; break;
+         }
+      }
+      vd.nextInChain = &sw.chain;
+   }
    view->view = wgpuTextureCreateView(img->tex, &vd);
    if (vd.dimension == WGPUTextureViewDimension_Cube ||
        vd.dimension == WGPUTextureViewDimension_CubeArray) {
@@ -1368,6 +1396,7 @@ h9_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
 
    if (img->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
       WGPUTextureViewDescriptor rd = vd;
+      rd.nextInChain = NULL;
       rd.dimension = img->vk.image_type == VK_IMAGE_TYPE_3D ? WGPUTextureViewDimension_3D
                                                              : WGPUTextureViewDimension_2D;
       rd.mipLevelCount = 1;
@@ -1435,6 +1464,20 @@ h9_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo,
        sd.minFilter == WGPUFilterMode_Linear && sd.mipmapFilter == WGPUMipmapFilterMode_Linear)
       sd.maxAnisotropy = (uint16_t)CLAMP(pCreateInfo->maxAnisotropy, 1.0f, 16.0f);
    s->sampler = wgpuDeviceCreateSampler(dev->dev, &sd);
+   uint32_t border = 0;
+   switch (pCreateInfo->borderColor) {
+   case VK_BORDER_COLOR_INT_OPAQUE_BLACK:
+   case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK: border = 1; break;
+   case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
+   case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE: border = 2; break;
+   default: break;
+   }
+   s->wrap = ((pCreateInfo->addressModeU ^ 2) & 7) | ((pCreateInfo->addressModeV ^ 2) & 7) << 3 |
+             ((pCreateInfo->addressModeW ^ 2) & 7) << 6 | border << 9;
+   if (pCreateInfo->compareEnable) {
+      sd.compare = WGPUCompareFunction_Undefined;
+      s->plain = wgpuDeviceCreateSampler(dev->dev, &sd);
+   }
    *pSampler = h9_sampler_to_handle(s);
    return VK_SUCCESS;
 }
@@ -1447,6 +1490,8 @@ h9_DestroySampler(VkDevice _device, VkSampler _sampler, const VkAllocationCallba
    if (!s)
       return;
    wgpuSamplerRelease(s->sampler);
+   if (s->plain)
+      wgpuSamplerRelease(s->plain);
    vk_sampler_destroy(&dev->vk, pAllocator, &s->vk);
 }
 
