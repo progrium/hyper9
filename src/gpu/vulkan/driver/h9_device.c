@@ -481,11 +481,19 @@ h9_get_properties(const struct h9_physical_device *pdev, struct vk_properties *p
    memcpy(p->driverUUID, "h9-driver-000001", VK_UUID_SIZE);
 }
 
-static VkResult
-h9_physical_device_try_create(struct h9_instance *instance)
+/* On a plain Linux host, native Dawn's Vulkan backend goes through the same
+ * Vulkan loader, and so finds this driver too. While this driver is asking
+ * Dawn for an adapter, it reports no devices, so Dawn uses the others. */
+static _Thread_local bool h9_enumerating;
+
+/* A WebGPU adapter makes one device, so the physical device's adapter
+ * answers queries, and each vkCreateDevice requests one of its own. */
+static WGPUAdapter
+h9_request_adapter(struct h9_instance *instance)
 {
    WGPUAdapter adapter = NULL;
-   bool done = false;
+   bool done = false, was = h9_enumerating;
+   h9_enumerating = true;
    WGPURequestAdapterOptions opts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
    const char *pref = getenv("H9VK_ADAPTER");
    if (pref && !strcmp(pref, "low"))
@@ -499,6 +507,14 @@ h9_physical_device_try_create(struct h9_instance *instance)
                                         .callback = h9_adapter_cb,
                                         .userdata1 = &adapter, .userdata2 = &done });
    h9_wait(instance, &done);
+   h9_enumerating = was;
+   return adapter;
+}
+
+static VkResult
+h9_physical_device_try_create(struct h9_instance *instance)
+{
+   WGPUAdapter adapter = h9_request_adapter(instance);
    if (!adapter)
       return VK_SUCCESS; /* no device: enumerate nothing */
 
@@ -586,21 +602,13 @@ h9_physical_device_try_create(struct h9_instance *instance)
    return VK_SUCCESS;
 }
 
-/* On a plain Linux host, native Dawn's Vulkan backend goes through the same
- * Vulkan loader, and so finds this driver too. While this driver is asking
- * Dawn for an adapter, it reports no devices, so Dawn uses the others. */
-static _Thread_local bool h9_enumerating;
-
 static VkResult
 h9_enumerate_physical_devices(struct vk_instance *vk_instance)
 {
    struct h9_instance *instance = container_of(vk_instance, struct h9_instance, vk);
    if (h9_enumerating)
       return VK_SUCCESS;
-   h9_enumerating = true;
-   VkResult r = h9_physical_device_try_create(instance);
-   h9_enumerating = false;
-   return r;
+   return h9_physical_device_try_create(instance);
 }
 
 static void
@@ -711,6 +719,7 @@ h9_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCrea
    dev->vk.command_buffer_ops = &h9_cmd_buffer_ops;
    simple_mtx_init(&dev->mutex, mtx_plain);
    list_inithead(&dev->host_buffers);
+   list_inithead(&dev->host_images);
 
    WGPUFeatureName want[] = {
       WGPUFeatureName_TextureCompressionBC, WGPUFeatureName_TextureCompressionETC2,
@@ -741,11 +750,15 @@ h9_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCrea
    ddesc.deviceLostCallbackInfo.userdata1 = dev;
 
    bool done = false;
-   wgpuAdapterRequestDevice(pdev->adapter, &ddesc,
-      (WGPURequestDeviceCallbackInfo){ .mode = WGPUCallbackMode_AllowProcessEvents,
-                                       .callback = h9_device_cb,
-                                       .userdata1 = &dev->dev, .userdata2 = &done });
-   h9_wait(instance, &done);
+   WGPUAdapter adapter = h9_request_adapter(instance);
+   if (adapter) {
+      wgpuAdapterRequestDevice(adapter, &ddesc,
+         (WGPURequestDeviceCallbackInfo){ .mode = WGPUCallbackMode_AllowProcessEvents,
+                                          .callback = h9_device_cb,
+                                          .userdata1 = &dev->dev, .userdata2 = &done });
+      h9_wait(instance, &done);
+      wgpuAdapterRelease(adapter);
+   }
    if (!dev->dev) {
       vk_device_finish(&dev->vk);
       vk_free(&dev->vk.alloc, dev);
@@ -761,6 +774,7 @@ h9_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCrea
               WGPUBufferUsage_CopyDst;
    dev->dummy_buffer = wgpuDeviceCreateBuffer(dev->dev, &bd);
    dev->blit_pipelines = _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
+   dev->clear_pipelines = _mesa_hash_table_create(NULL, _mesa_hash_string, _mesa_key_string_equal);
 
    const VkDeviceQueueCreateInfo dummy = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -791,9 +805,18 @@ h9_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hash_table_foreach(dev->blit_pipelines, e)
       wgpuRenderPipelineRelease(e->data);
    _mesa_hash_table_destroy(dev->blit_pipelines, NULL);
+   hash_table_foreach(dev->clear_pipelines, e) {
+      wgpuRenderPipelineRelease(e->data);
+      free((void *)e->key);
+   }
+   _mesa_hash_table_destroy(dev->clear_pipelines, NULL);
    if (dev->blit_module)
       wgpuShaderModuleRelease(dev->blit_module);
    wgpuBindGroupLayoutRelease(dev->empty_bgl);
+   if (dev->query_copy_pipeline) {
+      wgpuComputePipelineRelease(dev->query_copy_pipeline);
+      wgpuBindGroupLayoutRelease(dev->query_copy_bgl);
+   }
    if (dev->rewrite_pipeline) {
       wgpuComputePipelineRelease(dev->rewrite_pipeline);
       wgpuBindGroupLayoutRelease(dev->rewrite_bgl);
@@ -925,8 +948,9 @@ h9_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pCreateInfo,
       bd.usage |= WGPUBufferUsage_Storage;
    if (u & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)
       bd.usage |= WGPUBufferUsage_Indirect;
+   /* Storage too, for vkCmdCopyQueryPoolResults's shader to write. */
    if (u & VK_BUFFER_USAGE_TRANSFER_DST_BIT)
-      bd.usage |= WGPUBufferUsage_QueryResolve;
+      bd.usage |= WGPUBufferUsage_QueryResolve | WGPUBufferUsage_Storage;
    buf->buf = wgpuDeviceCreateBuffer(dev->dev, &bd);
    *pBuffer = h9_buffer_to_handle(buf);
    return VK_SUCCESS;
@@ -1140,6 +1164,11 @@ h9_DestroyImage(VkDevice _device, VkImage _image, const VkAllocationCallbacks *p
    VK_FROM_HANDLE(h9_image, img, _image);
    if (!img)
       return;
+   if (img->on_host_list) {
+      simple_mtx_lock(&dev->mutex);
+      list_del(&img->host_link);
+      simple_mtx_unlock(&dev->mutex);
+   }
    wgpuTextureDestroy(img->tex);
    wgpuTextureRelease(img->tex);
    vk_image_destroy(&dev->vk, pAllocator, &img->vk);
@@ -1165,8 +1194,8 @@ h9_image_reqs(const VkImageCreateInfo *ci, VkMemoryRequirements2 *reqs)
    reqs->memoryRequirements = (VkMemoryRequirements){
       .size = f ? h9_image_size(ci, f) : 256,
       .alignment = 256,
-      /* Images live on the GPU; a host-visible bind is accepted for
-       * programs that insist, but its guest copy isn't the image. */
+      /* Images live on the GPU; linear ones may also be bound to
+       * host-visible memory, which mirrors them (struct h9_image). */
       .memoryTypeBits = ci->tiling == VK_IMAGE_TILING_LINEAR ? 0x3 : 0x1,
    };
    VkMemoryDedicatedRequirements *ded = vk_find_struct(reqs->pNext, MEMORY_DEDICATED_REQUIREMENTS);
@@ -1213,7 +1242,21 @@ h9_GetDeviceImageSparseMemoryRequirements(VkDevice device, const VkDeviceImageMe
 VKAPI_ATTR VkResult VKAPI_CALL
 h9_BindImageMemory2(VkDevice _device, uint32_t count, const VkBindImageMemoryInfo *infos)
 {
+   VK_FROM_HANDLE(h9_device, dev, _device);
    for (uint32_t i = 0; i < count; i++) {
+      VK_FROM_HANDLE(h9_image, img, infos[i].image);
+      VK_FROM_HANDLE(h9_device_memory, mem, infos[i].memory);
+      if (img && mem && mem->map && img->vk.tiling == VK_IMAGE_TILING_LINEAR &&
+          !vk_format_is_depth_or_stencil(img->vk.format)) {
+         img->mem = mem;
+         img->offset = infos[i].memoryOffset;
+         simple_mtx_lock(&dev->mutex);
+         if (!img->on_host_list)
+            list_addtail(&img->host_link, &dev->host_images);
+         img->on_host_list = true;
+         simple_mtx_unlock(&dev->mutex);
+         mem->dirty = true;
+      }
       const VkBindMemoryStatusKHR *status = vk_find_struct_const(infos[i].pNext, BIND_MEMORY_STATUS_KHR);
       if (status && status->pResult)
          *status->pResult = VK_SUCCESS;
@@ -1230,7 +1273,7 @@ h9_GetImageSubresourceLayout2KHR(VkDevice _device, VkImage _image,
    uint32_t w = img->vk.extent.width, h = img->vk.extent.height;
    uint64_t row = align64(DIV_ROUND_UP(w, img->block_w) * img->bpp, 256);
    pLayout->subresourceLayout = (VkSubresourceLayout){
-      .offset = 0, .size = row * DIV_ROUND_UP(h, img->block_h),
+      .offset = row * DIV_ROUND_UP(h, img->block_h) * pSubresource->imageSubresource.arrayLayer, .size = row * DIV_ROUND_UP(h, img->block_h),
       .rowPitch = row, .arrayPitch = row * h, .depthPitch = row * h,
    };
 }

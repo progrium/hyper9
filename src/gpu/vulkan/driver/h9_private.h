@@ -114,8 +114,11 @@ struct h9_device {
    /* Built-in shaders for clears and blits. */
    WGPUShaderModule blit_module;
    struct hash_table *blit_pipelines;
+   struct hash_table *clear_pipelines;  /* key string -> WGPURenderPipeline */
    /* h9_rewrite_indices's, made at first use. */
-   WGPUComputePipeline rewrite_pipeline;
+   struct list_head host_images;  /* struct h9_image, host_link */
+   WGPUComputePipeline rewrite_pipeline, query_copy_pipeline;
+   WGPUBindGroupLayout query_copy_bgl;
    WGPUBindGroupLayout rewrite_bgl;
    bool lost;
 };
@@ -155,6 +158,13 @@ struct h9_image {
    WGPUTextureFormat wformat;
    uint32_t bpp;   /* bytes per texel block */
    uint32_t block_w, block_h;
+   /* A linear image bound to host-visible memory is mirrored there, as
+    * GetImageSubresourceLayout lays it out: uploaded before each submit
+    * and read back after (h9_upload_host_memory, h9_readback_images). */
+   struct h9_device_memory *mem;
+   uint64_t offset;
+   struct list_head host_link;
+   bool on_host_list;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
 
@@ -290,6 +300,8 @@ struct h9_pipeline {
    /* Draws whose indices h9_rewrite_indices rewrites, for triangle fans
     * and the last vertex provoking: H9_REWRITE_*, or 0. */
    uint32_t rewrite;
+   /* VK_CULL_MODE_FRONT_AND_BACK on triangles: draws nothing. */
+   bool cull_all;
    bool primitive_restart;
    uint64_t dynamic;  /* bits of VkDynamicState that WebGPU bakes in */
    VkViewport viewport;
@@ -306,9 +318,10 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(h9_pipeline, base, VkPipeline, VK_OBJECT_TYPE_PIP
 
 struct h9_query_pool {
    struct vk_query_pool vk;
-   WGPUQuerySet set;
-   WGPUBuffer resolve;
+   WGPUQuerySet set;      /* occlusion pools */
+   WGPUBuffer resolve;    /* QueryResolve | CopySrc, 8 bytes a query */
    uint64_t *results;
+   bool *avail;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_query_pool, vk.base, VkQueryPool, VK_OBJECT_TYPE_QUERY_POOL)
 
