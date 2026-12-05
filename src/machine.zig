@@ -48,6 +48,7 @@ const child = @import("child.zig");
 const build_options = @import("build_options");
 // src/kern/dev/gpu.zig
 extern fn h9_gpu_init(low_power: c_int, err: [*]u8, nerr: usize) c_int;
+extern fn h9_gpu_quiesce(ms: c_int) void;
 
 pub const Status = union(enum) {
     /// The `exits` string; empty means success.
@@ -1010,6 +1011,10 @@ pub const Machine = struct {
         // A stuck process still uses the engine and the plan, so they're
         // leaked rather than freed under it.
         if (m.stuck) return;
+        // The GPU device's connections are freed on their kprocs once the
+        // guest closes them; the outermost machine waits for that, so the
+        // process doesn't exit under a Vulkan device's teardown.
+        if (gpu_built and !web.enabled and m.parent == null and m.plan.gpu != null) h9_gpu_quiesce(5000);
         if (m.gfx_claim) |cl| if (m.host.window) |w| w.release(cl) else gfx.release(cl);
         if (m.owns_dirs) handles.closeDirs(m.host);
         vclock.forget(m.engine);
