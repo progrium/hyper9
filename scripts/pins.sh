@@ -150,3 +150,9 @@ BINARYEN_VERSION=132.0.0
 # the project's shared folder).
 DAWN_REPO=https://dawn.googlesource.com/dawn
 DAWN_REV=a8085ae401b810dd83014e3170a0523382193c82
+
+# Mesa, for the guest Vulkan driver (design/vulkan-driver.md): its Vulkan
+# runtime and WSI, with src/gpu/vulkan/mesa.patch, built by
+# scripts/vulkan-driver.sh. The mesa-26.3.1 tag.
+MESA_REPO=https://gitlab.freedesktop.org/mesa/mesa.git
+MESA_REV=fec8830e9c94b1d67f3d8469467d5529fb2978cd
