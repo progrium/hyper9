@@ -570,6 +570,7 @@ h9_physical_device_try_create(struct h9_instance *instance)
    pdev->has_float32_filterable = wgpuAdapterHasFeature(adapter, WGPUFeatureName_Float32Filterable);
    pdev->has_timestamp = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery);
    pdev->has_clip_distances = wgpuAdapterHasFeature(adapter, WGPUFeatureName_ClipDistances);
+   pdev->has_swizzle = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TextureComponentSwizzle);
    pdev->has_indirect_first_instance = wgpuAdapterHasFeature(adapter, WGPUFeatureName_IndirectFirstInstance);
    pdev->has_depth32s8 = wgpuAdapterHasFeature(adapter, WGPUFeatureName_Depth32FloatStencil8);
    pdev->has_rg11b10_rt = wgpuAdapterHasFeature(adapter, WGPUFeatureName_RG11B10UfloatRenderable);
@@ -753,7 +754,7 @@ h9_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCrea
       WGPUFeatureName_IndirectFirstInstance, WGPUFeatureName_Depth32FloatStencil8,
       WGPUFeatureName_RG11B10UfloatRenderable, WGPUFeatureName_BGRA8UnormStorage,
       WGPUFeatureName_Float32Blendable, WGPUFeatureName_TextureFormatsTier1,
-      WGPUFeatureName_TextureFormatsTier2,
+      WGPUFeatureName_TextureFormatsTier2, WGPUFeatureName_TextureComponentSwizzle,
    };
    WGPUFeatureName have[ARRAY_SIZE(want)];
    uint32_t nhave = 0;
@@ -840,6 +841,8 @@ h9_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    wgpuBindGroupLayoutRelease(dev->empty_bgl);
    if (dev->repack_pipeline) {
       wgpuComputePipelineRelease(dev->repack_pipeline);
+      if (dev->pack16_pipeline)
+         wgpuComputePipelineRelease(dev->pack16_pipeline);
       wgpuBindGroupLayoutRelease(dev->repack_bgl);
    }
    if (dev->query_copy_pipeline) {
@@ -1354,6 +1357,27 @@ h9_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
       vd.arrayLayerCount = 1;
    }
    vd.aspect = h9_aspect(view->vk.aspects, img->vk.format);
+   /* The view's component mapping, for sampling: attachments use rt_view,
+    * and storage views must have the identity mapping in Vulkan too. */
+   WGPUTextureComponentSwizzleDescriptor sw = WGPU_TEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_INIT;
+   struct h9_physical_device *pdev = container_of(dev->vk.physical, struct h9_physical_device, vk);
+   const VkComponentSwizzle *cs = &view->vk.swizzle.r;
+   bool identity = cs[0] == VK_COMPONENT_SWIZZLE_R && cs[1] == VK_COMPONENT_SWIZZLE_G &&
+                   cs[2] == VK_COMPONENT_SWIZZLE_B && cs[3] == VK_COMPONENT_SWIZZLE_A;
+   if (!identity && pdev->has_swizzle) {
+      WGPUComponentSwizzle *out = &sw.swizzle.r;
+      for (int i = 0; i < 4; i++) {
+         switch (cs[i]) {
+         case VK_COMPONENT_SWIZZLE_ZERO: out[i] = WGPUComponentSwizzle_Zero; break;
+         case VK_COMPONENT_SWIZZLE_ONE: out[i] = WGPUComponentSwizzle_One; break;
+         case VK_COMPONENT_SWIZZLE_R: out[i] = WGPUComponentSwizzle_R; break;
+         case VK_COMPONENT_SWIZZLE_G: out[i] = WGPUComponentSwizzle_G; break;
+         case VK_COMPONENT_SWIZZLE_B: out[i] = WGPUComponentSwizzle_B; break;
+         default: out[i] = WGPUComponentSwizzle_A; break;
+         }
+      }
+      vd.nextInChain = &sw.chain;
+   }
    view->view = wgpuTextureCreateView(img->tex, &vd);
    if (vd.dimension == WGPUTextureViewDimension_Cube ||
        vd.dimension == WGPUTextureViewDimension_CubeArray) {
@@ -1364,6 +1388,7 @@ h9_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
 
    if (img->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
       WGPUTextureViewDescriptor rd = vd;
+      rd.nextInChain = NULL;
       rd.dimension = img->vk.image_type == VK_IMAGE_TYPE_3D ? WGPUTextureViewDimension_3D
                                                              : WGPUTextureViewDimension_2D;
       rd.mipLevelCount = 1;

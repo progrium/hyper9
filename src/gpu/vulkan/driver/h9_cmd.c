@@ -213,6 +213,9 @@ struct h9_exec {
 
    /* The open render pass, to restart it for clears. */
    VkRenderingInfo *rendering;
+   /* The layer of the attachments a restarted pass renders to: WebGPU
+    * renders to one, so clears of other layers restart the pass there. */
+   uint32_t pass_layer;
    uint32_t rt_width, rt_height;
 
    struct h9_pipeline *pipeline[2];
@@ -300,10 +303,58 @@ h9_attachment_view(VkImageView v)
    return view->rt_view ? view->rt_view : view->view;
 }
 
+/* Whether a pass over several layers clears an attachment, of images that
+ * aren't 3D (whose layers are depth slices). */
+static bool
+h9_layered_clears(const VkRenderingInfo *ri)
+{
+   if (ri->layerCount <= 1 || ri->layerCount == VK_REMAINING_ARRAY_LAYERS)
+      return false;
+   bool clears = false;
+   const VkRenderingAttachmentInfo *all[H9_MAX_RTS + 2];
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < MIN2(ri->colorAttachmentCount, H9_MAX_RTS); i++)
+      all[n++] = &ri->pColorAttachments[i];
+   all[n++] = ri->pDepthAttachment;
+   all[n++] = ri->pStencilAttachment;
+   for (uint32_t i = 0; i < n; i++) {
+      if (!all[i] || !all[i]->imageView)
+         continue;
+      VK_FROM_HANDLE(h9_image_view, iv, all[i]->imageView);
+      if (iv->vk.image->image_type == VK_IMAGE_TYPE_3D || iv->vk.layer_count < ri->layerCount)
+         return false;
+      if (all[i]->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         clears = true;
+   }
+   return clears;
+}
+
+/* A render view of one layer of an attachment's view, past its first. */
+static WGPUTextureView
+h9_layer_view(VkImageView v, uint32_t layer)
+{
+   VK_FROM_HANDLE(h9_image_view, iv, v);
+   if (!iv)
+      return NULL;
+   struct h9_image *img = container_of(iv->vk.image, struct h9_image, vk);
+   WGPUTextureViewDescriptor rd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+   rd.format = vk_format_is_depth_or_stencil(img->vk.format) ? img->wformat
+                                                             : h9_texture_format(iv->vk.view_format);
+   rd.dimension = WGPUTextureViewDimension_2D;
+   rd.baseMipLevel = iv->vk.base_mip_level;
+   rd.mipLevelCount = 1;
+   rd.baseArrayLayer = iv->vk.base_array_layer + layer;
+   rd.arrayLayerCount = 1;
+   rd.aspect = WGPUTextureAspect_All;
+   return wgpuTextureCreateView(img->tex, &rd);
+}
+
 static void
 h9_begin_pass(struct h9_exec *x, const VkRenderingInfo *ri, uint32_t clear_mask,
               const VkClearAttachment *clears, uint32_t nclears)
 {
+   WGPUTextureView layer_views[2 * H9_MAX_RTS + 1];
+   uint32_t nlayer_views = 0;
    WGPURenderPassColorAttachment colors[H9_MAX_RTS];
    WGPURenderPassDepthStencilAttachment ds = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
    WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
@@ -318,11 +369,15 @@ h9_begin_pass(struct h9_exec *x, const VkRenderingInfo *ri, uint32_t clear_mask,
       colors[i].view = h9_attachment_view(a->imageView);
       if (!colors[i].view)
          continue;
+      if (x->pass_layer)
+         colors[i].view = layer_views[nlayer_views++] = h9_layer_view(a->imageView, x->pass_layer);
       VK_FROM_HANDLE(h9_image_view, iv, a->imageView);
       x->rt_width = iv->vk.extent.width;
       x->rt_height = iv->vk.extent.height;
       if (a->resolveMode != VK_RESOLVE_MODE_NONE && a->resolveImageView)
-         colors[i].resolveTarget = h9_attachment_view(a->resolveImageView);
+         colors[i].resolveTarget = x->pass_layer ?
+            (layer_views[nlayer_views++] = h9_layer_view(a->resolveImageView, x->pass_layer)) :
+            h9_attachment_view(a->resolveImageView);
       VkAttachmentLoadOp load = restart ? VK_ATTACHMENT_LOAD_OP_LOAD : a->loadOp;
       VkClearColorValue cv = a->clearValue.color;
       if (restart) {
@@ -355,6 +410,8 @@ h9_begin_pass(struct h9_exec *x, const VkRenderingInfo *ri, uint32_t clear_mask,
    if (da || sa) {
       VK_FROM_HANDLE(h9_image_view, iv, (da ? da : sa)->imageView);
       ds.view = h9_attachment_view(iv ? h9_image_view_to_handle(iv) : VK_NULL_HANDLE);
+      if (x->pass_layer && ds.view)
+         ds.view = layer_views[nlayer_views++] = h9_layer_view((da ? da : sa)->imageView, x->pass_layer);
       x->rt_width = iv->vk.extent.width;
       x->rt_height = iv->vk.extent.height;
       VkFormat f = iv->vk.image->format;
@@ -389,6 +446,8 @@ h9_begin_pass(struct h9_exec *x, const VkRenderingInfo *ri, uint32_t clear_mask,
    }
    rd.occlusionQuerySet = x->occ_set;
    x->rp = wgpuCommandEncoderBeginRenderPass(x->enc, &rd);
+   for (uint32_t i = 0; i < nlayer_views; i++)
+      wgpuTextureViewRelease(layer_views[i]);
    x->bound_rpipe = NULL;
    /* A query running when the pass was split goes on in the new one,
     * counting only what's drawn there. */
@@ -733,6 +792,128 @@ h9_upload_depth(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *img,
    wgpuTextureViewRelease(view);
 }
 
+/* 16-bit packed texels to and from the RGBA8 texels of the textures that
+ * hold them (h9_format.pack16): unpacking writes a word per texel, and
+ * packing builds each destination word from its two halves, keeping the
+ * bytes outside the rows as they were. */
+static const char h9_pack16_wgsl[] =
+   "struct P { dst_base : u32, dst_pitch : u32, src_base : u32, src_pitch : u32,\n"
+   "           width : u32, rows : u32, first_word : u32, words : u32, fmt : u32, pack : u32 }\n"
+   "var<immediate> p : P;\n"
+   "@group(0) @binding(0) var<storage, read> src : array<u32>;\n"
+   "@group(0) @binding(1) var<storage, read_write> dst : array<u32>;\n"
+   "fn ch(c : u32) -> vec2u { let b = (p.fmt >> (c * 8u)) & 0xffu; return vec2u(b & 15u, b >> 4u); }\n"
+   "fn unpack(v : u32) -> u32 {\n"
+   "  var o = 0u;\n"
+   "  for (var c = 0u; c < 4u; c++) {\n"
+   "    let s = ch(c);\n"
+   "    var b = 255u;\n"
+   "    if (s.y != 0u) {\n"
+   "      let m = (1u << s.y) - 1u;\n"
+   "      b = (((v >> s.x) & m) * 255u * 2u + m) / (2u * m);\n"
+   "    }\n"
+   "    o |= b << (c * 8u);\n"
+   "  }\n"
+   "  return o;\n"
+   "}\n"
+   "fn pack(t : u32) -> u32 {\n"
+   "  var o = 0u;\n"
+   "  for (var c = 0u; c < 4u; c++) {\n"
+   "    let s = ch(c);\n"
+   "    if (s.y == 0u) { continue; }\n"
+   "    let m = (1u << s.y) - 1u;\n"
+   "    let b = (t >> (c * 8u)) & 0xffu;\n"
+   "    o |= ((b * m * 2u + 255u) / 510u) << s.x;\n"
+   "  }\n"
+   "  return o;\n"
+   "}\n"
+   "@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g : vec3u) {\n"
+   "  let i = g.x + g.y * 4194304u;\n"
+   "  if (i >= p.words) { return; }\n"
+   "  if (p.pack == 0u) {\n"
+   "    let row = i / p.width; let col = i % p.width;\n"
+   "    let a = p.src_base + row * p.src_pitch + col * 2u;\n"
+   "    let v = (src[a / 4u] >> ((a & 2u) * 8u)) & 0xffffu;\n"
+   "    dst[(p.dst_base + row * p.dst_pitch) / 4u + col] = unpack(v);\n"
+   "    return;\n"
+   "  }\n"
+   "  let w = p.first_word + i;\n"
+   "  var v = dst[w];\n"
+   "  for (var k = 0u; k < 2u; k++) {\n"
+   "    let d = w * 4u + k * 2u;\n"
+   "    if (d < p.dst_base) { continue; }\n"
+   "    let rel = d - p.dst_base;\n"
+   "    let row = rel / p.dst_pitch;\n"
+   "    let col = (rel % p.dst_pitch) / 2u;\n"
+   "    if (row >= p.rows || col >= p.width) { continue; }\n"
+   "    let t = src[(p.src_base + row * p.src_pitch) / 4u + col];\n"
+   "    v = (v & ~(0xffffu << (k * 16u))) | (pack(t) << (k * 16u));\n"
+   "  }\n"
+   "  dst[w] = v;\n"
+   "}\n";
+
+static void
+h9_pack16(struct h9_exec *x, bool pack, uint32_t layout, WGPUBuffer src, uint64_t src_base,
+          uint64_t src_pitch, WGPUBuffer dst, uint64_t dst_base, uint64_t dst_pitch,
+          uint32_t width, uint32_t rows, uint64_t dst_size)
+{
+   struct h9_device *dev = x->dev;
+   if (!dev->repack_pipeline)
+      h9_repack(x, src, 0, 4, dst, 0, 4, 0, 0, 0); /* makes the layout */
+   if (!dev->pack16_pipeline) {
+      WGPUShaderSourceWGSL ss = WGPU_SHADER_SOURCE_WGSL_INIT;
+      ss.code = h9_sv(h9_pack16_wgsl);
+      WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+      md.nextInChain = &ss.chain;
+      WGPUShaderModule mod = wgpuDeviceCreateShaderModule(dev->dev, &md);
+      WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+      pld.bindGroupLayoutCount = 1;
+      pld.bindGroupLayouts = &dev->repack_bgl;
+      pld.immediateSize = 48;
+      WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(dev->dev, &pld);
+      WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+      cd.layout = pl;
+      cd.compute.module = mod;
+      cd.compute.entryPoint = h9_sv("main");
+      dev->pack16_pipeline = wgpuDeviceCreateComputePipeline(dev->dev, &cd);
+      wgpuPipelineLayoutRelease(pl);
+      wgpuShaderModuleRelease(mod);
+   }
+   if (!width || !rows)
+      return;
+   uint64_t first = 0, count = (uint64_t)width * rows;
+   if (pack) {
+      first = dst_base / 4;
+      uint64_t end = MIN2(DIV_ROUND_UP(dst_base + dst_pitch * (rows - 1) + width * 2ull, 4), dst_size / 4);
+      if (end <= first)
+         return;
+      count = end - first;
+   }
+   uint32_t imm[12] = { (uint32_t)dst_base, (uint32_t)dst_pitch, (uint32_t)src_base, (uint32_t)src_pitch,
+                        width, rows, (uint32_t)first, (uint32_t)count, layout, pack };
+   WGPUBindGroupEntry be[2] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
+   be[0].binding = 0;
+   be[0].buffer = src;
+   be[1].binding = 1;
+   be[1].buffer = dst;
+   be[1].size = dst_size & ~3ull;
+   WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+   bgd.layout = dev->repack_bgl;
+   bgd.entryCount = 2;
+   bgd.entries = be;
+   WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev->dev, &bgd);
+   WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+   WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(x->enc, &cpd);
+   wgpuComputePassEncoderSetPipeline(c, dev->pack16_pipeline);
+   wgpuComputePassEncoderSetBindGroup(c, 0, bg, 0, NULL);
+   wgpuComputePassEncoderSetImmediates(c, 0, imm, 40);
+   uint32_t groups = DIV_ROUND_UP(count, 64);
+   wgpuComputePassEncoderDispatchWorkgroups(c, MIN2(groups, 65536), DIV_ROUND_UP(groups, 65536), 1);
+   wgpuComputePassEncoderEnd(c);
+   wgpuComputePassEncoderRelease(c);
+   wgpuBindGroupRelease(bg);
+}
+
 static void
 h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *img,
                      const VkBufferImageCopy2 *r, bool to_image)
@@ -773,6 +954,29 @@ h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *
       ext.width = MIN2(ext.width, align(mw, bw) - off.x);
       ext.height = MIN2(ext.height, align(mh, bh) - off.y);
       WGPUTexelCopyBufferInfo b = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+      const struct h9_format *hf = h9_format(f);
+      if (hf && hf->pack16) {
+         /* RGBA8 in the texture, 16-bit texels in the buffer. */
+         uint64_t pitch = align64((uint64_t)ext.width * 4, 256);
+         WGPUBufferDescriptor sd = WGPU_BUFFER_DESCRIPTOR_INIT;
+         sd.size = pitch * copy_rows;
+         sd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+         WGPUBuffer staging = wgpuDeviceCreateBuffer(x->dev->dev, &sd);
+         b.buffer = staging;
+         b.layout.bytesPerRow = (uint32_t)pitch;
+         b.layout.rowsPerImage = copy_rows;
+         if (to_image) {
+            h9_pack16(x, false, hf->pack16, buf->buf, layer_off, bpr, staging, 0, pitch,
+                      ext.width, copy_rows, sd.size);
+            wgpuCommandEncoderCopyBufferToTexture(x->enc, &b, &t, &ext);
+         } else {
+            wgpuCommandEncoderCopyTextureToBuffer(x->enc, &t, &b, &ext);
+            h9_pack16(x, true, hf->pack16, staging, 0, pitch, buf->buf, layer_off, bpr,
+                      ext.width, copy_rows, buf->wsize);
+         }
+         wgpuBufferRelease(staging);
+         continue;
+      }
       b.layout.bytesPerRow = WGPU_COPY_STRIDE_UNDEFINED;
       if (copy_rows > 1) {
          b.layout.rowsPerImage = rows;
@@ -1842,7 +2046,41 @@ h9_clear_pipeline(struct h9_exec *x, const VkClearAttachment *ca)
 }
 
 static void
+h9_clear_rects_layer(struct h9_exec *x, const struct vk_cmd_clear_attachments *ca, uint32_t layer);
+
+static uint32_t
+h9_rect_layers(struct h9_exec *x, const VkClearRect *r)
+{
+   if (r->layerCount != VK_REMAINING_ARRAY_LAYERS)
+      return r->layerCount;
+   uint32_t n = x->rendering ? x->rendering->layerCount : 1;
+   return n > r->baseArrayLayer ? n - r->baseArrayLayer : 0;
+}
+
+/* Rectangles on layers past the first are cleared in passes restarted on
+ * each of those layers, then the pass resumes on the first. */
+static void
 h9_clear_rects(struct h9_exec *x, const struct vk_cmd_clear_attachments *ca)
+{
+   h9_clear_rects_layer(x, ca, 0);
+   uint32_t last = 0;
+   for (uint32_t r = 0; r < ca->rect_count; r++)
+      last = MAX2(last, ca->rects[r].baseArrayLayer + h9_rect_layers(x, &ca->rects[r]));
+   if (last <= 1 || !x->rendering || !x->rp)
+      return;
+   for (uint32_t layer = 1; layer < MIN2(last, x->rendering->layerCount); layer++) {
+      h9_end_passes(x);
+      x->pass_layer = layer;
+      h9_begin_pass(x, x->rendering, 0, NULL, 0);
+      h9_clear_rects_layer(x, ca, layer);
+   }
+   h9_end_passes(x);
+   x->pass_layer = 0;
+   h9_begin_pass(x, x->rendering, 0, NULL, 0);
+}
+
+static void
+h9_clear_rects_layer(struct h9_exec *x, const struct vk_cmd_clear_attachments *ca, uint32_t layer)
 {
    for (uint32_t a = 0; a < ca->attachment_count; a++) {
       const VkClearAttachment *att = &ca->attachments[a];
@@ -1856,6 +2094,9 @@ h9_clear_rects(struct h9_exec *x, const struct vk_cmd_clear_attachments *ca)
       wgpuRenderPassEncoderSetStencilReference(x->rp, att->clearValue.depthStencil.stencil);
       wgpuRenderPassEncoderSetViewport(x->rp, 0, 0, x->rt_width, x->rt_height, 0, 1);
       for (uint32_t r = 0; r < ca->rect_count; r++) {
+         if (layer < ca->rects[r].baseArrayLayer ||
+             layer - ca->rects[r].baseArrayLayer >= h9_rect_layers(x, &ca->rects[r]))
+            continue;
          const VkRect2D *rc = &ca->rects[r].rect;
          int64_t x0 = CLAMP(rc->offset.x, 0, (int64_t)x->rt_width), y0 = CLAMP(rc->offset.y, 0, (int64_t)x->rt_height);
          int64_t x1 = CLAMP((int64_t)rc->offset.x + rc->extent.width, 0, x->rt_width);
@@ -2168,6 +2409,15 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
    case VK_CMD_BEGIN_RENDERING:
       h9_end_passes(x);
       x->rendering = c->u.begin_rendering.rendering_info;
+      /* WebGPU renders to one layer: the clears of the others are passes
+       * of their own. */
+      if (h9_layered_clears(x->rendering)) {
+         for (x->pass_layer = 1; x->pass_layer < x->rendering->layerCount; x->pass_layer++) {
+            h9_begin_pass(x, x->rendering, ~0u, NULL, 0);
+            h9_end_passes(x);
+         }
+         x->pass_layer = 0;
+      }
       h9_begin_pass(x, x->rendering, ~0u, NULL, 0);
       break;
    case VK_CMD_END_RENDERING:
@@ -2183,7 +2433,8 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
       for (uint32_t r = 0; r < ca->rect_count; r++) {
          const VkRect2D *rc = &ca->rects[r].rect;
          if (rc->offset.x > 0 || rc->offset.y > 0 || rc->extent.width < x->rt_width ||
-             rc->extent.height < x->rt_height)
+             rc->extent.height < x->rt_height || ca->rects[r].baseArrayLayer > 0 ||
+             ca->rects[r].layerCount > 1)
             full = false;
       }
       if (!full) {

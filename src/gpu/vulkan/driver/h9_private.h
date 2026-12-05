@@ -107,7 +107,7 @@ struct h9_physical_device {
    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
    bool has_bc, has_etc2, has_astc, has_depth_clip_control, has_dual_src,
         has_float32_filterable, has_timestamp, has_clip_distances,
-        has_indirect_first_instance, has_depth32s8, has_rg11b10_rt;
+        has_indirect_first_instance, has_depth32s8, has_rg11b10_rt, has_swizzle;
    struct vk_sync_type sync_type;
    const struct vk_sync_type *sync_types[2];
 };
@@ -140,6 +140,7 @@ struct h9_device {
    WGPUBindGroupLayout query_copy_bgl;
    WGPUComputePipeline repack_pipeline;
    WGPUBindGroupLayout repack_bgl;
+   WGPUComputePipeline pack16_pipeline;
    WGPUBindGroupLayout rewrite_bgl;
    WGPUComputePipeline xfb_advance;  /* h9_xfb.c's */
    bool lost;
@@ -398,6 +399,11 @@ struct h9_format {
    WGPUVertexFormat vtx;
    uint8_t bpp, bw, bh;
    bool renderable, blendable, storage, filterable;
+   /* 16-bit packed formats, which WebGPU lacks, are RGBA8 textures,
+    * converted on copies to and from buffers: each channel's (r, g, b, a)
+    * byte holds its shift and, above it, its width in bits (0 for an
+    * absent alpha, read as 1). Zero for other formats. */
+   uint32_t pack16;
 };
 const struct h9_format *h9_format(VkFormat format);
 WGPUTextureFormat h9_texture_format(VkFormat format);
