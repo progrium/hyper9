@@ -11,8 +11,10 @@
  *   it: gfx.c calls one or the other, by the screen the machine asked for.
  *   It wraps screeninit to start the backend's kprocs outside the guest's
  *   namespace and keep kernel prints on the host terminal, and the
- *   clipboard for --gfx=noclip. Its keys go to h9_kbdkey, which serves
- *   them on /dev/kbd as kbdfs would.
+ *   clipboard for --gfx=noclip. Its keys and pointer events go to the
+ *   input queue (src/kern/input.c, design/gpu-screen.md), which hands
+ *   keys to h9_kbdkey, serving them on /dev/kbd as kbdfs would, and the
+ *   pointer to devmouse.
  * - With H9_GUI_EXIT, the backend's process exits (exit on X11,
  *   ExitProcess on Win32) go to h9_gfx_exit, which takes a closed window
  *   through the machine's hangup path. Win32's FreeConsole would detach
@@ -33,7 +35,9 @@
 #define mouseset h9_gui_mouseset
 #define clipread h9_gui_clipread
 #define clipwrite h9_gui_clipwrite
-#define kbdkey h9_kbdkey
+#define kbdkey h9_input_key
+#define absmousetrack h9_input_absmouse
+#define mousetrack h9_input_mouse
 
 #ifdef H9_GUI_EXIT
 #ifdef WINDOWS

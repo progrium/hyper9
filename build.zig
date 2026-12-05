@@ -633,7 +633,7 @@ fn addKern(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
     if (web) {
         kern.root_module.addCSourceFiles(.{ .root = b.path("src/host"), .files = &.{ "hostsock-wasm.c", "ipsock-wasm.c" }, .flags = flags });
     } else if (os != .windows) kern.root_module.addCSourceFiles(.{ .root = b.path("src/host"), .files = &.{ "hostsock-posix.c", "hostif-posix.c", "ipsock-posix.c" }, .flags = flags });
-    addGfxSources(b, kern, gfx, flags);
+    addGfxSources(b, kern, gfx, if (web) .none else gpu, flags);
     addGpuSources(b, kern, if (web) .none else gpu, flags);
     for (kern_libs) |l| kern.root_module.addCSourceFiles(.{
         .root = b.path(b.pathJoin(&.{ drawterm, l.dir })),
@@ -1186,14 +1186,14 @@ fn addH9Module(b: *std.Build, p: ModuleParts, gfx: Gfx, exported: bool) H9Module
 /// backend (src/host's, or drawterm's). drawterm's backends compile
 /// unmodified, with src/host/gfx-gui.h included first to rename what gfx.c wraps and to
 /// send their exits through the machine's hangup path.
-fn addGfxSources(b: *std.Build, kern: *std.Build.Step.Compile, gfx: Gfx, flags: []const []const u8) void {
+fn addGfxSources(b: *std.Build, kern: *std.Build.Step.Compile, gfx: Gfx, gpu: Gpu, flags: []const []const u8) void {
     const m = kern.root_module;
     if (gfx == .none) {
         m.addCMacro("H9_GFX_NONE", "1");
         m.addCSourceFiles(.{ .root = b.path("src/kern"), .files = &.{"nogfx.c"}, .flags = flags });
         return;
     }
-    m.addCSourceFiles(.{ .root = b.path("src/kern"), .files = &.{"gfx.c"}, .flags = flags });
+    m.addCSourceFiles(.{ .root = b.path("src/kern"), .files = &.{ "gfx.c", "input.c" }, .flags = flags });
     // The headless screen (design/epoch-0/headless-screen.md) is linked into every
     // native build with graphics, beside the window backend if there is
     // one; src/kern/gfx.c calls one or the other per machine.
@@ -1202,6 +1202,22 @@ fn addGfxSources(b: *std.Build, kern: *std.Build.Step.Compile, gfx: Gfx, flags: 
         m.addCSourceFiles(.{ .root = b.path("src/host"), .files = &.{"gfx-headless.c"}, .flags = flags });
     }
     if (gfx != .web and gfx != .headless) m.addCMacro("H9_GFX_WINDOW", "1");
+    // The presenter (design/gpu-screen.md): the native screens reach the
+    // window or the headless screen through a texture, on Dawn's device
+    // with -Dgpu=dawn or the reference device (H9_PRESENT=ref) without.
+    if (gfx != .web) {
+        m.addCMacro("H9_PRESENT", "1");
+        m.addIncludePath(b.path("src/gpu"));
+        m.addCSourceFiles(.{ .root = b.path("src/gpu"), .files = &.{ "present.c", "present-ref.c" }, .flags = flags });
+        if (gpu == .dawn) {
+            // Dawn's screen device; addGpuSources links Dawn and adds its
+            // headers.
+            m.addCMacro("H9_GPU_DAWN", "1");
+            m.addCSourceFiles(.{ .root = b.path("src/gpu"), .files = &.{"present-dawn.c"}, .flags = flags });
+            if (gfx == .cocoa) if (gpu_dawn.find(b, m.resolved_target.?.result) == .ok)
+                m.addCSourceFiles(.{ .root = b.path("src/host"), .files = &.{"present-cocoa.m"}, .flags = &.{ "-fobjc-arc", "-I", pathFromRoot(b, gpu_dawn.find(b, m.resolved_target.?.result).ok.include) }, .language = .objective_c });
+        }
+    }
     const gui = std.mem.concat(b.allocator, []const u8, &.{ flags, &.{ "-include", pathFromRoot(b, "src/host/gfx-gui.h") } }) catch @panic("OOM");
     const gui_exit = std.mem.concat(b.allocator, []const u8, &.{ gui, &.{"-DH9_GUI_EXIT"} }) catch @panic("OOM");
     switch (gfx) {
@@ -2134,6 +2150,40 @@ pub fn build(b: *std.Build) void {
         run_engine_tests.step.dependOn(&sign.step);
     }
     test_step.dependOn(&run_engine_tests.step);
+    // The screen cases again with the presenter on its reference device
+    // (design/gpu-screen.md), in a process of their own, since the screen
+    // opens once per process: every flush goes through the presenter's
+    // damage, frames, and readback.
+    if (gfx != .none and gfx != .web) {
+        const present_tests = b.addTest(.{
+            .name = "engines-present",
+            .root_module = engine_tests.root_module,
+            .filters = &.{ "[gfx]", "[headless-screen]", "[gpu-screen]" },
+        });
+        const run_present = b.addRunArtifact(present_tests);
+        // On Dawn's device in a build with it: point VK_ICD_FILENAMES at
+        // lavapipe or SwiftShader where there's no GPU.
+        const pdev = if (gpu_opt == .dawn) "dawn" else "ref";
+        run_present.setName(b.fmt("run test engines (presenter, H9_PRESENT={s})", .{pdev}));
+        run_present.setEnvironmentVariable("H9_TEST_ROOT", root);
+        run_present.setEnvironmentVariable("H9_PRESENT", pdev);
+        // SwiftShader where it's installed and nothing else is named:
+        // lavapipe's adapter prints warnings, which fail a test run.
+        const swiftshader = "/opt/swiftshader-llvm-fast/vk_swiftshader_icd.json";
+        if (gpu_opt == .dawn and b.graph.environ_map.get("VK_ICD_FILENAMES") == null) {
+            if (std.Io.Dir.cwd().access(b.graph.io, swiftshader, .{})) |_|
+                run_present.setEnvironmentVariable("VK_ICD_FILENAMES", swiftshader)
+            else |_| {}
+        }
+        if (os == .macos and b.graph.host.result.os.tag == .macos) {
+            const sign = b.addSystemCommand(&.{ "codesign", "--force", "--sign", "-", "--entitlements" });
+            sign.addFileArg(b.path("h9.entitlements"));
+            sign.addFileArg(present_tests.getEmittedBin());
+            run_present.step.dependOn(&sign.step);
+        }
+        b.step("present", "Run the screen's engine cases through the presenter (design/gpu-screen.md): on Dawn's device with Dawn built in, else the reference device").dependOn(&run_present.step);
+        test_step.dependOn(&run_present.step);
+    }
     // With hcpu, the engine cases run on each tier: T1 (the default)
     // above, and T0 here (design/epoch-0/hcpu.md).
     if (emu == .hcpu and !no_jit) {

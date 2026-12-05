@@ -46,6 +46,8 @@ extern var mousedevtab: c.Dev;
 
 // src/kern/gfx.c: the screen's image, under drawlock.
 extern fn h9_gfx_screenshot(np: *c_int, err: *[*:0]const u8) ?[*]u8;
+// The window's input queue (src/kern/input.c, design/gpu-screen.md).
+extern fn h9_input_key(r: Rune, down: c_int) void;
 extern fn h9_gfx_mousein(kind: c_int, x: c_int, y: c_int, b: c_int, msec: c_uint) void;
 
 extern fn strtol(s: [*:0]const u8, end: ?*[*:0]u8, base: c_int) c_long;
@@ -276,7 +278,8 @@ pub fn snarfopen() Error!void {
 // from the kernel. Programs read kbdfs's own: 'k' and 'K' with the keys
 // held after a press or release, and 'c' for each character typed, which
 // is how rio gets text for its windows. h9 runs no kbdfs, so #b serves
-// that format itself: the backends' kbdkey comes here (gfx-gui.h), and
+// that format itself: the backends' kbdkey comes here through the input queue
+// (gfx-gui.h, src/kern/input.c), and
 // devkbd is used only for its open, which allows one reader.
 //
 // While nothing has /dev/kbd open the keys are dropped. devkbd would put
@@ -467,8 +470,8 @@ fn kbdinwrite(a: [*]const u8, n: c_int) c_int {
             p += @intCast(c.chartorune(&r, @ptrCast(s + p)));
             if (r == 0 or r == Runeerror)
                 continue;
-            h9_kbdkey(r, 1);
-            h9_kbdkey(r, 0);
+            h9_input_key(r, 1);
+            h9_input_key(r, 0);
         }
     } else {
         var p: usize = 0;
@@ -481,7 +484,7 @@ fn kbdinwrite(a: [*]const u8, n: c_int) c_int {
                 'r', 'R' => {
                     _ = c.chartorune(&r, @ptrCast(s + p + 1));
                     if (r != 0)
-                        h9_kbdkey(r, @intFromBool(s[p] == 'r'));
+                        h9_input_key(r, @intFromBool(s[p] == 'r'));
                 },
                 else => kbdmsg(s[p..][0..m]),
             }
