@@ -117,9 +117,19 @@ fn driver(b: *std.Build, mesa: *std.Build.Step.Run, mesa_src: []const u8, gpu: c
     run.addArg(b.pathJoin(&.{ gpu.dawn, "include" }));
     run.addDirectoryArg(webgpu.getEmittedBin().dirname());
     run.addDirectoryArg(h9_tint.getEmittedBin().dirname());
+    const out = run.addOutputDirectoryArg("driver");
+    // Wayland WSI for musl, against h9wl's Alpine root (scripts/fetch.sh gui)
+    // when it's there; headless otherwise.
+    if (t.abi == .musl) {
+        const arch = if (t.arch == .x86_64) "amd64" else "arm64";
+        const root = b.pathJoin(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, ".local/linux", b.fmt("gui-{s}", .{arch}) });
+        if (std.Io.Dir.cwd().access(b.graph.io, b.pathJoin(&.{ root, "usr/lib/pkgconfig/wayland-client.pc" }), .{})) |_| {
+            run.addArg(root);
+        } else |_| {}
+    }
     // Meson tracks Mesa's and the driver's sources itself.
     run.has_side_effects = true;
-    return run.addOutputDirectoryArg("driver");
+    return out;
 }
 
 // addSteps adds `vulkan-driver`.
