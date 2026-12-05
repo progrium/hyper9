@@ -26,8 +26,12 @@ esac
 
 wrap="$H9_LOCAL/dawn/zig-$target"
 mkdir -p "$wrap"
+# The macOS SDK's Metal headers use INFINITY without including math.h,
+# which Apple's libc++ includes on the way and Zig's doesn't.
+pre=
+case $target in *-macos) pre='-include math.h ' ;; esac
 for t in cc c++; do
-	printf '#!/bin/sh\nexec zig %s -target %s "$@"\n' "$t" "$zt" >"$wrap/$t"
+	printf '#!/bin/sh\nexec zig %s -target %s %s"$@"\n' "$t" "$zt" "$pre" >"$wrap/$t"
 done
 printf '#!/bin/sh\nexec zig ar "$@"\n' >"$wrap/ar"
 printf '#!/bin/sh\nexec zig ranlib "$@"\n' >"$wrap/ranlib"
