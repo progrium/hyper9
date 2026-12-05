@@ -7217,6 +7217,10 @@ test "a note interrupts a writer blocked on a full wire queue [gpu-device]" {
 // (VK_ICD_FILENAMES, such as lavapipe's).
 
 fn runGpuClient(le: *const LinuxEnv, prog: []const u8) !void {
+    return runGpuClientEnv(le, prog, null);
+}
+
+fn runGpuClientEnv(le: *const LinuxEnv, prog: []const u8, environ: ?*const std.process.Environ.Map) !void {
     const v = try runProcess(&.{ le.h9, "--version" }, null);
     defer gpa.free(v.stdout);
     defer gpa.free(v.stderr);
@@ -7230,7 +7234,7 @@ fn runGpuClient(le: *const LinuxEnv, prog: []const u8) !void {
     var g = le.*;
     g.fixtures = dir;
     var prog_buf: [64]u8 = undefined;
-    const r = try runLinux(&g, false, &.{ "--gpu", try std.fmt.bufPrint(&prog_buf, "/mnt/term/cwd/{s}", .{prog}) });
+    const r = try runLinuxEnv(&g, false, &.{ "--gpu", try std.fmt.bufPrint(&prog_buf, "/mnt/term/cwd/{s}", .{prog}) }, environ);
     defer r.deinit();
     errdefer std.debug.print("stdout: {s}\nstderr: {s}\n", .{ r.out, r.err });
     var want: [64]u8 = undefined;
@@ -7254,6 +7258,29 @@ test "a Linux WebGPU program's 8 MiB writeTexture crosses wire as one frame and 
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
     try runGpuClient(&le, "bigwrite");
+}
+
+// gpu-sharing's cases (design/gpu-sharing.md): src/gpu/client/test/share.c,
+// two connections handing a texture back and forth. On Linux, Dawn's
+// Vulkan backend can only end access to shared memory with a driver that
+// exports semaphores, which lavapipe doesn't, so they run on SwiftShader:
+// H9_TEST_SHARE_ICD, default /opt/swiftshader-llvm-fast's.
+
+fn runShare(le: *const LinuxEnv) !void {
+    var environ = try std.testing.environ.createMap(gpa);
+    defer environ.deinit();
+    if (builtin.os.tag == .linux) {
+        const icd = getenv(5, "H9_TEST_SHARE_ICD") orelse "/opt/swiftshader-llvm-fast/vk_swiftshader_icd.json";
+        std.Io.Dir.cwd().access(std.testing.io, icd, .{}) catch return skip("sharing textures on Linux needs a Vulkan driver that exports semaphores, such as SwiftShader (H9_TEST_SHARE_ICD)", .{});
+        try environ.put("VK_ICD_FILENAMES", icd);
+    }
+    try runGpuClientEnv(le, "share", &environ);
+}
+
+test "a texture exported by one connection and imported by another shows the exporter's color, and begin fails with in use until the exporter ends access [gpu-sharing]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runShare(&le);
 }
 
 test "--dir on #L makes a Linux tree, and /dev stays devlinux's [mounts]" {

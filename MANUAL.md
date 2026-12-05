@@ -2046,6 +2046,16 @@ says so on standard error.
   parent has.
 - `--print` lists a caveat: the guest reaches the host's GPU driver through
   Dawn's validation, as a web page does.
+- Connections of one machine can share a texture
+  ([gpu-sharing](design/gpu-sharing.md)): `export ID GEN DEVICE DEVGEN W H
+  FORMAT` on one connection's `ctl` makes it in memory the host can share
+  and returns a token on the next read of `ctl`; `import TOKEN ID GEN
+  DEVICE DEVGEN` on another's makes the same memory a texture there. One
+  connection has access at a time: `end ID GEN` hands it over after the
+  work written before it, and `begin ID GEN` takes it, or fails with `in
+  use`. h9 keeps the fences, so neither program sees one. On Linux this
+  needs a Vulkan driver that exports semaphores (SwiftShader and GPU
+  drivers do; lavapipe doesn't).
 - When the GPU is lost (a driver reset), the machine's connections read 0
   and their `status` says why; a new `clone` makes a fresh device.
 - An h9 built without a GPU backend (`-Dgpu=none`) exits 125 with `--gpu`,

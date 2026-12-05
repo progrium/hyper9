@@ -81,6 +81,7 @@ const be = struct {
         charge: *const fn (?*anyopaque, i64) callconv(.c) c_int,
         event: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void,
         ctx: ?*anyopaque,
+        machine: ?*const anyopaque,
     };
     const EUNKNOWN = -2;
     const FRAME_MAX: u32 = 16 << 20;
@@ -91,6 +92,7 @@ const be = struct {
     extern fn h9gpu_conn_inject(cn: *Conn, id: u32, gen: u32, err: [*]u8, nerr: usize) c_int;
     extern fn h9gpu_conn_handle(cn: *Conn, f: [*]const u8, len: usize, err: [*]u8, nerr: usize) c_int;
     extern fn h9gpu_conn_ctl(cn: *Conn, argc: c_int, argv: [*]const [*:0]const u8, err: [*]u8, nerr: usize) c_int;
+    extern fn h9gpu_conn_reply(cn: *Conn, buf: [*]u8, n: usize) usize;
     extern fn h9gpu_conn_tick(cn: *Conn) c_int;
     extern fn h9gpu_conn_scanout(cn: *Conn, claim: c_int, err: [*]u8, nerr: usize) c_int;
     extern fn h9gpu_conn_adapter(cn: *Conn, buf: [*]u8, n: usize) c_int;
@@ -199,6 +201,10 @@ const Item = struct {
     abandoned: bool = false,
     rc: c_int = 0,
     err: [port.ERRMAX]u8 = @splat(0),
+    /// A backend command's reply, for the next read of ctl (gpu-sharing's
+    /// export token).
+    reply: [96]u8 = undefined,
+    replylen: usize = 0,
 };
 
 const State = enum { new, ready, lost };
@@ -242,6 +248,10 @@ const Conv = struct {
     claimed: bool,
     unclaim: bool,
     adapter: [128]u8,
+    /// The last backend command's reply, which the next read of ctl
+    /// returns once; under lk. A ctl write clears it.
+    reply: [96]u8,
+    replylen: usize,
 
     wl: c.QLock, // a writer of wire has its turn
     rl: c.QLock, // a reader of wire
@@ -336,6 +346,7 @@ fn newconv(plan: GpuPlan) Error!*Conv {
             cv.scanopen = false;
             cv.claimed = false;
             cv.unclaim = false;
+            cv.replylen = 0;
             cv.used = 0;
             cv.state = .new;
             cv.versioned = false;
@@ -504,6 +515,7 @@ fn kprocmain(a: ?*anyopaque) callconv(.c) void {
         .charge = &chargecb,
         .event = &eventcb,
         .ctx = cv,
+        .machine = cv.mach,
     };
     cv.cn = be.h9gpu_conn_new(&cfg, &err, err.len);
     sync.qlock(&cv.ql);
@@ -612,6 +624,7 @@ fn runitem(cv: *Conv, it: *Item) void {
         .backend => {
             rc = be.h9gpu_conn_ctl(cv.cn.?, it.argc, &it.argv, &it.err, it.err.len);
             if (rc == be.EUNKNOWN) strecpy(&it.err, &port.Ebadctl);
+            if (rc == 0) it.replylen = be.h9gpu_conn_reply(cv.cn.?, &it.reply, it.reply.len);
         },
         .claim => rc = be.h9gpu_conn_scanout(cv.cn.?, 1, &it.err, it.err.len),
     }
@@ -655,6 +668,12 @@ fn submit(cv: *Conv, it: *Item) Error!void {
     };
     defer std.heap.c_allocator.destroy(it);
     if (it.rc < 0) return port.kerror(strz(&it.err));
+    if (it.replylen > 0) {
+        c.lock(&cv.lk);
+        @memcpy(cv.reply[0..it.replylen], it.reply[0..it.replylen]);
+        cv.replylen = it.replylen;
+        c.unlock(&cv.lk);
+    }
 }
 
 // The files.
@@ -733,6 +752,10 @@ fn ctlwrite(cv: *Conv, a: [*]const u8, n: c_int) Error!void {
     defer c.free(cb);
     const nf: usize = @intCast(cb.nf);
     const f = fields(cb);
+    // A stale reply never answers a later command.
+    c.lock(&cv.lk);
+    cv.replylen = 0;
+    c.unlock(&cv.lk);
     if (nf == 0) return port.kerror(&port.Ebadctl);
     if (dev.streq(f[0], "version")) {
         if (nf != 2) return port.kerror("version takes the client's Dawn revision");
@@ -1061,7 +1084,21 @@ fn gpuread(ch: *Chan, va: ?*anyopaque, n: c_int, off: i64) Error!c_int {
     var buf: [512]u8 = undefined;
     switch (TYPE(ch.qid)) {
         Qtopdir, Qgpudir, Qconvdir => return dev.devdirread(ch, @ptrCast(va.?), n, null, 0, &gpugen),
-        Qctl => return readstr(off, va, n, bprint(&buf, "{d}", .{CONV(ch.qid)})),
+        Qctl => {
+            // The last command's reply (an export's token), once, from
+            // any offset; then N again.
+            const cv = &convs[@intCast(CONV(ch.qid))];
+            c.lock(&cv.lk);
+            const rn = cv.replylen;
+            if (rn > 0) {
+                @memcpy(buf[0..rn], cv.reply[0..rn]);
+                buf[rn] = 0;
+                cv.replylen = 0;
+            }
+            c.unlock(&cv.lk);
+            if (rn > 0) return readstr(0, va, n, @ptrCast(&buf));
+            return readstr(off, va, n, bprint(&buf, "{d}", .{CONV(ch.qid)}));
+        },
         Qstatus => return readstr(off, va, n, statustext(try chanconv(ch), &buf)),
         Qwire => return wireread(&convs[@intCast(CONV(ch.qid))], @ptrCast(va.?), n),
         Qscanout => return readEvents(CONV(ch.qid), @ptrCast(va.?), n),

@@ -164,6 +164,7 @@ struct Connection {
     int wire = -1;
     std::string dir;  // empty under H9_GPU_FD
     bool lost = false;
+    WGPUInstance instance = nullptr;
     Serializer ser{this};
     dawn::wire::WireClient* client = nullptr;
 
@@ -343,6 +344,7 @@ WGPUInstance Connect(const WGPUInstanceDescriptor* desc) {
     }
     DBG("conn %d: ready, dawn %s, instance %u/%u\n", c->n, rev.c_str(), ri.handle.id, ri.handle.generation);
 
+    c->instance = ri.instance;
     G().conns.push_back(c);
     std::thread([c] { c->Reader(); }).detach();
     return ri.instance;
@@ -451,8 +453,80 @@ std::vector<Named>& Exports() {
 }
 }  // namespace
 
+// ---- h9gpu_client.h ---------------------------------------------------
+
+namespace {
+// The connection instance was made on. Under the lock.
+Connection* ConnOf(WGPUInstance instance) {
+    for (Connection* c : G().conns)
+        if (c->instance == instance) return c;
+    return nullptr;
+}
+}  // namespace
+
+#define H9_EXPORT extern "C" __attribute__((visibility("default")))
+
+H9_EXPORT int h9gpuCtl(WGPUInstance instance, const char* cmd, char* reply, size_t n) {
+    Api g(false);
+    Connection* c = ConnOf(instance);
+    if (c == nullptr || c->lost) {
+        errno = c == nullptr ? EINVAL : EPIPE;
+        return -1;
+    }
+    // Everything written before the command goes first: h9 runs ctl
+    // commands in order with the wire's frames.
+    if (!c->ser.Flush()) {
+        errno = EPIPE;
+        return -1;
+    }
+    if (!WriteAll(c->ctl, cmd, strlen(cmd))) {
+        int e = errno;
+        DBG("conn %d: \"%s\": %s\n", c->n, cmd, strerror(e));
+        errno = e;
+        return -1;
+    }
+    if (n > 0) {
+        ssize_t r;
+        do r = pread(c->ctl, reply, n - 1, 0);
+        while (r < 0 && errno == EINTR);
+        if (r < 0 && errno == ESPIPE) r = read(c->ctl, reply, n - 1);  // H9_GPU_FD's sockets
+        if (r < 0) return -1;
+        reply[r] = 0;
+        while (r > 0 && (reply[r - 1] == '\n' || reply[r - 1] == ' ')) reply[--r] = 0;
+    }
+    return 0;
+}
+
+H9_EXPORT int h9gpuOpen(WGPUInstance instance, const char* name, int flags) {
+    Api g(false);
+    Connection* c = ConnOf(instance);
+    if (c == nullptr || c->dir.empty()) {
+        errno = c == nullptr ? EINVAL : ENOTSUP;
+        return -1;
+    }
+    std::string p = c->dir + "/" + std::to_string(c->n) + "/" + name;
+    return open(p.c_str(), flags | O_CLOEXEC);
+}
+
+H9_EXPORT WGPUTexture h9gpuReserveTexture(WGPUDevice device, const WGPUTextureDescriptor* desc, uint32_t handle[4]) {
+    Api g(false);
+    // The device's connection, through its adapter's instance.
+    WGPUAdapter a = gClient.deviceGetAdapter(device);
+    WGPUInstance inst = a != nullptr ? gClient.adapterGetInstance(a) : nullptr;
+    Connection* c = ConnOf(inst);
+    if (inst != nullptr) gClient.instanceRelease(inst);
+    if (a != nullptr) gClient.adapterRelease(a);
+    if (c == nullptr || desc == nullptr) return nullptr;
+    dawn::wire::ReservedTexture r = c->client->ReserveTexture(device, desc);
+    handle[0] = r.handle.id;
+    handle[1] = r.handle.generation;
+    handle[2] = r.deviceHandle.id;
+    handle[3] = r.deviceHandle.generation;
+    return r.texture;
+}
+
 // For programs that want to know what they're talking to.
-extern "C" __attribute__((visibility("default"))) const char* h9gpuClientRevision() {
+H9_EXPORT const char* h9gpuClientRevision() {
     static std::string r = Revision();
     return r.c_str();
 }

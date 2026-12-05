@@ -234,6 +234,13 @@ h9gpu_conn_scanout(h9gpu_conn *c, int claim, char *err, size_t nerr)
 	return 0;
 }
 
+size_t
+h9gpu_conn_reply(h9gpu_conn *c, char *buf, size_t n)
+{
+	(void)c, (void)buf, (void)n;
+	return 0;
+}
+
 int
 h9gpu_conn_tick(h9gpu_conn *c)
 {

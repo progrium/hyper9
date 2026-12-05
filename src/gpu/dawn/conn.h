@@ -90,6 +90,10 @@ struct h9gpu_conn {
 
     std::unordered_set<WGPUDevice> devices;
 
+    // The last ctl command's reply (h9gpu_conn_reply), such as an export's
+    // token.
+    std::string reply;
+
     void setLost(const std::string& why) {
         std::lock_guard<std::mutex> l(lostMu);
         if (lost.empty()) lost = why.empty() ? "device lost" : why;
@@ -115,13 +119,7 @@ struct h9gpu_conn {
     }
 
     // A release: gives the charge back on the last reference.
-    void release(void* obj) {
-        auto it = charged.find(obj);
-        if (it == charged.end()) return;
-        if (--it->second.refs > 0) return;
-        if (it->second.bytes > 0) charge(-it->second.bytes);
-        charged.erase(it);
-    }
+    void release(void* obj);
 
     // A destroy: the memory is freed now, though the handle lives on.
     void destroy(void* obj) {
@@ -142,6 +140,25 @@ struct h9gpu_conn {
 // Dawn's own proc table, unwrapped: for h9's own calls (scanout's
 // surfaces and textures), which the guest's restrictions don't apply to.
 const DawnProcTable& h9gpu_dawn_native_procs();
+
+// gpu-sharing (sharing.cpp): its ctl commands (export, import, begin,
+// end), the features it adds to every device, the hook for a shared
+// texture's last release, and a connection's cleanup before its devices
+// go. server.cpp has weak defaults for builds without it.
+int h9gpu_dawn_sharing_ctl(h9gpu_conn* c, int argc, const char* const* argv, char* err, size_t nerr);
+void h9gpu_dawn_sharing_features(WGPUAdapter a, std::vector<WGPUFeatureName>& out);
+void h9gpu_dawn_sharing_released(h9gpu_conn* c, void* obj);
+void h9gpu_dawn_sharing_free(h9gpu_conn* c);
+
+// A release: gives the charge back on the last reference.
+inline void h9gpu_conn::release(void* obj) {
+    auto it = charged.find(obj);
+    if (it == charged.end()) return;
+    if (--it->second.refs > 0) return;
+    if (it->second.bytes > 0) charge(-it->second.bytes);
+    charged.erase(it);
+    h9gpu_dawn_sharing_released(this, obj);
+}
 
 // gpu-screen's ctl commands (ring, slot, present), in scanout.cpp.
 // Returns 0, <0 with err, or H9GPU_EUNKNOWN for a command it doesn't
