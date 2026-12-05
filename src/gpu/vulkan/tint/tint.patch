@@ -121,10 +121,19 @@ index cf9536ff5..9490204e1 100644
                      new_member->SetMatrixStride(member->MatrixStride());
                  }
 diff --git a/src/tint/lang/spirv/reader/parser/parser.cc b/src/tint/lang/spirv/reader/parser/parser.cc
-index bc9906357..48930e733 100644
+index bc9906357..606fd398d 100644
 --- a/src/tint/lang/spirv/reader/parser/parser.cc
 +++ b/src/tint/lang/spirv/reader/parser/parser.cc
-@@ -254,6 +254,9 @@ class Parser {
+@@ -155,6 +155,8 @@ class Parser {
+             }
+         }
+ 
++        CopyFallthroughCases();
++
+         // Check for unsupported extensions.
+         for (const auto& ext : spirv_context_->extensions()) {
+             auto name = ext.GetOperand(0).AsString();
+@@ -254,6 +256,9 @@ class Parser {
          }
  
          TINT_CHECK_RESULT(EmitFunctions());
@@ -134,7 +143,7 @@ index bc9906357..48930e733 100644
          TINT_CHECK_RESULT(EmitEntryPointAttributes());
  
          RemapSamplers();
-@@ -884,6 +887,19 @@ class Parser {
+@@ -884,6 +889,19 @@ class Parser {
                                                       : type::Multisampled::kSingleSampled;
                      auto sampled = static_cast<type::Sampled>(img->sampled());
                      auto texel_format = ToTexelFormat(img->format()).Get();
@@ -154,7 +163,7 @@ index bc9906357..48930e733 100644
  
                      // If the access mode is undefined then default to read/write for the image
                      access_mode = access_mode == core::Access::kUndefined ? core::Access::kReadWrite
-@@ -1047,9 +1063,7 @@ class Parser {
+@@ -1047,9 +1065,7 @@ class Parser {
                      if (IsHandleType(arr_ty->element_type())) {
                          return Failure("arrays of handle types are not supported");
                      }
@@ -165,7 +174,7 @@ index bc9906357..48930e733 100644
                      const auto& length = arr_ty->length_info();
                      if (length.words.empty() ||
                          length.words[0] != spvtools::opt::analysis::Array::LengthInfo::kConstant) {
-@@ -2674,6 +2688,9 @@ class Parser {
+@@ -2674,6 +2690,9 @@ class Parser {
                  case spv::Op::OpImageQuerySize:
                      EmitImageQuery(inst, spirv::BuiltinFn::kImageQuerySize);
                      break;
@@ -175,6 +184,20 @@ index bc9906357..48930e733 100644
                  case spv::Op::OpImageQuerySizeLod:
                      EmitImageQuerySizeLod(inst);
                      break;
+@@ -2794,11 +2813,9 @@ class Parser {
+                     TINT_CHECK_RESULT(EmitSubgroupBitwise(inst, core::BuiltinFn::kSubgroupXor));
+                     break;
+                 case spv::Op::OpIsNan:
+-                    return Failure(
+-                        "IsNan is not supported because NaNs cannot be represented in WGSL");
+                 case spv::Op::OpIsInf:
+-                    return Failure(
+-                        "IsInf is not supported because Infinities cannot be represented in WGSL");
++                    TINT_CHECK_RESULT(EmitIsNanInf(inst));
++                    break;
+                 default:
+                     return Failure("unhandled SPIR-V instruction: " +
+                                    std::string(spv::OpToString(inst.opcode())) + " (val = " +
 @@ -3563,6 +3580,11 @@ class Parser {
  
      void EmitImage(const spvtools::opt::Instruction& inst) {
@@ -787,7 +810,7 @@ index bc9906357..48930e733 100644
 +        args.Push(Literal(out_mask));
 +        if (literal_mask & kBias) {
 +            i++;
-+        }
+         }
 +        if (literal_mask & kLod) {
 +            i++;
 +        }
@@ -796,7 +819,7 @@ index bc9906357..48930e733 100644
 +        }
 +        if (out_mask & kLod) {
 +            args.Push(b_.Constant(core::f32(0.0f)));
-         }
++        }
 +        PushImageOperands(inst, i, literal_mask & ~(kBias | kLod | kGrad), one_d, args);
  
          Emit(b_.Call<spirv::ir::BuiltinCall>(Type(inst.type_id()), fn, args), inst.result_id());
@@ -942,7 +965,185 @@ index bc9906357..48930e733 100644
  
          auto* ty = Type(inst.type_id());
          Emit(b_.CallExplicit<spirv::ir::BuiltinCall>(
-@@ -4669,6 +5329,28 @@ class Parser {
+@@ -3855,6 +4515,177 @@ class Parser {
+         EmitOrAdd(b_.Bitcast(ty, val), inst.result_id());
+     }
+ 
++    /// Switch cases that fall through into the next, which the IR can't express: each
++    /// fallthrough branch goes instead to a copy of the case it falls into. Copies that fall
++    /// through again are copied in the next round.
++    void CopyFallthroughCases() {
++        using spvtools::opt::BasicBlock;
++        using spvtools::opt::Instruction;
++        using spvtools::opt::Operand;
++        auto* ctx = spirv_context_.get();
++        for (int round = 0; round < 64; round++) {
++            bool changed = false;
++            for (auto& fn : *ctx->module()) {
++                std::vector<BasicBlock*> switches;
++                for (auto& bb : fn) {
++                    if (bb.terminator()->opcode() == spv::Op::OpSwitch) {
++                        switches.push_back(&bb);
++                    }
++                }
++                if (switches.empty()) {
++                    continue;
++                }
++                auto* dom = ctx->GetDominatorAnalysis(&fn);
++                std::unordered_map<uint32_t, BasicBlock*> blocks;
++                for (auto& bb : fn) {
++                    blocks[bb.id()] = &bb;
++                }
++                struct Edge {
++                    BasicBlock* from;
++                    BasicBlock* to;
++                    std::vector<BasicBlock*> region;
++                };
++                std::vector<Edge> edges;
++                for (auto* sw : switches) {
++                    uint32_t merge = sw->MergeBlockIdIfAny();
++                    std::unordered_set<uint32_t> cases;
++                    sw->ForEachSuccessorLabel([&](uint32_t id) {
++                        if (id != merge) {
++                            cases.insert(id);
++                        }
++                    });
++                    for (auto& bb : fn) {
++                        if (&bb == sw) {
++                            continue;
++                        }
++                        bb.ForEachSuccessorLabel([&](uint32_t id) {
++                            if (!cases.count(id) || dom->Dominates(id, bb.id())) {
++                                return;
++                            }
++                            Edge e{&bb, blocks[id], {}};
++                            for (auto& r : fn) {
++                                if (dom->Dominates(id, r.id())) {
++                                    e.region.push_back(&r);
++                                }
++                            }
++                            edges.push_back(std::move(e));
++                        });
++                    }
++                }
++                for (auto& e : edges) {
++                    changed = true;
++                    std::unordered_map<uint32_t, uint32_t> ids;
++                    std::unordered_set<uint32_t> in_region;
++                    for (auto* r : e.region) {
++                        in_region.insert(r->id());
++                        ids[r->id()] = ctx->TakeNextId();
++                        for (auto& inst : *r) {
++                            if (inst.HasResultId()) {
++                                ids[inst.result_id()] = ctx->TakeNextId();
++                            }
++                        }
++                    }
++                    auto map = [&](uint32_t* id) {
++                        auto it = ids.find(*id);
++                        if (it != ids.end()) {
++                            *id = it->second;
++                        }
++                    };
++                    uint32_t from = e.from->id(), to = e.to->id();
++                    for (auto* r : e.region) {
++                        std::unique_ptr<BasicBlock> copy(r->Clone(ctx));
++                        copy->GetLabelInst()->SetResultId(ids[r->id()]);
++                        for (auto& inst : *copy) {
++                            if (inst.HasResultId()) {
++                                inst.SetResultId(ids[inst.result_id()]);
++                            }
++                        }
++                        if (r == e.to) {
++                            // The copy's one predecessor is the branch that falls into it.
++                            copy->ForEachPhiInst([&](Instruction* phi) {
++                                for (uint32_t i = phi->NumInOperands(); i >= 2; i -= 2) {
++                                    if (phi->GetSingleWordInOperand(i - 1) != from) {
++                                        phi->RemoveInOperand(i - 1);
++                                        phi->RemoveInOperand(i - 2);
++                                    }
++                                }
++                            });
++                        }
++                        copy->ForEachInst([&](Instruction* inst) { inst->ForEachInId(map); });
++                        copy->SetParent(&fn);
++                        fn.InsertBasicBlockBefore(std::move(copy), e.to);
++                        // Phis where the region leaves gain the copy's edges.
++                        r->ForEachSuccessorLabel([&](uint32_t succ) {
++                            if (in_region.count(succ) || !blocks.count(succ)) {
++                                return;
++                            }
++                            blocks[succ]->ForEachPhiInst([&](Instruction* phi) {
++                                uint32_t n = phi->NumInOperands();
++                                for (uint32_t i = 0; i + 1 < n; i += 2) {
++                                    if (phi->GetSingleWordInOperand(i + 1) != r->id()) {
++                                        continue;
++                                    }
++                                    uint32_t v = phi->GetSingleWordInOperand(i);
++                                    auto it = ids.find(v);
++                                    phi->AddOperand(Operand(SPV_OPERAND_TYPE_ID,
++                                                            {it != ids.end() ? it->second : v}));
++                                    phi->AddOperand(Operand(SPV_OPERAND_TYPE_ID, {ids[r->id()]}));
++                                }
++                            });
++                        });
++                    }
++                    // The case fallen into loses that predecessor.
++                    e.to->ForEachPhiInst([&](Instruction* phi) {
++                        for (uint32_t i = phi->NumInOperands(); i >= 2; i -= 2) {
++                            if (phi->GetSingleWordInOperand(i - 1) == from) {
++                                phi->RemoveInOperand(i - 1);
++                                phi->RemoveInOperand(i - 2);
++                            }
++                        }
++                    });
++                    e.from->ForEachSuccessorLabel([&](uint32_t* id) {
++                        if (*id == to) {
++                            *id = ids[to];
++                        }
++                    });
++                }
++            }
++            if (!changed) {
++                break;
++            }
++            ctx->InvalidateAnalysesExceptFor(spvtools::opt::IRContext::kAnalysisNone);
++        }
++    }
++
++    /// WGSL has no NaNs or infinities, but their bits get through: IsNan and IsInf test
++    /// the bits of 32-bit floats.
++    Result<SuccessType> EmitIsNanInf(const spvtools::opt::Instruction& inst) {
++        auto* v = Value(inst.GetSingleWordInOperand(0));
++        const core::type::Type* uty = ty_.u32();
++        if (auto* vec = v->Type()->As<core::type::Vector>()) {
++            if (!vec->Type()->Is<core::type::F32>()) {
++                return Failure("IsNan and IsInf of a type other than f32");
++            }
++            uty = ty_.vec(ty_.u32(), vec->Width());
++        } else if (!v->Type()->Is<core::type::F32>()) {
++            return Failure("IsNan and IsInf of a type other than f32");
++        }
++        auto* bits = b_.Bitcast(uty, v);
++        EmitWithoutSpvResult(bits);
++        auto k = [&](uint32_t x) -> core::ir::Value* {
++            return uty->Is<core::type::Vector>() ? b_.Splat(uty, core::u32(x))
++                                                 : b_.Constant(core::u32(x));
++        };
++        auto* mag = b_.And(bits, k(0x7fffffffu));
++        EmitWithoutSpvResult(mag);
++        auto* inf = k(0x7f800000u);
++        core::ir::Value* r = inst.opcode() == spv::Op::OpIsInf ? b_.Equal(mag, inf)
++                                                                : b_.GreaterThan(mag, inf);
++        AddValue(inst.result_id(), r);
++        EmitWithoutSpvResult(r);
++        return Success;
++    }
++
+     core::ir::ControlInstruction* StopWalkingAt(uint32_t id) {
+         auto iter = walk_stop_blocks_.find(id);
+         if (iter != walk_stop_blocks_.end()) {
+@@ -4669,6 +5500,28 @@ class Parser {
      /// @param inst the SPIR-V instruction for OpAccessChain
      void EmitAccess(const spvtools::opt::Instruction& inst) {
          Vector indices = Args(inst, 3);
@@ -971,7 +1172,7 @@ index bc9906357..48930e733 100644
          auto* base = Value(inst.GetSingleWordOperand(2));
  
          if (indices.IsEmpty()) {
-@@ -4864,6 +5546,7 @@ class Parser {
+@@ -4864,6 +5717,7 @@ class Parser {
          std::optional<uint32_t> binding;
          core::Access access_mode = core::Access::kUndefined;
          core::IOAttributes io_attributes;
@@ -979,7 +1180,7 @@ index bc9906357..48930e733 100644
          auto interpolation = [&]() -> core::Interpolation& {
              // Create the interpolation field with the default values on first call.
              if (!io_attributes.interpolation.has_value()) {
-@@ -4904,6 +5587,11 @@ class Parser {
+@@ -4904,6 +5758,11 @@ class Parser {
                  case spv::Decoration::Location:
                      io_attributes.location = deco->GetSingleWordOperand(2);
                      break;
@@ -991,7 +1192,7 @@ index bc9906357..48930e733 100644
                  case spv::Decoration::NoPerspective:
                      interpolation().type = core::InterpolationType::kLinear;
                      break;
-@@ -4931,6 +5619,10 @@ class Parser {
+@@ -4931,6 +5790,10 @@ class Parser {
              }
          }
  
@@ -1002,7 +1203,7 @@ index bc9906357..48930e733 100644
          if (io_attributes.interpolation.has_value()) {
              // WGSL requires that '@interpolate(flat)' needs to be paired with '@location', however
              // SPIR-V requires all fragment shader integer Inputs are 'flat'. If the decorations do
-@@ -4965,6 +5657,34 @@ class Parser {
+@@ -4965,6 +5828,34 @@ class Parser {
              }
          }
  
@@ -1037,7 +1238,7 @@ index bc9906357..48930e733 100644
          auto* var = b_.Var(element_ty);
          if (inst.NumOperands() > 3) {
              var->SetInitializer(Value(inst.GetSingleWordOperand(3)));
-@@ -5040,6 +5760,12 @@ class Parser {
+@@ -5040,6 +5931,12 @@ class Parser {
      Hashmap<uint32_t, uint32_t, 4> max_binding;
      /// A map of binding point to the count of usages
      Hashmap<BindingPoint, uint32_t, 4> used_bindings;
