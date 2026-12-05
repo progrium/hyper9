@@ -135,6 +135,26 @@ pub fn pagesFor(eng: engine.Engine, file: locks.Key, index: u64, fd: u31, path: 
 
 /// Pages.release: no Mm maps `p`, so it goes (written back if it could
 /// have been written), unless another mapping took it meanwhile.
+/// Opens the file whose pages `p` are, if they're this table's: through
+/// its write-back post, or its path, for mremap to map more of it. Null
+/// if `p` isn't a shared file mapping's or the file can't be opened.
+pub fn reopen(p: *mm.Pages, writable: bool) ?u31 {
+    if (p.release != &released) return null;
+    const e: *Entry = @ptrCast(@alignCast(p.file orelse return null));
+    var nb: [256]u8 = undefined;
+    lock();
+    const name = if (e.post_len != 0) e.post[0..e.post_len] else e.path;
+    const ok = name.len < nb.len;
+    if (ok) {
+        @memcpy(nb[0..name.len], name);
+        nb[name.len] = 0;
+    }
+    mutex.unlock();
+    if (!ok) return null;
+    const fd = kern.open(nb[0..name.len :0], if (writable) kern.ORDWR else kern.OREAD) catch return null;
+    return @intCast(fd);
+}
+
 fn released(p: *mm.Pages) void {
     const e: *Entry = @ptrCast(@alignCast(p.file.?));
     lock();
