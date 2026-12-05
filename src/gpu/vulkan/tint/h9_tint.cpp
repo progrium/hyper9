@@ -113,6 +113,21 @@ void StorageUniforms(core::ir::Module& mod, const uint32_t* bps, uint32_t count)
     }
 }
 
+// Makes the vertex outputs at the locations in `mask` flat.
+void FlatOutputs(core::ir::Module& mod, uint32_t mask) {
+    core::Interpolation flat{core::InterpolationType::kFlat, core::InterpolationSampling::kUndefined};
+    for (auto* fn : mod.functions) {
+        if (!fn->IsVertex()) continue;
+        if (auto* str = fn->ReturnType()->As<core::type::Struct>()) {
+            for (auto* m : str->Members()) {
+                auto loc = m->Attributes().location;
+                if (loc && *loc < 32 && (mask & (1u << *loc)))
+                    const_cast<core::type::StructMember*>(m)->SetInterpolation(flat);
+            }
+        }
+    }
+}
+
 h9_tint_dim Dim(inspector::ResourceBinding::TextureDimension d) {
     using D = inspector::ResourceBinding::TextureDimension;
     switch (d) {
@@ -190,6 +205,7 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(cons
         return -1;
     }
     if (flags & H9_TINT_FLIP_Y) FlipY(ir.Get());
+    if (opts->flat_outputs) FlatOutputs(ir.Get(), opts->flat_outputs);
     if (opts->storage_uniform_count)
         StorageUniforms(ir.Get(), opts->storage_uniforms, opts->storage_uniform_count);
 
@@ -228,7 +244,8 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(cons
     for (auto& v : ep.output_variables)
         if (v.attributes.location) out->output_locations |= 1u << *v.attributes.location;
     for (auto& v : ep.input_variables) {
-        if (v.interpolation_type == inspector::InterpolationType::kFlat) out->flat_inputs = 1;
+        if (v.interpolation_type == inspector::InterpolationType::kFlat && v.attributes.location)
+            out->flat_inputs |= 1u << *v.attributes.location;
         if (v.attributes.location) out->input_locations |= 1u << *v.attributes.location;
     }
     if (ep.workgroup_size) {

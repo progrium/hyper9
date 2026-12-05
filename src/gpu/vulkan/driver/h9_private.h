@@ -46,6 +46,9 @@
 #define H9_MAX_RTS 8
 #define H9_MAX_PUSH 128
 #define H9_VARIANT_NOFLIP (1ull << 63)
+/* Indexed strips: WebGPU's pipeline names the index format. */
+#define H9_VARIANT_STRIP16 (1ull << 62)
+#define H9_VARIANT_STRIP32 (1ull << 61)
 #define H9_BINDING_LIMIT H9_TINT_SAMPLER_OFFSET
 
 static inline WGPUStringView
@@ -79,6 +82,7 @@ enum h9_rewrite {
 struct h9_shader_layout {
    uint32_t samplers[256], sampler_count;
    uint32_t storage_uniforms[128], storage_uniform_count;
+   uint32_t flat_outputs;  /* the vertex shader's, from the fragment shader */
 };
 
 struct h9_physical_device {
@@ -119,6 +123,8 @@ struct h9_device {
    struct list_head host_images;  /* struct h9_image, host_link */
    WGPUComputePipeline rewrite_pipeline, query_copy_pipeline;
    WGPUBindGroupLayout query_copy_bgl;
+   WGPUComputePipeline repack_pipeline;
+   WGPUBindGroupLayout repack_bgl;
    WGPUBindGroupLayout rewrite_bgl;
    bool lost;
 };
@@ -248,6 +254,7 @@ struct h9_bgl_entry {
    bool sampler_half;         /* the sampler of a combined image sampler */
    bool dynamic;
    int32_t dynamic_index;
+   uint64_t min_size;         /* buffers: the size the shaders' types need */
 };
 
 struct h9_group {
@@ -296,6 +303,11 @@ struct h9_pipeline {
    bool has_ds;
    uint32_t vbuf_count;
    uint32_t vbuf_strides[H9_MAX_VBUFS];
+   /* Each WebGPU vertex buffer's Vulkan binding, and the offset added to
+    * the binding's: a binding whose attributes reach past its stride,
+    * which WebGPU forbids, takes a buffer per attribute. */
+   uint32_t vslot_binding[H9_MAX_VBUFS];
+   uint32_t vslot_offset[H9_MAX_VBUFS];
    VkPrimitiveTopology topology;
    /* Draws whose indices h9_rewrite_indices rewrites, for triangle fans
     * and the last vertex provoking: H9_REWRITE_*, or 0. */

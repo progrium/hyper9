@@ -305,6 +305,10 @@ h9_descriptor_set_bind_group(struct h9_device *dev, struct h9_descriptor_set *se
          e->buffer = d->buffer->buf;
          e->offset = d->offset;
          uint64_t range = d->range == VK_WHOLE_SIZE ? d->buffer->vk.size - d->offset : d->range;
+         /* WebGPU wants the binding at least as large as the shader's
+          * type, padding included, where Vulkan only checks accesses;
+          * and storage bindings a multiple of 4 bytes. */
+         range = align64(MAX2(range, ge->min_size), 4);
          e->size = MIN2(range, d->buffer->wsize - d->offset);
       } else if (d && d->view) {
          e->textureView = d->view->view;
@@ -391,13 +395,14 @@ h9_tint_options(const struct h9_shader_layout *sl, uint32_t flags)
       .storage_uniforms = sl->storage_uniforms,
       .storage_uniform_count = sl->storage_uniform_count,
       .flags = flags,
+      .flat_outputs = sl->flat_outputs,
    };
 }
 
 static WGPUShaderModule
 h9_compile(struct h9_device *dev, struct vk_pipeline_layout *layout,
            const VkPipelineShaderStageCreateInfo *st, enum h9_tint_stage stage,
-           struct h9_tint_result *res, VkResult *result)
+           uint32_t flat_outputs, struct h9_tint_result *res, VkResult *result)
 {
    size_t words = 0;
    const uint32_t *spv = h9_stage_spirv(st, &words);
@@ -407,6 +412,7 @@ h9_compile(struct h9_device *dev, struct vk_pipeline_layout *layout,
    }
    struct h9_shader_layout sl;
    h9_shader_layout(dev, layout, &sl);
+   sl.flat_outputs = flat_outputs;
    struct h9_tint_options opts = h9_tint_options(&sl, H9_TINT_FLIP_Y);
    if (h9_tint_spirv_to_wgsl(spv, words, st->pName, stage, &opts, res) != 0) {
       fprintf(stderr, "h9vk: shader translation failed: %s\n", res->error);
@@ -475,7 +481,8 @@ h9_pipeline_build_layout(struct h9_device *dev, struct h9_pipeline *p,
          const struct h9_tint_resource *r = &res[s]->resources[i];
          unsigned j;
          for (j = 0; j < nm; j++)
-            if (merged[j].r.group == r->group && merged[j].r.binding == r->binding)
+            if (merged[j].r.group == r->group && merged[j].r.binding == r->binding &&
+                (merged[j].r.min_size = MAX2(merged[j].r.min_size, r->min_size), true))
                break;
          if (j == nm) {
             if (nm == ARRAY_SIZE(merged))
@@ -520,6 +527,7 @@ h9_pipeline_build_layout(struct h9_device *dev, struct h9_pipeline *p,
          ge->sampler_half = is_sampler_half;
          ge->vk_binding = is_sampler_half ? r->binding - H9_TINT_SAMPLER_OFFSET : r->binding;
          ge->dynamic_index = -1;
+         ge->min_size = r->type == H9_TINT_UNIFORM_BUFFER ? align64(r->min_size, 16) : r->min_size;
          VkDescriptorType vtype = sl && ge->vk_binding < sl->binding_count ?
             sl->bindings[ge->vk_binding].type : VK_DESCRIPTOR_TYPE_MAX_ENUM;
          if (h9_is_dynamic(vtype)) {
@@ -710,7 +718,7 @@ h9_create_compute(struct h9_device *dev, const VkComputePipelineCreateInfo *ci,
 
    struct h9_tint_result res;
    VkResult result;
-   WGPUShaderModule mod = h9_compile(dev, p->layout, &ci->stage, H9_TINT_STAGE_COMPUTE, &res, &result);
+   WGPUShaderModule mod = h9_compile(dev, p->layout, &ci->stage, H9_TINT_STAGE_COMPUTE, 0, &res, &result);
    if (!mod) {
       h9_tint_result_free(&res);
       h9_pipeline_free(dev, p, alloc);
@@ -886,7 +894,13 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
 
    VkResult result;
    struct h9_tint_result vres = { 0 }, fres = { 0 };
-   p->vs = h9_compile(dev, p->layout, vst, H9_TINT_STAGE_VERTEX, &vres, &result);
+   /* The fragment shader first, for the locations it reads flat. */
+   if (fst) {
+      p->fs = h9_compile(dev, p->layout, fst, H9_TINT_STAGE_FRAGMENT, 0, &fres, &result);
+      if (!p->fs)
+         goto fail;
+   }
+   p->vs = h9_compile(dev, p->layout, vst, H9_TINT_STAGE_VERTEX, fres.flat_inputs, &vres, &result);
    if (!p->vs)
       goto fail;
    {
@@ -897,11 +911,7 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
       p->vs_words = words;
       snprintf(p->vs_name, sizeof(p->vs_name), "%s", vst->pName);
       h9_shader_layout(dev, p->layout, &p->shader_layout);
-   }
-   if (fst) {
-      p->fs = h9_compile(dev, p->layout, fst, H9_TINT_STAGE_FRAGMENT, &fres, &result);
-      if (!p->fs)
-         goto fail;
+      p->shader_layout.flat_outputs = fres.flat_inputs;
    }
    struct h9_tint_result *resv[2] = { &vres, &fres };
    WGPUShaderStage visv[2] = { WGPUShaderStage_Vertex, WGPUShaderStage_Fragment };
@@ -950,20 +960,37 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
    p->vertex.constantCount = nvc;
    p->vertex.constants = p->vs_constants;
    if (vi) {
-      uint32_t nattr = 0;
+      uint32_t nattr = 0, nb = 0;
+      const VkVertexInputBindingDescription *binds[H9_MAX_VBUFS] = { 0 };
       for (uint32_t i = 0; i < vi->vertexBindingDescriptionCount; i++) {
-         const VkVertexInputBindingDescription *b = &vi->pVertexBindingDescriptions[i];
-         if (b->binding >= H9_MAX_VBUFS)
-            continue;
-         p->vbuf_count = MAX2(p->vbuf_count, b->binding + 1);
-         p->vbufs[b->binding].arrayStride = b->stride;
-         p->vbufs[b->binding].stepMode = b->inputRate == VK_VERTEX_INPUT_RATE_INSTANCE ?
-            WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
-         p->vbuf_strides[b->binding] = b->stride;
+         const VkVertexInputBindingDescription *bd = &vi->pVertexBindingDescriptions[i];
+         if (bd->binding < H9_MAX_VBUFS) {
+            binds[bd->binding] = bd;
+            nb = MAX2(nb, bd->binding + 1);
+         }
       }
-      /* Attributes grouped by binding, as WebGPU lists them. */
-      for (uint32_t b = 0; b < p->vbuf_count; b++) {
-         p->vbufs[b].attributes = &p->attrs[nattr];
+      /* Slots for bindings 0..nb-1 keep their numbers; split bindings
+       * put their second and later attributes after them. */
+      uint32_t extra = nb;
+      p->vbuf_count = nb;
+      for (uint32_t b = 0; b < nb; b++) {
+         const VkVertexInputBindingDescription *bd = binds[b];
+         WGPUVertexStepMode step = bd && bd->inputRate == VK_VERTEX_INPUT_RATE_INSTANCE ?
+            WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
+         uint32_t stride = bd ? bd->stride : 0;
+         bool fits = true;
+         for (uint32_t i = 0; i < vi->vertexAttributeDescriptionCount; i++) {
+            const VkVertexInputAttributeDescription *a = &vi->pVertexAttributeDescriptions[i];
+            if (a->binding == b && (vres.input_locations & (1u << a->location)) && stride &&
+                a->offset + vk_format_get_blocksize(a->format) > stride)
+               fits = false;
+         }
+         p->vbufs[b] = (WGPUVertexBufferLayout){ .arrayStride = stride, .stepMode = step,
+                                                 .attributes = &p->attrs[nattr] };
+         p->vslot_binding[b] = b;
+         p->vslot_offset[b] = 0;
+         p->vbuf_strides[b] = stride;
+         bool first = true;
          for (uint32_t i = 0; i < vi->vertexAttributeDescriptionCount; i++) {
             const VkVertexInputAttributeDescription *a = &vi->pVertexAttributeDescriptions[i];
             if (a->binding != b || nattr >= ARRAY_SIZE(p->attrs))
@@ -971,13 +998,27 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
             if (!(vres.input_locations & (1u << a->location)))
                continue;
             const struct h9_format *f = h9_format(a->format);
-            p->attrs[nattr] = (WGPUVertexAttribute){
+            WGPUVertexAttribute attr = {
                .format = f ? f->vtx : WGPUVertexFormat_Float32x4,
-               .offset = a->offset,
+               .offset = fits ? a->offset : 0,
                .shaderLocation = a->location,
             };
-            p->vbufs[b].attributeCount++;
-            nattr++;
+            uint32_t slot = b;
+            if (!fits && !first) {
+               if (extra >= H9_MAX_VBUFS)
+                  continue;
+               slot = extra++;
+               p->vbufs[slot] = (WGPUVertexBufferLayout){ .arrayStride = stride, .stepMode = step,
+                                                          .attributes = &p->attrs[nattr] };
+               p->vslot_binding[slot] = b;
+               p->vslot_offset[slot] = a->offset;
+               p->vbuf_count = MAX2(p->vbuf_count, slot + 1);
+            } else if (!fits) {
+               p->vslot_offset[b] = a->offset;
+            }
+            first = false;
+            p->attrs[nattr++] = attr;
+            p->vbufs[slot].attributeCount++;
          }
          if (p->vbufs[b].attributeCount == 0)
             p->vbufs[b].stepMode = WGPUVertexStepMode_Undefined;
@@ -1183,6 +1224,10 @@ h9_pipeline_variant(struct h9_device *dev, struct h9_pipeline *p, uint64_t key,
 
    WGPURenderPipelineDescriptor d = p->desc;
    WGPUDepthStencilState ds = p->ds;
+   if (key & H9_VARIANT_STRIP16)
+      d.primitive.stripIndexFormat = WGPUIndexFormat_Uint16;
+   if (key & H9_VARIANT_STRIP32)
+      d.primitive.stripIndexFormat = WGPUIndexFormat_Uint32;
    if (key & H9_VARIANT_NOFLIP) {
       if (!p->vs_noflip) {
          struct h9_tint_result res;
