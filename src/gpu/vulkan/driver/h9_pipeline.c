@@ -1130,6 +1130,8 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
                p->vslot_offset[b] = a->offset;
             }
             first = false;
+            p->vslot_span[slot] = MAX2(p->vslot_span[slot],
+                                       attr.offset + vk_format_get_blocksize(a->format));
             p->attrs[nattr++] = attr;
             p->vbufs[slot].attributeCount++;
          }
@@ -1137,8 +1139,49 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
             p->vbufs[b].stepMode = WGPUVertexStepMode_Undefined;
       }
    }
-   p->vertex.bufferCount = p->vbuf_count;
-   p->vertex.buffers = p->vbufs;
+   p->vbuf_merge = p->vbuf_count;
+   uint32_t wmax = MIN2(pdev->limits.maxVertexBuffers, H9_MAX_VBUFS);
+   if (p->vbuf_count > wmax && wmax >= 3) {
+      p->vbuf_merge = wmax - 2;
+      memcpy(p->wbufs, p->vbufs, sizeof(p->vbufs[0]) * p->vbuf_merge);
+      uint32_t nm = 0;
+      for (uint32_t g = 0; g < 2; g++) {
+         struct h9_vmerge *m = &p->vmerge[g];
+         WGPUVertexStepMode step = g ? WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
+         WGPUVertexBufferLayout *w = &p->wbufs[p->vbuf_merge + g];
+         *w = (WGPUVertexBufferLayout){ .stepMode = WGPUVertexStepMode_Undefined,
+                                        .attributes = &p->mattrs[nm] };
+         uint32_t base = 0;
+         bool strided = false;
+         for (uint32_t s = p->vbuf_merge; s < p->vbuf_count; s++) {
+            const WGPUVertexBufferLayout *v = &p->vbufs[s];
+            if (!v->attributeCount || v->stepMode != step)
+               continue;
+            m->slot[m->n] = s;
+            m->base[m->n] = base;
+            m->width[m->n] = align(p->vslot_span[s], 4);
+            strided |= p->vbuf_strides[p->vslot_binding[s]] != 0;
+            for (uint32_t k = 0; k < v->attributeCount && nm < ARRAY_SIZE(p->mattrs); k++) {
+               p->mattrs[nm] = v->attributes[k];
+               p->mattrs[nm].offset += base;
+               nm++;
+               w->attributeCount++;
+            }
+            base += m->width[m->n];
+            m->n++;
+         }
+         /* Bindings that all repeat one element stay that way. */
+         m->stride = strided ? base : 0;
+         if (m->n)
+            w->stepMode = step;
+         w->arrayStride = m->stride;
+      }
+      p->vertex.bufferCount = p->vbuf_merge + 2;
+      p->vertex.buffers = p->wbufs;
+   } else {
+      p->vertex.bufferCount = p->vbuf_count;
+      p->vertex.buffers = p->vbufs;
+   }
    d->vertex = p->vertex;
 
    /* Primitive */

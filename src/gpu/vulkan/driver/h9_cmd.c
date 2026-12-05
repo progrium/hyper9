@@ -229,6 +229,10 @@ struct h9_exec {
    /* Copies of vertex bindings WebGPU can't read in place, with strides
     * or offsets that aren't multiples of 4 (h9_vertex_repack). */
    WGPUBuffer vcopy[H9_MAX_VBUFS];
+   /* The merged copies of bindings past WebGPU's vertex buffers, and the
+    * pipeline they were made for (h9_vertex_merge). */
+   WGPUBuffer vmerge[2];
+   struct h9_pipeline *vmerge_pipe;
    struct h9_buffer *ibuf;
    uint64_t ibuf_offset;
    VkIndexType itype;
@@ -1659,11 +1663,63 @@ static bool h9_xfb_leave_pass(struct h9_exec *x);
 static void h9_xfb_reenter_pass(struct h9_exec *x, bool in_pass);
 
 static void
+h9_drop_vmerge(struct h9_exec *x)
+{
+   for (uint32_t g = 0; g < 2; g++) {
+      if (x->vmerge[g])
+         wgpuBufferRelease(x->vmerge[g]);
+      x->vmerge[g] = NULL;
+   }
+   x->vmerge_pipe = NULL;
+}
+
+static void
 h9_drop_vcopy(struct h9_exec *x, uint32_t b)
 {
    if (x->vcopy[b])
       wgpuBufferRelease(x->vcopy[b]);
    x->vcopy[b] = NULL;
+   h9_drop_vmerge(x);
+}
+
+/* Interleaves the bindings of a pipeline's merged slots into one buffer
+ * per step mode, each binding's elements at its base in the merged
+ * element. Their number is the most any of the bindings holds. */
+static void
+h9_vertex_merge(struct h9_exec *x, struct h9_pipeline *p)
+{
+   for (uint32_t g = 0; g < 2; g++) {
+      const struct h9_vmerge *m = &p->vmerge[g];
+      if (!m->n)
+         continue;
+      uint64_t rows = 1;
+      uint32_t width = 0;
+      for (uint32_t k = 0; k < m->n; k++) {
+         uint32_t s = m->slot[k], b = p->vslot_binding[s];
+         width += m->width[k];
+         uint32_t stride = p->vbuf_strides[b];
+         if (!x->vbuf[b] || !m->stride || !stride)
+            continue;
+         uint64_t off = x->vbuf_offset[b] + p->vslot_offset[s];
+         uint64_t size = x->vbuf[b]->vk.size;
+         if (size >= off + p->vslot_span[s])
+            rows = MAX2(rows, (size - off - p->vslot_span[s]) / stride + 1);
+      }
+      rows = MIN2(rows, 1u << 22);
+      uint64_t pitch = m->stride ? m->stride : width;
+      WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+      bd.size = MAX2(align64(rows * pitch, 4), 4);
+      bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+      x->vmerge[g] = wgpuDeviceCreateBuffer(x->dev->dev, &bd);
+      for (uint32_t k = 0; k < m->n; k++) {
+         uint32_t s = m->slot[k], b = p->vslot_binding[s];
+         if (!x->vbuf[b] || !m->width[k])
+            continue;
+         h9_repack(x, x->vbuf[b]->buf, x->vbuf_offset[b] + p->vslot_offset[s], p->vbuf_strides[b],
+                   x->vmerge[g], m->base[k], pitch, m->width[k], rows, bd.size);
+      }
+   }
+   x->vmerge_pipe = p;
 }
 
 /* WebGPU wants vertex strides and buffer offsets that are multiples of 4;
@@ -1680,14 +1736,19 @@ static void
 h9_vertex_repack(struct h9_exec *x, struct h9_pipeline *p)
 {
    uint32_t need = 0;
-   for (uint32_t i = 0; i < p->vbuf_count; i++) {
+   for (uint32_t i = 0; i < p->vbuf_merge; i++) {
       uint32_t b = p->vslot_binding[i];
       if (p->vbufs[i].attributeCount && !x->vcopy[b] && h9_vertex_unaligned(x, p, b))
          need |= 1u << b;
    }
-   if (!need)
+   bool merge = p->vbuf_merge < p->vbuf_count && x->vmerge_pipe != p;
+   if (!need && !merge)
       return;
    bool in_pass = h9_xfb_leave_pass(x);
+   if (merge) {
+      h9_drop_vmerge(x);
+      h9_vertex_merge(x, p);
+   }
    u_foreach_bit(b, need) {
       struct h9_buffer *buf = x->vbuf[b];
       uint64_t off = x->vbuf_offset[b];
@@ -1756,7 +1817,10 @@ h9_flush_draw(struct h9_exec *x, bool indexed, int pass)
       x->bound_rpipe = rp;
    }
    h9_bind_groups(x, 0, p);
-   for (uint32_t i = 0; i < p->vbuf_count; i++) {
+   for (uint32_t g = 0; p->vbuf_merge < p->vbuf_count && g < 2; g++)
+      if (x->vmerge[g])
+         wgpuRenderPassEncoderSetVertexBuffer(x->rp, p->vbuf_merge + g, x->vmerge[g], 0, WGPU_WHOLE_SIZE);
+   for (uint32_t i = 0; i < p->vbuf_merge; i++) {
       uint32_t b = p->vslot_binding[i];
       if (!p->vbufs[i].attributeCount || !x->vbuf[b])
          continue;

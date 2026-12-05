@@ -42,7 +42,7 @@
 #include "../tint/h9_tint.h"
 
 #define H9_MAX_SETS 4
-#define H9_MAX_VBUFS 8
+#define H9_MAX_VBUFS 16
 #define H9_MAX_RTS 8
 #define H9_MAX_PUSH 128
 #define H9_VARIANT_NOFLIP (1ull << 63)
@@ -340,6 +340,19 @@ struct h9_pipeline {
     * which WebGPU forbids, takes a buffer per attribute. */
    uint32_t vslot_binding[H9_MAX_VBUFS];
    uint32_t vslot_offset[H9_MAX_VBUFS];
+   uint32_t vslot_span[H9_MAX_VBUFS];  /* bytes its attributes reach */
+   /* WebGPU has fewer vertex buffers than Vulkan has bindings. Slots
+    * from vbuf_merge on are drawn from copies interleaved into WebGPU's
+    * last two buffers, one for each step mode (h9_vertex_merge); wbufs
+    * is the layout WebGPU sees. */
+   uint32_t vbuf_merge;
+   struct h9_vmerge {
+      uint32_t n, stride;
+      uint8_t slot[H9_MAX_VBUFS];
+      uint32_t base[H9_MAX_VBUFS], width[H9_MAX_VBUFS];
+   } vmerge[2];
+   WGPUVertexBufferLayout wbufs[H9_MAX_VBUFS];
+   WGPUVertexAttribute mattrs[32];
    VkPrimitiveTopology topology;
    /* Draws whose indices h9_rewrite_indices rewrites, for triangle fans
     * and the last vertex provoking: H9_REWRITE_*, or 0. */
