@@ -3034,7 +3034,9 @@ fn startH9wlWith(g: *GfxRun, paths: [2][]const u8, cmd: []const u8, prog: []cons
     const script = try std.fmt.bufPrint(&sb, "export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR; cd /mnt/term/cwd && exec env {s} -- {s}", .{ cmd, prog });
     g.script_buf = sb;
     g.script_argv = .{ "sh", "-c", g.script_buf[0..script.len] };
-    return g.start(.sud, .{ .guest = "/bin/sh", .argv = &g.script_argv, .linux_root = paths[1], .cwd = paths[0], .arch = .amd64, .gpu = true, .timeout_s = 60 });
+    // sud on Linux; elsewhere (an Intel Mac) the emulator runs amd64.
+    const kind: engine.Choice = if (builtin.os.tag == .linux) .sud else .hcpu;
+    return g.start(kind, .{ .guest = "/bin/sh", .argv = &g.script_argv, .linux_root = paths[1], .cwd = paths[0], .arch = .amd64, .gpu = true, .timeout_s = 60 });
 }
 
 /// Waits up to `ms` for the screen's pixel at x, y to be `want`.

@@ -22,6 +22,30 @@ const hc = @import("host_libc");
 const accmode: c_int = hc.O_WRONLY | hc.O_RDWR;
 const fs = @import("devfs.zig");
 
+/// The host's stat and directory calls. macOS x86_64 has two of each,
+/// for 32-bit and 64-bit inodes, and its headers pick the 64-bit one,
+/// which struct stat and struct dirent are, with an asm label
+/// (`fstat$INODE64`) that translate-c drops, so hc's names reach the
+/// 32-bit calls. arm64 Macs have only the one.
+const hs = if (builtin.os.tag == .macos and builtin.cpu.arch == .x86_64) struct {
+    const fstat = inode64(hc.fstat, "fstat");
+    const fstatat = inode64(hc.fstatat, "fstatat");
+    const lstat = inode64(hc.lstat, "lstat");
+    const stat = inode64(hc.stat, "stat");
+    const fdopendir = inode64(hc.fdopendir, "fdopendir");
+    const readdir = inode64(hc.readdir, "readdir");
+    fn inode64(comptime f: anytype, comptime name: []const u8) *const @TypeOf(f) {
+        return @extern(*const @TypeOf(f), .{ .name = name ++ "$INODE64" });
+    }
+} else struct {
+    const fstat = hc.fstat;
+    const fstatat = hc.fstatat;
+    const lstat = hc.lstat;
+    const stat = hc.stat;
+    const fdopendir = hc.fdopendir;
+    const readdir = hc.readdir;
+};
+
 const port = kern;
 const c = kern.c;
 const dev = kern.dev;
@@ -72,10 +96,10 @@ extern fn h9_fs_linkwalk() c_int;
 // web host's trees are WASI preopens, opened by path.
 const beneath = if (wasi) struct {
     fn stat(p: [*:0]const u8, st: *Stat) c_int {
-        return hc.stat(p, st);
+        return hs.stat(p, st);
     }
     fn lstat(p: [*:0]const u8, st: *Stat) c_int {
-        return hc.lstat(p, st);
+        return hs.lstat(p, st);
     }
     fn readlink(p: [*:0]const u8, buf: [*]u8, n: usize) isize {
         return hc.readlink(p, buf, n);
@@ -363,7 +387,7 @@ fn fsattach(spec: [*:0]const u8) Error!*Chan {
         contained = true;
     }
     var st: Stat = undefined;
-    if (hc.stat("/", &st) < 0) return oserr();
+    if (hs.stat("/", &st) < 0) return oserr();
 
     const ch = dev.devattach('U', spec);
     const uif: *Ufsinfo = @ptrCast(@alignCast(port.malloc(@sizeOf(Ufsinfo)).?));
@@ -553,7 +577,7 @@ fn hoststat(ch: *Chan, st: *Stat) Error!void {
     // An open file is the one its fd has, which a rename since may have
     // moved from its path (wstat); a dangling link (danglingwalk) has
     // only its own stat.
-    if (openfile(ch) and hc.fstat(uif.fd, st) == 0) return;
+    if (openfile(ch) and hs.fstat(uif.fd, st) == 0) return;
     if (ch.qid.type & fs.QTSYMLINK != 0) {
         // A link a Linux walk stopped at is itself, DMSYMLINK by its qid.
         if (beneath.lstat(uif.path, st) < 0) return oserr();
@@ -621,7 +645,7 @@ fn fsopen(ch: *Chan, mode: c_int) Error!*Chan {
         notes.h9_fs_notefd(fd, uif.path);
         try allowfd(fd, op);
         if (mode & c.ORCLOSE != 0) try allowfd(fd, Remove);
-        uif.dir = @as(?*hc.DIR, hc.fdopendir(fd)) orelse return oserr();
+        uif.dir = @as(?*hc.DIR, hs.fdopendir(fd)) orelse return oserr();
     } else if (isfifo(uif.mode)) {
         // A host FIFO is opened only to check it, without waiting for the
         // other end, and never read or written (fsread, fswrite): a Linux
@@ -685,11 +709,11 @@ fn fscreate(ch: *Chan, name: [*:0]const u8, mode: c_int, perm: c_uint) Error!*Ch
             errdefer _ = hc.close(dirfd);
             notes.h9_fs_notefdat(dirfd, dfd, name);
             try allowfd(dirfd, Create);
-            dir = @as(?*hc.DIR, hc.fdopendir(dirfd)) orelse return oserr();
+            dir = @as(?*hc.DIR, hs.fdopendir(dirfd)) orelse return oserr();
         }
         // dir now owns the fd; this isn't a file fd.
         errdefer _ = hc.closedir(dir);
-        if (hc.fstatat(dfd, name, &st, 0) < 0) return oserr();
+        if (hs.fstatat(dfd, name, &st, 0) < 0) return oserr();
     } else {
         // POSIX specifies that O_TRUNC with O_RDONLY is undefined.
         // OpenBSD chooses to return an error.
@@ -705,7 +729,7 @@ fn fscreate(ch: *Chan, name: [*:0]const u8, mode: c_int, perm: c_uint) Error!*Ch
         notes.h9_fs_notefdat(fd, dfd, name);
         try allowfd(fd, Create);
         if (hc.ftruncate(fd, 0) < 0) return oserr();
-        if (hc.fstat(fd, &st) < 0) return oserr();
+        if (hs.fstat(fd, &st) < 0) return oserr();
     }
     // The parent's mode has no permission bits to inherit on the web host.
     if (wasi) wmodeset(&st, perm & 0o777);
@@ -830,7 +854,7 @@ fn fswstat(ch: *Chan, buf: [*]u8, n: c_int) Error!c_int {
         if (opfd >= 0) _ = hc.close(opfd);
         if (nfd >= 0) _ = hc.close(nfd);
     }
-    if (openfile(ch) and hc.fstat(uif.fd, &fdst) == 0 and
+    if (openfile(ch) and hs.fstat(uif.fd, &fdst) == 0 and
         (beneath.stat(uif.path, &st) < 0 or st.st_dev != fdst.st_dev or st.st_ino != fdst.st_ino))
     {
         const fl = hc.fcntl(uif.fd, hc.F_GETFL);
@@ -863,11 +887,11 @@ fn fswstat(ch: *Chan, buf: [*]u8, n: c_int) Error!c_int {
     if (opfd >= 0) {
         notes.h9_fs_notefd(opfd, uif.path);
         try allowfd(opfd, Write);
-        if (hc.fstat(opfd, &st) < 0) return oserr();
+        if (hs.fstat(opfd, &st) < 0) return oserr();
     }
     if (nfd >= 0) {
         try allowat(nfd, nbz, Write);
-        if (hc.fstatat(nfd, nbz, &st, hc.AT_SYMLINK_NOFOLLOW) < 0) return oserr();
+        if (hs.fstatat(nfd, nbz, &st, hc.AT_SYMLINK_NOFOLLOW) < 0) return oserr();
         if (islnk(st.st_mode)) return oserrOf(hc.EACCES);
     }
     const setmode = ~d.mode != 0 and dmode & 0o777 != stmode(&st);
@@ -911,7 +935,7 @@ fn fswstat(ch: *Chan, buf: [*]u8, n: c_int) Error!c_int {
         try allowat(dfd, d.name, Create);
         try allowat(dfd, bz, Rename);
         var tst: Stat = undefined;
-        if (hc.fstatat(dfd, d.name, &tst, hc.AT_SYMLINK_NOFOLLOW) >= 0) return port.kerror(&port.Eexist);
+        if (hs.fstatat(dfd, d.name, &tst, hc.AT_SYMLINK_NOFOLLOW) >= 0) return port.kerror(&port.Eexist);
         if (hc.renameat(dfd, bz, dfd, d.name) < 0) return oserr();
 
         const own = span(ownpath(uif));
@@ -967,7 +991,7 @@ fn p9readdir(name: *[name_max + 1]u8, uif: *Ufsinfo) bool {
         uif.nextname[0] = 0;
         return true;
     }
-    const de: *hc.struct_dirent = @as(?*hc.struct_dirent, hc.readdir(uif.dir)) orelse return false;
+    const de: *hc.struct_dirent = @as(?*hc.struct_dirent, hs.readdir(uif.dir)) orelse return false;
     // A flexible array on WASI, which translate-c makes a function.
     const dn: [*:0]const u8 = if (@hasField(hc.struct_dirent, "_d_name")) @ptrCast(de.d_name()) else @ptrCast(&de.d_name);
     const s = std.mem.sliceTo(dn, 0);

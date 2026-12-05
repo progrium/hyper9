@@ -35,7 +35,11 @@ pub fn addSteps(b: *std.Build) void {
     const root_path = fromRoot(b, ".local/linux/gui-amd64");
     const client = b.option([]const u8, "gpu-client", "libwebgpu_h9 for amd64 musl, for h9wl (default zig-out/gpu-client/amd64-musl)") orelse
         fromRoot(b, "zig-out/gpu-client/amd64-musl");
-    const dawn_inc = fromRoot(b, ".local/dawn/x86_64-linux-gnu/include");
+    // webgpu.h is the same in every target's Dawn, so any built one does.
+    const dawn_inc = for ([_][]const u8{ "x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-macos", "aarch64-macos" }) |t| {
+        const d = fromRoot(b, b.fmt(".local/dawn/{s}/include", .{t}));
+        if (exists(b, d)) break d;
+    } else fromRoot(b, ".local/dawn/x86_64-linux-gnu/include");
     for ([_][2][]const u8{
         .{ root_path, "run scripts/fetch.sh gui for h9wl's Linux root" },
         .{ b.pathJoin(&.{ client, "libwebgpu_h9.so" }), "run zig build gpu-client, or pass -Dgpu-client=DIR" },
