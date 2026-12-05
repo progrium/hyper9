@@ -84,7 +84,12 @@ h9_add_enqueue_cmd_entrypoints(struct vk_device_dispatch_table *disp)
 #undef E
 }
 
-/* ---- queries (accepted, results are zero) ---- */
+/* ---- queries ----
+ *
+ * Occlusion queries are WebGPU occlusion query sets, begun and ended in
+ * the render pass (restarted with the pool's set when it has another),
+ * resolved after each submit and read back into the pool's results.
+ * Timestamp queries are accepted and read zero. */
 
 VKAPI_ATTR VkResult VKAPI_CALL
 h9_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *ci,
@@ -97,6 +102,17 @@ h9_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *ci,
    if (!pool)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    pool->results = calloc(ci->queryCount, sizeof(uint64_t));
+   pool->avail = calloc(ci->queryCount, sizeof(bool));
+   if (ci->queryType == VK_QUERY_TYPE_OCCLUSION) {
+      WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+      qd.type = WGPUQueryType_Occlusion;
+      qd.count = ci->queryCount;
+      pool->set = wgpuDeviceCreateQuerySet(dev->dev, &qd);
+      WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+      bd.size = align64((uint64_t)ci->queryCount * 8, 256);
+      bd.usage = WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc | WGPUBufferUsage_Storage;
+      pool->resolve = wgpuDeviceCreateBuffer(dev->dev, &bd);
+   }
    *pPool = h9_query_pool_to_handle(pool);
    return VK_SUCCESS;
 }
@@ -108,7 +124,13 @@ h9_DestroyQueryPool(VkDevice _device, VkQueryPool _pool, const VkAllocationCallb
    VK_FROM_HANDLE(h9_query_pool, pool, _pool);
    if (!pool)
       return;
+   if (pool->set) {
+      wgpuQuerySetDestroy(pool->set);
+      wgpuQuerySetRelease(pool->set);
+      wgpuBufferRelease(pool->resolve);
+   }
    free(pool->results);
+   free(pool->avail);
    vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
 }
 
@@ -117,28 +139,50 @@ h9_GetQueryPoolResults(VkDevice device, VkQueryPool _pool, uint32_t first, uint3
                        size_t dataSize, void *pData, VkDeviceSize stride, VkQueryResultFlags flags)
 {
    VK_FROM_HANDLE(h9_query_pool, pool, _pool);
+   VkResult result = VK_SUCCESS;
    for (uint32_t i = 0; i < count; i++) {
       char *dst = (char *)pData + i * stride;
-      uint64_t v = pool->results[first + i];
+      uint32_t q = first + i;
+      /* Submits finish before vkQueueSubmit returns, so a query that
+       * isn't available now never will be without another submit. */
+      bool avail = pool->avail[q] || pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
+      bool write = avail || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
+      if (!avail)
+         result = VK_NOT_READY;
+      uint64_t v = pool->results[q];
       if (flags & VK_QUERY_RESULT_64_BIT) {
-         ((uint64_t *)dst)[0] = v;
+         if (write)
+            ((uint64_t *)dst)[0] = v;
          if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-            ((uint64_t *)dst)[1] = 1;
+            ((uint64_t *)dst)[1] = avail;
       } else {
-         ((uint32_t *)dst)[0] = (uint32_t)v;
+         if (write)
+            ((uint32_t *)dst)[0] = (uint32_t)v;
          if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-            ((uint32_t *)dst)[1] = 1;
+            ((uint32_t *)dst)[1] = avail;
       }
    }
-   return VK_SUCCESS;
+   return result;
 }
 
 VKAPI_ATTR void VKAPI_CALL
 h9_ResetQueryPool(VkDevice device, VkQueryPool _pool, uint32_t first, uint32_t count)
 {
+   VK_FROM_HANDLE(h9_query_pool, pool, _pool);
+   for (uint32_t i = 0; i < count; i++) {
+      pool->results[first + i] = 0;
+      pool->avail[first + i] = false;
+   }
 }
 
 /* ---- execution ---- */
+
+static void h9_map_cb(WGPUMapAsyncStatus status, WGPUStringView msg, void *u1, void *u2);
+
+struct h9_query_ref {
+   struct h9_query_pool *pool;
+   uint32_t q;
+};
 
 struct h9_exec {
    struct h9_device *dev;
@@ -172,6 +216,13 @@ struct h9_exec {
    uint8_t push[H9_MAX_PUSH];
 
    struct util_dynarray written;  /* struct h9_buffer * */
+
+   /* Occlusion queries: the set the render pass was begun with, the
+    * query running in it, and those ended in this submit. */
+   WGPUQuerySet occ_set;
+   struct h9_query_pool *active_pool;
+   uint32_t active_q;
+   struct util_dynarray ended;    /* struct h9_query_ref */
    bool warned_neg_viewport;
 };
 
@@ -188,6 +239,8 @@ static void
 h9_end_passes(struct h9_exec *x)
 {
    if (x->rp) {
+      if (x->active_pool)
+         wgpuRenderPassEncoderEndOcclusionQuery(x->rp);
       wgpuRenderPassEncoderEnd(x->rp);
       wgpuRenderPassEncoderRelease(x->rp);
       x->rp = NULL;
@@ -297,8 +350,13 @@ h9_begin_pass(struct h9_exec *x, const VkRenderingInfo *ri, uint32_t clear_mask,
       }
       rd.depthStencilAttachment = &ds;
    }
+   rd.occlusionQuerySet = x->occ_set;
    x->rp = wgpuCommandEncoderBeginRenderPass(x->enc, &rd);
    x->bound_rpipe = NULL;
+   /* A query running when the pass was split goes on in the new one,
+    * counting only what's drawn there. */
+   if (x->active_pool)
+      wgpuRenderPassEncoderBeginOcclusionQuery(x->rp, x->active_q);
 }
 
 static void
@@ -911,6 +969,336 @@ h9_rewrite_draw(struct h9_exec *x, bool indexed, uint32_t count, uint32_t instan
    wgpuBufferRelease(out);
 }
 
+/* vkCmdCopyQueryPoolResults: the pool's results, laid out as Vulkan asks
+ * by a shader. Per query, `avail` holds its availability, known while
+ * encoding, and for queries that finished in earlier submits, a flag and
+ * the host's copy of the result; the rest come from the query set,
+ * resolved here. */
+static const char h9_query_copy_wgsl[] =
+   "struct P { first : u32, count : u32, dst : u32, stride : u32, flags : u32 }\n"
+   "var<immediate> p : P;\n"
+   "@group(0) @binding(0) var<storage, read> res : array<u32>;\n"
+   "@group(0) @binding(1) var<storage, read> avail : array<u32>;\n"
+   "@group(0) @binding(2) var<storage, read_write> dst : array<u32>;\n"
+   "@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g : vec3u) {\n"
+   "  let i = g.x;\n"
+   "  if (i >= p.count) { return; }\n"
+   "  let q = p.first + i;\n"
+   "  let host = avail[4u * i + 1u] != 0u;\n"
+   "  let lo = select(res[2u * q], avail[4u * i + 2u], host);\n"
+   "  let hi = select(res[2u * q + 1u], avail[4u * i + 3u], host);\n"
+   "  let a = avail[4u * i];\n"
+   "  let base = p.dst + i * p.stride;\n"
+   "  let write = a != 0u || (p.flags & 4u) != 0u;\n"
+   "  if ((p.flags & 1u) != 0u) {\n"
+   "    if (write) { dst[base] = lo; dst[base + 1u] = hi; }\n"
+   "    if ((p.flags & 2u) != 0u) { dst[base + 2u] = a; dst[base + 3u] = 0u; }\n"
+   "  } else {\n"
+   "    if (write) { dst[base] = select(lo, 0xffffffffu, hi != 0u); }\n"
+   "    if ((p.flags & 2u) != 0u) { dst[base + 1u] = a; }\n"
+   "  }\n"
+   "}\n";
+
+static WGPUComputePipeline
+h9_query_copy_pipeline(struct h9_device *dev)
+{
+   if (dev->query_copy_pipeline)
+      return dev->query_copy_pipeline;
+   WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+   src.code = h9_sv(h9_query_copy_wgsl);
+   WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+   md.nextInChain = &src.chain;
+   WGPUShaderModule mod = wgpuDeviceCreateShaderModule(dev->dev, &md);
+   WGPUBindGroupLayoutEntry e[3];
+   for (int i = 0; i < 3; i++) {
+      e[i] = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+      e[i].binding = i;
+      e[i].visibility = WGPUShaderStage_Compute;
+      e[i].buffer.type = i < 2 ? WGPUBufferBindingType_ReadOnlyStorage : WGPUBufferBindingType_Storage;
+   }
+   WGPUBindGroupLayoutDescriptor bd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+   bd.entryCount = 3;
+   bd.entries = e;
+   dev->query_copy_bgl = wgpuDeviceCreateBindGroupLayout(dev->dev, &bd);
+   WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+   pld.bindGroupLayoutCount = 1;
+   pld.bindGroupLayouts = &dev->query_copy_bgl;
+   pld.immediateSize = 20;
+   WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(dev->dev, &pld);
+   WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+   cd.layout = pl;
+   cd.compute.module = mod;
+   cd.compute.entryPoint = h9_sv("main");
+   dev->query_copy_pipeline = wgpuDeviceCreateComputePipeline(dev->dev, &cd);
+   wgpuPipelineLayoutRelease(pl);
+   wgpuShaderModuleRelease(mod);
+   return dev->query_copy_pipeline;
+}
+
+static bool
+h9_query_ended(struct h9_exec *x, struct h9_query_pool *pool, uint32_t q)
+{
+   util_dynarray_foreach(&x->ended, struct h9_query_ref, r)
+      if (r->pool == pool && r->q == q)
+         return true;
+   return false;
+}
+
+static void
+h9_copy_query_results(struct h9_exec *x, const struct vk_cmd_copy_query_pool_results *c)
+{
+   VK_FROM_HANDLE(h9_query_pool, pool, c->query_pool);
+   VK_FROM_HANDLE(h9_buffer, buf, c->dst_buffer);
+   struct h9_device *dev = x->dev;
+   if (!pool->set || !c->query_count)
+      return;
+   uint32_t n = c->query_count;
+   WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+   bd.size = (uint64_t)n * 16;
+   bd.usage = WGPUBufferUsage_Storage;
+   bd.mappedAtCreation = true;
+   WGPUBuffer av = wgpuDeviceCreateBuffer(dev->dev, &bd);
+   uint32_t *a = wgpuBufferGetMappedRange(av, 0, bd.size);
+   bool resolve = false;
+   for (uint32_t i = 0; i < n; i++) {
+      uint32_t q = c->first_query + i;
+      bool now = h9_query_ended(x, pool, q);
+      resolve |= now;
+      a[4 * i] = now || pool->avail[q];
+      a[4 * i + 1] = !now;
+      a[4 * i + 2] = (uint32_t)pool->results[q];
+      a[4 * i + 3] = (uint32_t)(pool->results[q] >> 32);
+   }
+   wgpuBufferUnmap(av);
+   if (resolve)
+      wgpuCommandEncoderResolveQuerySet(x->enc, pool->set, 0, pool->vk.query_count, pool->resolve, 0);
+
+   WGPUBindGroupEntry be[3] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
+   be[0].binding = 0;
+   be[0].buffer = pool->resolve;
+   be[0].size = WGPU_WHOLE_SIZE;
+   be[1].binding = 1;
+   be[1].buffer = av;
+   be[1].size = bd.size;
+   be[2].binding = 2;
+   be[2].buffer = buf->buf;
+   be[2].size = buf->wsize;
+   WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+   WGPUComputePipeline cp = h9_query_copy_pipeline(dev);
+   bgd.layout = dev->query_copy_bgl;
+   bgd.entryCount = 3;
+   bgd.entries = be;
+   WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev->dev, &bgd);
+   uint32_t flags = 0;
+   if (c->flags & VK_QUERY_RESULT_64_BIT) flags |= 1;
+   if (c->flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) flags |= 2;
+   if (c->flags & VK_QUERY_RESULT_PARTIAL_BIT) flags |= 4;
+   uint32_t imm[5] = { c->first_query, n, (uint32_t)(c->dst_offset / 4), (uint32_t)(c->stride / 4), flags };
+   WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+   WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(x->enc, &cd);
+   wgpuComputePassEncoderSetPipeline(pass, cp);
+   wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
+   wgpuComputePassEncoderSetImmediates(pass, 0, imm, sizeof(imm));
+   wgpuComputePassEncoderDispatchWorkgroups(pass, DIV_ROUND_UP(n, 64), 1, 1);
+   wgpuComputePassEncoderEnd(pass);
+   wgpuComputePassEncoderRelease(pass);
+   wgpuBindGroupRelease(bg);
+   wgpuBufferRelease(av);
+   h9_written(x, buf);
+}
+
+/* After the commands: resolve every pool with queries ended in this
+ * submit, to be read back by h9_readback_queries. */
+static void
+h9_resolve_queries(struct h9_exec *x)
+{
+   util_dynarray_foreach(&x->ended, struct h9_query_ref, r) {
+      bool first = true;
+      util_dynarray_foreach(&x->ended, struct h9_query_ref, s) {
+         if (s == r)
+            break;
+         if (s->pool == r->pool)
+            first = false;
+      }
+      if (first)
+         wgpuCommandEncoderResolveQuerySet(x->enc, r->pool->set, 0, r->pool->vk.query_count,
+                                           r->pool->resolve, 0);
+   }
+}
+
+static void
+h9_readback_queries(struct h9_exec *x)
+{
+   struct h9_device *dev = x->dev;
+   util_dynarray_foreach(&x->ended, struct h9_query_ref, r) {
+      bool first = true;
+      util_dynarray_foreach(&x->ended, struct h9_query_ref, s) {
+         if (s == r)
+            break;
+         if (s->pool == r->pool)
+            first = false;
+      }
+      if (!first)
+         continue;
+      struct h9_query_pool *pool = r->pool;
+      uint64_t size = (uint64_t)pool->vk.query_count * 8;
+      WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+      bd.size = align64(size, 4);
+      bd.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+      WGPUBuffer staging = wgpuDeviceCreateBuffer(dev->dev, &bd);
+      WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev->dev, NULL);
+      wgpuCommandEncoderCopyBufferToBuffer(enc, pool->resolve, 0, staging, 0, bd.size);
+      WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+      wgpuQueueSubmit(dev->q, 1, &cb);
+      wgpuCommandBufferRelease(cb);
+      wgpuCommandEncoderRelease(enc);
+      uint32_t pending = 1;
+      wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0, WGPU_WHOLE_MAP_SIZE,
+         (WGPUBufferMapCallbackInfo){ .mode = WGPUCallbackMode_AllowProcessEvents,
+                                      .callback = h9_map_cb, .userdata1 = &pending });
+      while (pending)
+         wgpuInstanceProcessEvents(dev->instance->wgpu);
+      const uint64_t *v = wgpuBufferGetConstMappedRange(staging, 0, bd.size);
+      util_dynarray_foreach(&x->ended, struct h9_query_ref, s) {
+         if (s->pool != pool)
+            continue;
+         if (v)
+            pool->results[s->q] = v[s->q];
+         pool->avail[s->q] = true;
+      }
+      wgpuBufferUnmap(staging);
+      wgpuBufferRelease(staging);
+   }
+}
+
+/* vkCmdClearAttachments on part of the render area: a quad drawn over
+ * each rectangle, writing only the attachment being cleared, with
+ * depth and stencil written through always-pass tests. The pipelines
+ * are made per pass layout and attachment, and cached. */
+static WGPURenderPipeline
+h9_clear_pipeline(struct h9_exec *x, const VkClearAttachment *ca)
+{
+   struct h9_device *dev = x->dev;
+   const VkRenderingInfo *ri = x->rendering;
+   WGPUColorTargetState t[H9_MAX_RTS];
+   uint32_t n = MIN2(ri->colorAttachmentCount, H9_MAX_RTS), samples = 1;
+   char key[512];
+   int k = 0;
+   const char *type = "f32";
+   for (uint32_t i = 0; i < n; i++) {
+      t[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
+      VkImageView v = ri->pColorAttachments[i].imageView;
+      VK_FROM_HANDLE(h9_image_view, iv, v);
+      t[i].format = iv ? h9_texture_format(iv->vk.view_format) : WGPUTextureFormat_Undefined;
+      t[i].writeMask = WGPUColorWriteMask_None;
+      if (iv) {
+         samples = iv->vk.image->samples;
+         if ((ca->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) && ca->colorAttachment == i) {
+            t[i].writeMask = WGPUColorWriteMask_All;
+            type = vk_format_is_sint(iv->vk.view_format) ? "i32" :
+                   vk_format_is_uint(iv->vk.view_format) ? "u32" : "f32";
+         }
+      }
+      k += snprintf(key + k, sizeof(key) - k, "%d:%d,", (int)t[i].format, (int)t[i].writeMask);
+   }
+   const VkRenderingAttachmentInfo *da = ri->pDepthAttachment && ri->pDepthAttachment->imageView ? ri->pDepthAttachment :
+      ri->pStencilAttachment && ri->pStencilAttachment->imageView ? ri->pStencilAttachment : NULL;
+   WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+   if (da) {
+      VK_FROM_HANDLE(h9_image_view, iv, da->imageView);
+      samples = iv->vk.image->samples;
+      ds.format = h9_texture_format(iv->vk.image->format);
+      bool depth = (ca->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) && vk_format_has_depth(iv->vk.image->format);
+      bool stencil = (ca->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) && vk_format_has_stencil(iv->vk.image->format);
+      ds.depthWriteEnabled = depth ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+      ds.depthCompare = WGPUCompareFunction_Always;
+      WGPUStencilFaceState f = { .compare = WGPUCompareFunction_Always, .failOp = WGPUStencilOperation_Keep,
+                                 .depthFailOp = WGPUStencilOperation_Keep,
+                                 .passOp = stencil ? WGPUStencilOperation_Replace : WGPUStencilOperation_Keep };
+      ds.stencilFront = ds.stencilBack = f;
+      ds.stencilReadMask = 0xff;
+      ds.stencilWriteMask = stencil ? 0xff : 0;
+      k += snprintf(key + k, sizeof(key) - k, "ds%d:%d%d", (int)ds.format, depth, stencil);
+   }
+   bool color = ca->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT;
+   k += snprintf(key + k, sizeof(key) - k, "s%u", samples);
+
+   struct hash_entry *e = _mesa_hash_table_search(dev->clear_pipelines, key);
+   if (e)
+      return e->data;
+
+   char wgsl[1024];
+   snprintf(wgsl, sizeof(wgsl),
+      "struct P { c : vec4u, z : f32 }\n"
+      "var<immediate> p : P;\n"
+      "@vertex fn vs(@builtin(vertex_index) i : u32) -> @builtin(position) vec4f {\n"
+      "  let c = vec2f(f32(i & 1u), f32(i >> 1u));\n"
+      "  return vec4f(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, p.z, 1.0);\n"
+      "}\n"
+      "%s",
+      color ? "" : "@fragment fn fs() {}\n");
+   if (color) {
+      char *end = wgsl + strlen(wgsl);
+      snprintf(end, sizeof(wgsl) - (end - wgsl),
+         "@fragment fn fs() -> @location(%u) vec4<%s> { return bitcast<vec4<%s>>(p.c); }\n",
+         ca->colorAttachment, type, type);
+   }
+   WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+   src.code = h9_sv(wgsl);
+   WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+   md.nextInChain = &src.chain;
+   WGPUShaderModule mod = wgpuDeviceCreateShaderModule(dev->dev, &md);
+
+   WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+   pld.immediateSize = 32;
+   WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(dev->dev, &pld);
+   WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+   fs.module = mod;
+   fs.entryPoint = h9_sv("fs");
+   fs.targetCount = n;
+   fs.targets = t;
+   WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+   d.layout = pl;
+   d.vertex.module = mod;
+   d.vertex.entryPoint = h9_sv("vs");
+   d.primitive.topology = WGPUPrimitiveTopology_TriangleStrip;
+   d.fragment = &fs;
+   d.depthStencil = da ? &ds : NULL;
+   d.multisample.count = samples;
+   WGPURenderPipeline rp = wgpuDeviceCreateRenderPipeline(dev->dev, &d);
+   wgpuPipelineLayoutRelease(pl);
+   wgpuShaderModuleRelease(mod);
+   _mesa_hash_table_insert(dev->clear_pipelines, strdup(key), rp);
+   return rp;
+}
+
+static void
+h9_clear_rects(struct h9_exec *x, const struct vk_cmd_clear_attachments *ca)
+{
+   for (uint32_t a = 0; a < ca->attachment_count; a++) {
+      const VkClearAttachment *att = &ca->attachments[a];
+      WGPURenderPipeline rp = h9_clear_pipeline(x, att);
+      wgpuRenderPassEncoderSetPipeline(x->rp, rp);
+      x->bound_rpipe = rp;
+      struct { uint32_t c[4]; float z; uint32_t pad[3]; } imm = { { 0 } };
+      memcpy(imm.c, att->clearValue.color.uint32, sizeof(imm.c));
+      imm.z = att->clearValue.depthStencil.depth;
+      wgpuRenderPassEncoderSetImmediates(x->rp, 0, &imm, sizeof(imm));
+      wgpuRenderPassEncoderSetStencilReference(x->rp, att->clearValue.depthStencil.stencil);
+      wgpuRenderPassEncoderSetViewport(x->rp, 0, 0, x->rt_width, x->rt_height, 0, 1);
+      for (uint32_t r = 0; r < ca->rect_count; r++) {
+         const VkRect2D *rc = &ca->rects[r].rect;
+         int64_t x0 = CLAMP(rc->offset.x, 0, (int64_t)x->rt_width), y0 = CLAMP(rc->offset.y, 0, (int64_t)x->rt_height);
+         int64_t x1 = CLAMP((int64_t)rc->offset.x + rc->extent.width, 0, x->rt_width);
+         int64_t y1 = CLAMP((int64_t)rc->offset.y + rc->extent.height, 0, x->rt_height);
+         if (x1 <= x0 || y1 <= y0)
+            continue;
+         wgpuRenderPassEncoderSetScissorRect(x->rp, x0, y0, x1 - x0, y1 - y0);
+         wgpuRenderPassEncoderDraw(x->rp, 4, 1, 0, 0);
+      }
+   }
+}
+
 static void h9_execute(struct h9_exec *x, struct vk_command_buffer *cmd);
 
 static void
@@ -959,12 +1347,43 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
    case VK_CMD_PIPELINE_BARRIER2:
    case VK_CMD_WAIT_EVENTS:
    case VK_CMD_WAIT_EVENTS2:
-   case VK_CMD_RESET_QUERY_POOL:
-   case VK_CMD_BEGIN_QUERY:
-   case VK_CMD_END_QUERY:
+      break;
+   case VK_CMD_RESET_QUERY_POOL: {
+      struct vk_cmd_reset_query_pool *r = &c->u.reset_query_pool;
+      h9_ResetQueryPool(NULL, r->query_pool, r->first_query, r->query_count);
+      break;
+   }
+   case VK_CMD_BEGIN_QUERY: {
+      VK_FROM_HANDLE(h9_query_pool, pool, c->u.begin_query.query_pool);
+      if (!pool->set || !x->rp || x->active_pool)
+         break;
+      if (x->occ_set != pool->set) {
+         x->occ_set = pool->set;
+         h9_end_passes(x);
+         h9_begin_pass(x, x->rendering, 0, NULL, 0);
+      }
+      wgpuRenderPassEncoderBeginOcclusionQuery(x->rp, c->u.begin_query.query);
+      x->active_pool = pool;
+      x->active_q = c->u.begin_query.query;
+      break;
+   }
+   case VK_CMD_END_QUERY: {
+      VK_FROM_HANDLE(h9_query_pool, pool, c->u.end_query.query_pool);
+      if (!x->active_pool || x->active_pool != pool)
+         break;
+      if (x->rp)
+         wgpuRenderPassEncoderEndOcclusionQuery(x->rp);
+      x->active_pool = NULL;
+      struct h9_query_ref ref = { pool, c->u.end_query.query };
+      util_dynarray_append(&x->ended, ref);
+      break;
+   }
+   case VK_CMD_COPY_QUERY_POOL_RESULTS:
+      h9_end_passes(x);
+      h9_copy_query_results(x, &c->u.copy_query_pool_results);
+      break;
    case VK_CMD_WRITE_TIMESTAMP:
    case VK_CMD_WRITE_TIMESTAMP2:
-   case VK_CMD_COPY_QUERY_POOL_RESULTS:
       break;
    case VK_CMD_SET_EVENT:
       h9_event_from_handle(c->u.set_event.event)->set = true;
@@ -1091,8 +1510,10 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
              rc->extent.height < x->rt_height)
             full = false;
       }
-      if (!full)
-         fprintf(stderr, "h9vk: vkCmdClearAttachments on part of an attachment clears all of it\n");
+      if (!full) {
+         h9_clear_rects(x, ca);
+         break;
+      }
       h9_end_passes(x);
       h9_begin_pass(x, x->rendering, 0, ca->attachments, ca->attachment_count);
       break;
@@ -1378,10 +1799,13 @@ h9_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
       struct h9_exec x = { .dev = dev };
       util_dynarray_init(&x.written, NULL);
+      util_dynarray_init(&x.ended, NULL);
       x.enc = wgpuDeviceCreateCommandEncoder(dev->dev, NULL);
       for (uint32_t i = 0; i < submit->command_buffer_count; i++)
          h9_execute(&x, submit->command_buffers[i]);
+      x.active_pool = NULL;
       h9_end_passes(&x);
+      h9_resolve_queries(&x);
       WGPUCommandBuffer cb = wgpuCommandEncoderFinish(x.enc, NULL);
       wgpuQueueSubmit(dev->q, 1, &cb);
       wgpuCommandBufferRelease(cb);
@@ -1390,6 +1814,8 @@ h9_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       h9_readback(dev, &x.written);
       util_dynarray_fini(&x.written);
       h9_readback_images(dev);
+      h9_readback_queries(&x);
+      util_dynarray_fini(&x.ended);
 
       bool done = false;
       wgpuQueueOnSubmittedWorkDone(dev->q, (WGPUQueueWorkDoneCallbackInfo){

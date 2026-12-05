@@ -114,9 +114,11 @@ struct h9_device {
    /* Built-in shaders for clears and blits. */
    WGPUShaderModule blit_module;
    struct hash_table *blit_pipelines;
+   struct hash_table *clear_pipelines;  /* key string -> WGPURenderPipeline */
    /* h9_rewrite_indices's, made at first use. */
    struct list_head host_images;  /* struct h9_image, host_link */
-   WGPUComputePipeline rewrite_pipeline;
+   WGPUComputePipeline rewrite_pipeline, query_copy_pipeline;
+   WGPUBindGroupLayout query_copy_bgl;
    WGPUBindGroupLayout rewrite_bgl;
    bool lost;
 };
@@ -316,9 +318,10 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(h9_pipeline, base, VkPipeline, VK_OBJECT_TYPE_PIP
 
 struct h9_query_pool {
    struct vk_query_pool vk;
-   WGPUQuerySet set;
-   WGPUBuffer resolve;
+   WGPUQuerySet set;      /* occlusion pools */
+   WGPUBuffer resolve;    /* QueryResolve | CopySrc, 8 bytes a query */
    uint64_t *results;
+   bool *avail;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_query_pool, vk.base, VkQueryPool, VK_OBJECT_TYPE_QUERY_POOL)
 

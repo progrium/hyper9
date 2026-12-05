@@ -774,6 +774,7 @@ h9_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCrea
               WGPUBufferUsage_CopyDst;
    dev->dummy_buffer = wgpuDeviceCreateBuffer(dev->dev, &bd);
    dev->blit_pipelines = _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
+   dev->clear_pipelines = _mesa_hash_table_create(NULL, _mesa_hash_string, _mesa_key_string_equal);
 
    const VkDeviceQueueCreateInfo dummy = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -804,9 +805,18 @@ h9_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hash_table_foreach(dev->blit_pipelines, e)
       wgpuRenderPipelineRelease(e->data);
    _mesa_hash_table_destroy(dev->blit_pipelines, NULL);
+   hash_table_foreach(dev->clear_pipelines, e) {
+      wgpuRenderPipelineRelease(e->data);
+      free((void *)e->key);
+   }
+   _mesa_hash_table_destroy(dev->clear_pipelines, NULL);
    if (dev->blit_module)
       wgpuShaderModuleRelease(dev->blit_module);
    wgpuBindGroupLayoutRelease(dev->empty_bgl);
+   if (dev->query_copy_pipeline) {
+      wgpuComputePipelineRelease(dev->query_copy_pipeline);
+      wgpuBindGroupLayoutRelease(dev->query_copy_bgl);
+   }
    if (dev->rewrite_pipeline) {
       wgpuComputePipelineRelease(dev->rewrite_pipeline);
       wgpuBindGroupLayoutRelease(dev->rewrite_bgl);
@@ -938,8 +948,9 @@ h9_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pCreateInfo,
       bd.usage |= WGPUBufferUsage_Storage;
    if (u & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)
       bd.usage |= WGPUBufferUsage_Indirect;
+   /* Storage too, for vkCmdCopyQueryPoolResults's shader to write. */
    if (u & VK_BUFFER_USAGE_TRANSFER_DST_BIT)
-      bd.usage |= WGPUBufferUsage_QueryResolve;
+      bd.usage |= WGPUBufferUsage_QueryResolve | WGPUBufferUsage_Storage;
    buf->buf = wgpuDeviceCreateBuffer(dev->dev, &bd);
    *pBuffer = h9_buffer_to_handle(buf);
    return VK_SUCCESS;
