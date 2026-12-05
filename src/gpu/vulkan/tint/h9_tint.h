@@ -85,7 +85,7 @@ struct h9_tint_result {
    struct h9_tint_override *overrides;
    uint32_t override_count;
    uint32_t immediate_size;
-   uint32_t flat_inputs;       /* fragment: some input is flat-interpolated */
+   uint32_t flat_inputs;       /* fragment: bit N set if location N is flat */
 };
 
 #define H9_TINT_FLIP_Y 1u
@@ -105,6 +105,9 @@ struct h9_tint_options {
     * space. Without it, a viewport with negative height (Vulkan's own
     * flip) is drawn with the viewport turned the right way up. */
    uint32_t flags;
+   /* Vertex: locations to output flat, where the fragment shader reads
+    * them flat, as WebGPU wants the two to agree and Vulkan doesn't. */
+   uint32_t flat_outputs;
 };
 
 /* Translates SPIR-V words into WGSL for the entry point named `entry` at

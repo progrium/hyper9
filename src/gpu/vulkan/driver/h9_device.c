@@ -552,6 +552,7 @@ h9_physical_device_try_create(struct h9_instance *instance)
    pdev->has_indirect_first_instance = wgpuAdapterHasFeature(adapter, WGPUFeatureName_IndirectFirstInstance);
    pdev->has_depth32s8 = wgpuAdapterHasFeature(adapter, WGPUFeatureName_Depth32FloatStencil8);
    pdev->has_rg11b10_rt = wgpuAdapterHasFeature(adapter, WGPUFeatureName_RG11B10UfloatRenderable);
+   h9_physical_device_init_formats(pdev);
 
    pdev->sync_types[0] = &h9_sync_type;
    pdev->sync_types[1] = NULL;
@@ -728,7 +729,8 @@ h9_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCrea
       WGPUFeatureName_TimestampQuery, WGPUFeatureName_ClipDistances,
       WGPUFeatureName_IndirectFirstInstance, WGPUFeatureName_Depth32FloatStencil8,
       WGPUFeatureName_RG11B10UfloatRenderable, WGPUFeatureName_BGRA8UnormStorage,
-      WGPUFeatureName_Float32Blendable,
+      WGPUFeatureName_Float32Blendable, WGPUFeatureName_TextureFormatsTier1,
+      WGPUFeatureName_TextureFormatsTier2,
    };
    WGPUFeatureName have[ARRAY_SIZE(want)];
    uint32_t nhave = 0;
@@ -813,6 +815,10 @@ h9_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (dev->blit_module)
       wgpuShaderModuleRelease(dev->blit_module);
    wgpuBindGroupLayoutRelease(dev->empty_bgl);
+   if (dev->repack_pipeline) {
+      wgpuComputePipelineRelease(dev->repack_pipeline);
+      wgpuBindGroupLayoutRelease(dev->repack_bgl);
+   }
    if (dev->query_copy_pipeline) {
       wgpuComputePipelineRelease(dev->query_copy_pipeline);
       wgpuBindGroupLayoutRelease(dev->query_copy_bgl);
@@ -932,10 +938,13 @@ h9_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pCreateInfo,
    if (!buf)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   buf->wsize = align64(MAX2(pCreateInfo->size, 4), 4);
+   /* Padded to 16, as WebGPU pads uniform bindings' types. */
+   buf->wsize = align64(MAX2(pCreateInfo->size, 4), 16);
    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
    bd.size = buf->wsize;
-   bd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+   /* Storage always: shaders copy with layouts WebGPU's copies can't
+    * (h9_repack), write query results, and rewrite indices. */
+   bd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst | WGPUBufferUsage_Storage;
    VkBufferUsageFlags2KHR u = buf->vk.usage;
    /* Storage too, for h9_rewrite_indices to read. */
    if (u & VK_BUFFER_USAGE_INDEX_BUFFER_BIT)
@@ -1077,7 +1086,7 @@ h9_texture_usage(VkImageUsageFlags u, const struct h9_format *f)
    /* Clears and blits draw into the image. */
    if ((u & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && f->renderable)
       w |= WGPUTextureUsage_RenderAttachment;
-   if ((u & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && f->filterable)
+   if (u & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
       w |= WGPUTextureUsage_TextureBinding;
    return w;
 }

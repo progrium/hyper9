@@ -4,6 +4,9 @@
  */
 #include "h9_private.h"
 
+#include <float.h>
+#include <math.h>
+
 #include "vk_cmd_enqueue_entrypoints.h"
 #include "vk_common_entrypoints.h"
 #include "vk_format.h"
@@ -226,6 +229,17 @@ struct h9_exec {
    bool warned_neg_viewport;
 };
 
+/* WebGPU refuses NaN and infinite clear colors: NaN clears to 0, and
+ * infinities to the largest finite values, which any format clamps. */
+static WGPUColor
+h9_float_color(const float *c)
+{
+   double v[4];
+   for (int i = 0; i < 4; i++)
+      v[i] = isnan(c[i]) ? 0.0 : isinf(c[i]) ? (c[i] > 0 ? FLT_MAX : -FLT_MAX) : c[i];
+   return (WGPUColor){ v[0], v[1], v[2], v[3] };
+}
+
 static void
 h9_written(struct h9_exec *x, struct h9_buffer *buf)
 {
@@ -304,7 +318,7 @@ h9_begin_pass(struct h9_exec *x, const VkRenderingInfo *ri, uint32_t clear_mask,
          else
             colors[i].clearValue = (WGPUColor){ cv.uint32[0], cv.uint32[1], cv.uint32[2], cv.uint32[3] };
       } else {
-         colors[i].clearValue = (WGPUColor){ cv.float32[0], cv.float32[1], cv.float32[2], cv.float32[3] };
+         colors[i].clearValue = h9_float_color(cv.float32);
       }
    }
    rd.colorAttachmentCount = n;
@@ -386,7 +400,7 @@ h9_clear_view(struct h9_exec *x, struct h9_image *img, uint32_t level, uint32_t 
       else if (vk_format_is_int(img->vk.format))
          c.clearValue = (WGPUColor){ cv->uint32[0], cv->uint32[1], cv->uint32[2], cv->uint32[3] };
       else
-         c.clearValue = (WGPUColor){ cv->float32[0], cv->float32[1], cv->float32[2], cv->float32[3] };
+         c.clearValue = h9_float_color(cv->float32);
       rd.colorAttachmentCount = 1;
       rd.colorAttachments = &c;
    } else {
@@ -442,6 +456,98 @@ h9_tex_copy(struct h9_image *img, const VkImageSubresourceLayers *sub, VkOffset3
 
 /* Buffer <-> image copies. WebGPU wants rows 256-byte aligned; when Vulkan's
  * aren't, copy one row of blocks at a time. */
+/* Copies rows of bytes between buffers at any offsets and pitches, by a
+ * shader that builds each destination word from its four bytes, keeping
+ * the bytes outside the rows as they were. */
+static const char h9_repack_wgsl[] =
+   "struct P { dst_base : u32, dst_pitch : u32, src_base : u32, src_pitch : u32,\n"
+   "           row_bytes : u32, rows : u32, first_word : u32, words : u32 }\n"
+   "var<immediate> p : P;\n"
+   "@group(0) @binding(0) var<storage, read> src : array<u32>;\n"
+   "@group(0) @binding(1) var<storage, read_write> dst : array<u32>;\n"
+   "fn src_byte(a : u32) -> u32 { return (src[a / 4u] >> ((a & 3u) * 8u)) & 0xffu; }\n"
+   "@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g : vec3u) {\n"
+   "  let i = g.x + g.y * 4194304u;\n"
+   "  if (i >= p.words) { return; }\n"
+   "  let w = p.first_word + i;\n"
+   "  var v = dst[w];\n"
+   "  for (var k = 0u; k < 4u; k++) {\n"
+   "    let d = w * 4u + k;\n"
+   "    if (d < p.dst_base) { continue; }\n"
+   "    let rel = d - p.dst_base;\n"
+   "    let row = rel / p.dst_pitch;\n"
+   "    let col = rel % p.dst_pitch;\n"
+   "    if (row >= p.rows || col >= p.row_bytes) { continue; }\n"
+   "    let b = src_byte(p.src_base + row * p.src_pitch + col);\n"
+   "    v = (v & ~(0xffu << (k * 8u))) | (b << (k * 8u));\n"
+   "  }\n"
+   "  dst[w] = v;\n"
+   "}\n";
+
+static void
+h9_repack(struct h9_exec *x, WGPUBuffer src, uint64_t src_base, uint64_t src_pitch,
+          WGPUBuffer dst, uint64_t dst_base, uint64_t dst_pitch, uint64_t row_bytes,
+          uint32_t rows, uint64_t dst_size)
+{
+   struct h9_device *dev = x->dev;
+   if (!dev->repack_pipeline) {
+      WGPUShaderSourceWGSL ss = WGPU_SHADER_SOURCE_WGSL_INIT;
+      ss.code = h9_sv(h9_repack_wgsl);
+      WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+      md.nextInChain = &ss.chain;
+      WGPUShaderModule mod = wgpuDeviceCreateShaderModule(dev->dev, &md);
+      WGPUBindGroupLayoutEntry e[2] = { WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT };
+      for (int i = 0; i < 2; i++) {
+         e[i].binding = i;
+         e[i].visibility = WGPUShaderStage_Compute;
+         e[i].buffer.type = i ? WGPUBufferBindingType_Storage : WGPUBufferBindingType_ReadOnlyStorage;
+      }
+      WGPUBindGroupLayoutDescriptor bd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+      bd.entryCount = 2;
+      bd.entries = e;
+      dev->repack_bgl = wgpuDeviceCreateBindGroupLayout(dev->dev, &bd);
+      WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+      pld.bindGroupLayoutCount = 1;
+      pld.bindGroupLayouts = &dev->repack_bgl;
+      pld.immediateSize = 32;
+      WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(dev->dev, &pld);
+      WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+      cd.layout = pl;
+      cd.compute.module = mod;
+      cd.compute.entryPoint = h9_sv("main");
+      dev->repack_pipeline = wgpuDeviceCreateComputePipeline(dev->dev, &cd);
+      wgpuPipelineLayoutRelease(pl);
+      wgpuShaderModuleRelease(mod);
+   }
+   uint64_t first = dst_base / 4;
+   uint64_t end = MIN2(DIV_ROUND_UP(dst_base + dst_pitch * (rows - 1) + row_bytes, 4), dst_size / 4);
+   if (end <= first)
+      return;
+   uint32_t imm[8] = { (uint32_t)dst_base, (uint32_t)dst_pitch, (uint32_t)src_base, (uint32_t)src_pitch,
+                       (uint32_t)row_bytes, rows, (uint32_t)first, (uint32_t)(end - first) };
+   WGPUBindGroupEntry be[2] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
+   be[0].binding = 0;
+   be[0].buffer = src;
+   be[1].binding = 1;
+   be[1].buffer = dst;
+   be[1].size = dst_size & ~3ull;
+   WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+   bgd.layout = dev->repack_bgl;
+   bgd.entryCount = 2;
+   bgd.entries = be;
+   WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev->dev, &bgd);
+   WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+   WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(x->enc, &cpd);
+   wgpuComputePassEncoderSetPipeline(c, dev->repack_pipeline);
+   wgpuComputePassEncoderSetBindGroup(c, 0, bg, 0, NULL);
+   wgpuComputePassEncoderSetImmediates(c, 0, imm, sizeof(imm));
+   uint32_t groups = DIV_ROUND_UP(end - first, 64);
+   wgpuComputePassEncoderDispatchWorkgroups(c, MIN2(groups, 65536), DIV_ROUND_UP(groups, 65536), 1);
+   wgpuComputePassEncoderEnd(c);
+   wgpuComputePassEncoderRelease(c);
+   wgpuBindGroupRelease(bg);
+}
+
 static void
 h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *img,
                      const VkBufferImageCopy2 *r, bool to_image)
@@ -464,33 +570,56 @@ h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *
                      vk_image_subresource_layer_count(&img->vk, &r->imageSubresource);
    uint32_t copy_rows = DIV_ROUND_UP(r->imageExtent.height, bh);
 
+   uint32_t mw = MAX2(img->vk.extent.width >> r->imageSubresource.mipLevel, 1);
+   uint32_t mh = MAX2(img->vk.extent.height >> r->imageSubresource.mipLevel, 1);
    for (uint32_t layer = 0; layer < layers; layer++) {
       uint64_t layer_off = r->bufferOffset + (uint64_t)layer * rows * bpr;
       VkOffset3D off = r->imageOffset;
       if (img->vk.image_type == VK_IMAGE_TYPE_3D)
          off.z += layer;
-      bool aligned = (bpr % 256) == 0 || copy_rows == 1;
-      uint32_t nsteps = aligned ? 1 : copy_rows;
-      for (uint32_t s = 0; s < nsteps; s++) {
-         WGPUTexelCopyBufferInfo b = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-         b.buffer = buf->buf;
-         b.layout.offset = layer_off + (uint64_t)s * bpr;
-         b.layout.bytesPerRow = aligned && copy_rows > 1 ? (uint32_t)bpr : WGPU_COPY_STRIDE_UNDEFINED;
-         if (aligned && copy_rows > 1)
-            b.layout.rowsPerImage = rows;
-         VkOffset3D o = off;
-         o.y += s * bh;
-         WGPUTexelCopyTextureInfo t = h9_tex_copy(img, &r->imageSubresource, o,
-                                                  img->vk.image_type == VK_IMAGE_TYPE_3D ? 0 : layer);
-         uint32_t h = aligned ? r->imageExtent.height : MIN2(bh, r->imageExtent.height - s * bh);
-         WGPUExtent3D ext = { align(r->imageExtent.width, bw), align(h, bh), 1 };
-         ext.width = MIN2(ext.width, align(MAX2(img->vk.extent.width >> r->imageSubresource.mipLevel, 1), bw) - o.x);
-         ext.height = MIN2(ext.height, align(MAX2(img->vk.extent.height >> r->imageSubresource.mipLevel, 1), bh) - o.y);
-         if (to_image)
-            wgpuCommandEncoderCopyBufferToTexture(x->enc, &b, &t, &ext);
-         else
-            wgpuCommandEncoderCopyTextureToBuffer(x->enc, &t, &b, &ext);
+      WGPUTexelCopyTextureInfo t = h9_tex_copy(img, &r->imageSubresource, off,
+                                               img->vk.image_type == VK_IMAGE_TYPE_3D ? 0 : layer);
+      WGPUExtent3D ext = { align(r->imageExtent.width, bw), align(r->imageExtent.height, bh), 1 };
+      ext.width = MIN2(ext.width, align(mw, bw) - off.x);
+      ext.height = MIN2(ext.height, align(mh, bh) - off.y);
+      WGPUTexelCopyBufferInfo b = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+      b.layout.bytesPerRow = WGPU_COPY_STRIDE_UNDEFINED;
+      if (copy_rows > 1) {
+         b.layout.rowsPerImage = rows;
       }
+      if ((bpr % 256) == 0 || copy_rows == 1) {
+         if ((layer_off & 3) == 0 || !(bpp & 3)) {
+            b.buffer = buf->buf;
+            b.layout.offset = layer_off;
+            if (copy_rows > 1)
+               b.layout.bytesPerRow = (uint32_t)bpr;
+            if (to_image)
+               wgpuCommandEncoderCopyBufferToTexture(x->enc, &b, &t, &ext);
+            else
+               wgpuCommandEncoderCopyTextureToBuffer(x->enc, &t, &b, &ext);
+            continue;
+         }
+      }
+      /* WebGPU wants rows 256 bytes apart (and depth copies whole), so
+       * other layouts go through a staging buffer, repacked by a shader. */
+      uint64_t row_bytes = (uint64_t)DIV_ROUND_UP(ext.width, bw) * bpp;
+      uint64_t pitch = align64(row_bytes, 256);
+      WGPUBufferDescriptor sd = WGPU_BUFFER_DESCRIPTOR_INIT;
+      sd.size = align64(pitch * copy_rows, 4);
+      sd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+      WGPUBuffer staging = wgpuDeviceCreateBuffer(x->dev->dev, &sd);
+      b.buffer = staging;
+      b.layout.offset = 0;
+      b.layout.bytesPerRow = (uint32_t)pitch;
+      b.layout.rowsPerImage = copy_rows;
+      if (to_image) {
+         h9_repack(x, buf->buf, layer_off, bpr, staging, 0, pitch, row_bytes, copy_rows, sd.size);
+         wgpuCommandEncoderCopyBufferToTexture(x->enc, &b, &t, &ext);
+      } else {
+         wgpuCommandEncoderCopyTextureToBuffer(x->enc, &t, &b, &ext);
+         h9_repack(x, staging, 0, pitch, buf->buf, layer_off, bpr, row_bytes, copy_rows, buf->wsize);
+      }
+      wgpuBufferRelease(staging);
    }
    if (!to_image)
       h9_written(x, buf);
@@ -771,6 +900,9 @@ h9_flush_draw(struct h9_exec *x, bool indexed)
    VkViewport vp = p->static_viewport ? p->viewport : x->viewport;
    if ((p->static_viewport || x->have_viewport) && vp.height < 0)
       key |= H9_VARIANT_NOFLIP;
+   if (indexed && x->ibuf && (p->desc.primitive.topology == WGPUPrimitiveTopology_TriangleStrip ||
+                              p->desc.primitive.topology == WGPUPrimitiveTopology_LineStrip))
+      key |= x->itype == VK_INDEX_TYPE_UINT32 ? H9_VARIANT_STRIP32 : H9_VARIANT_STRIP16;
    WGPURenderPipeline rp = h9_pipeline_variant(x->dev, p, key, x->stencil_masks, x->depth_bias);
    if (rp != x->bound_rpipe) {
       wgpuRenderPassEncoderSetPipeline(x->rp, rp);
@@ -778,9 +910,11 @@ h9_flush_draw(struct h9_exec *x, bool indexed)
    }
    h9_bind_groups(x, 0, p);
    for (uint32_t i = 0; i < p->vbuf_count; i++) {
-      if (!p->vbufs[i].attributeCount || !x->vbuf[i])
+      uint32_t b = p->vslot_binding[i];
+      if (!p->vbufs[i].attributeCount || !x->vbuf[b])
          continue;
-      wgpuRenderPassEncoderSetVertexBuffer(x->rp, i, x->vbuf[i]->buf, x->vbuf_offset[i], WGPU_WHOLE_SIZE);
+      wgpuRenderPassEncoderSetVertexBuffer(x->rp, i, x->vbuf[b]->buf, x->vbuf_offset[b] + p->vslot_offset[i],
+                                           WGPU_WHOLE_SIZE);
    }
    if (indexed && x->ibuf)
       wgpuRenderPassEncoderSetIndexBuffer(x->rp, x->ibuf->buf,

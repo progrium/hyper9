@@ -18,7 +18,7 @@
    [VK_FORMAT_##vkf] = { .tex = WGPUTextureFormat_##wt, .bpp = bpp_, .bw = w, .bh = h, \
                          .filterable = true }
 
-static const struct h9_format formats[] = {
+static struct h9_format formats[] = {
    TV(R8_UNORM, R8Unorm, 1, 1, 1, 0, 1, Unorm8),
    TV(R8_SNORM, R8Snorm, 1, 0, 0, 0, 1, Snorm8),
    TV(R8_UINT, R8Uint, 1, 1, 0, 0, 0, Uint8),
@@ -116,9 +116,41 @@ static const struct { VkFormat vk; WGPUVertexFormat w; } vertex_extra[] = {
    { VK_FORMAT_R16G16_USCALED, WGPUVertexFormat_Uint16x2 },
 };
 
+/* 16-bit normalized textures need WebGPU's texture-formats-tier1, which
+ * not every adapter has; without it they're vertex formats only. */
+static bool h9_norm16_textures = true;
+static struct h9_format h9_norm16_vertex_only[6];
+static const VkFormat h9_norm16[6] = {
+   VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM, VK_FORMAT_R16G16_UNORM,
+   VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SNORM,
+};
+
+static int
+h9_norm16_index(VkFormat format)
+{
+   if (h9_norm16_textures)
+      return -1;
+   for (unsigned i = 0; i < ARRAY_SIZE(h9_norm16); i++)
+      if (h9_norm16[i] == format)
+         return i;
+   return -1;
+}
+
+void
+h9_physical_device_init_formats(struct h9_physical_device *pdev)
+{
+   h9_norm16_textures = wgpuAdapterHasFeature(pdev->adapter, WGPUFeatureName_TextureFormatsTier1);
+   for (unsigned i = 0; i < ARRAY_SIZE(h9_norm16); i++) {
+      h9_norm16_vertex_only[i] = (struct h9_format){ .vtx = formats[h9_norm16[i]].vtx };
+   }
+}
+
 const struct h9_format *
 h9_format(VkFormat format)
 {
+   int n16 = h9_norm16_index(format);
+   if (n16 >= 0)
+      return h9_norm16_vertex_only[n16].vtx ? &h9_norm16_vertex_only[n16] : NULL;
    if ((unsigned)format >= ARRAY_SIZE(formats))
       return NULL;
    const struct h9_format *f = &formats[format];
