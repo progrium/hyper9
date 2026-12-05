@@ -21,6 +21,8 @@
 
 extern void h9_kbdkey(Rune, int);	/* src/kern/dev/gfx.zig */
 
+int	(*h9_input_hostbuttons)(int);
+
 enum {
 	Nq = 256,	/* a full queue drops the oldest event */
 };
@@ -134,4 +136,13 @@ h9_input_mouse(int dx, int dy, int b, ulong msec)
 	e.msec = msec;
 	h9_input_post(&e);
 	scrolled(&e);
+}
+
+/* A window backend's pointer at x, y (gfx-gui.h's absmousetrack). */
+void
+h9_gui_absmouse(int x, int y, int b, ulong msec)
+{
+	if(h9_input_hostbuttons != nil)
+		b = h9_input_hostbuttons(b);
+	h9_input_absmouse(x, y, b, msec);
 }
