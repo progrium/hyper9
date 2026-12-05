@@ -1,8 +1,18 @@
 # Pinned upstream versions. Bump deliberately.
-DRAWTERM_REPO=https://github.com/9front/drawterm
+# 9front's GitHub mirrors (github.com/9front) stopped serving anonymous
+# clones by December 2026, so drawterm comes from a fork that holds the
+# pinned revision. The canonical repository is
+# git://git.9front.org/plan9front/drawterm.
+DRAWTERM_REPO=https://github.com/rvs/drawterm
 DRAWTERM_REV=be39bbaa88fda83bf75be642d093b20956297c8c
 
-NINEFRONT_REPO=https://github.com/9front/9front
+# Where to fetch the 9front source from, tried in order until one has
+# NINEFRONT_REV. github.com/9front/9front stopped serving anonymous
+# clones by December 2026, so the first two are GitHub forks that hold
+# the pinned revision, and the last is 9front's own server, whose git://
+# port some networks block. The revision is checked out by hash, so any
+# of them gives the same tree.
+NINEFRONT_REPOS="https://github.com/aifoundry-org/9front https://github.com/rvs/9front git://git.9front.org/plan9front/9front"
 NINEFRONT_RELEASE=11952 # "THIS WAS SUPPOSED TO BE FUN", Aug 2026
 # The release's source: HEAD of /dist/9front in the release image.
 NINEFRONT_REV=602faae9a52f342a40b086d10b23c71c82dd52d7
