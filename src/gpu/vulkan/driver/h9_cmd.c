@@ -1466,8 +1466,11 @@ h9_blit_image(struct h9_exec *x, const VkBlitImageInfo2 *info)
       int dw = r->dstOffsets[1].x - r->dstOffsets[0].x, dh = r->dstOffsets[1].y - r->dstOffsets[0].y;
       uint32_t mw = MAX2(src->vk.extent.width >> r->srcSubresource.mipLevel, 1);
       uint32_t mh = MAX2(src->vk.extent.height >> r->srcSubresource.mipLevel, 1);
+      uint32_t dmw = MAX2(dst->vk.extent.width >> r->dstSubresource.mipLevel, 1);
+      uint32_t dmh = MAX2(dst->vk.extent.height >> r->dstSubresource.mipLevel, 1);
+      /* WebGPU copies depth and stencil only by whole subresources. */
       bool whole = r->srcOffsets[0].x == 0 && r->srcOffsets[0].y == 0 && sw == (int)mw && sh == (int)mh &&
-                   r->dstOffsets[0].x == 0 && r->dstOffsets[0].y == 0;
+                   r->dstOffsets[0].x == 0 && r->dstOffsets[0].y == 0 && dw == (int)dmw && dh == (int)dmh;
       int sd = r->srcOffsets[1].z - r->srcOffsets[0].z, dd = r->dstOffsets[1].z - r->dstOffsets[0].z;
       bool src3d = src->vk.image_type == VK_IMAGE_TYPE_3D, dst3d = dst->vk.image_type == VK_IMAGE_TYPE_3D;
       uint32_t layers = vk_image_subresource_layer_count(&src->vk, &r->srcSubresource);

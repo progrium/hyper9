@@ -227,7 +227,8 @@ h9_optimal_features(struct h9_physical_device *pdev, VkFormat format)
       feats |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
       if (vk_format_has_depth(format))
          feats |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
-      feats &= ~VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
+      /* Blits draw depth through frag_depth and stencil a bit a draw. */
+      feats |= VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
    } else if (f->renderable) {
       feats |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
       if (f->blendable)
