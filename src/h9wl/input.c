@@ -2,7 +2,8 @@
 //
 // The pointer and keyboard come from the window's Plan 9 files, /dev/mouse
 // and /dev/kbd (/9/dev/... from Linux): mouse messages are "m X Y BUTTONS
-// MSEC", and kbd's are "r" or "R" and a rune, for a key going down or up.
+// MSEC", and kbd's are kbdfs's, "k" or "K" and the runes of the keys held
+// after a press or a release.
 // Runes are mapped back to evdev keycodes for a US keymap, which xkbcommon
 // compiles and every client gets. The clipboard is /dev/snarf.
 #define _GNU_SOURCE
@@ -357,6 +358,38 @@ static void rune_event(uint32_t r, bool down, uint32_t ms) {
 		}
 }
 
+// held_now takes a kbd message's runes, the keys held now, and turns the
+// difference from the keys held before into presses and releases.
+static uint32_t held[32];
+static int nheld;
+
+static void held_now(const char *p, uint32_t ms) {
+	uint32_t now[32];
+	int n = 0;
+	const uint8_t *u = (const uint8_t *)p;
+	while (*u && n < 32) {
+		uint32_t r;
+		if (u[0] < 0x80) r = *u++;
+		else if ((u[0] & 0xE0) == 0xC0 && u[1]) r = (u[0] & 0x1F) << 6 | (u[1] & 0x3F), u += 2;
+		else if ((u[0] & 0xF0) == 0xE0 && u[1] && u[2]) r = (u[0] & 0x0F) << 12 | (u[1] & 0x3F) << 6 | (u[2] & 0x3F), u += 3;
+		else if (u[1] && u[2] && u[3]) r = (u[0] & 0x07) << 18 | (u[1] & 0x3F) << 12 | (u[2] & 0x3F) << 6 | (u[3] & 0x3F), u += 4;
+		else break;
+		now[n++] = r;
+	}
+	for (int i = 0; i < nheld; i++) {
+		bool still = false;
+		for (int j = 0; j < n; j++) still |= now[j] == held[i];
+		if (!still) rune_event(held[i], false, ms);
+	}
+	for (int j = 0; j < n; j++) {
+		bool was = false;
+		for (int i = 0; i < nheld; i++) was |= now[j] == held[i];
+		if (!was) rune_event(now[j], true, ms);
+	}
+	memcpy(held, now, sizeof(uint32_t) * n);
+	nheld = n;
+}
+
 // ---- readers: each Plan 9 file is read by a thread into a pipe ----
 
 struct reader {
@@ -444,15 +477,7 @@ static int on_kbd(int fd, uint32_t mask, void *data) {
 		char *z = memchr(m, 0, kbd.buf + kbd.len - m);
 		if (!z) break;
 		off = z + 1 - kbd.buf;
-		if (m[0] != 'r' && m[0] != 'R') continue;
-		// One UTF-8 rune after the letter.
-		const uint8_t *u = (const uint8_t *)m + 1;
-		uint32_t r = 0;
-		if (u[0] < 0x80) r = u[0];
-		else if ((u[0] & 0xE0) == 0xC0) r = (u[0] & 0x1F) << 6 | (u[1] & 0x3F);
-		else if ((u[0] & 0xF0) == 0xE0) r = (u[0] & 0x0F) << 12 | (u[1] & 0x3F) << 6 | (u[2] & 0x3F);
-		else r = (u[0] & 0x07) << 18 | (u[1] & 0x3F) << 12 | (u[2] & 0x3F) << 6 | (u[3] & 0x3F);
-		rune_event(r, m[0] == 'r', now_ms());
+		if (m[0] == 'k' || m[0] == 'K') held_now(m + 1, now_ms());
 	}
 	memmove(kbd.buf, kbd.buf + off, kbd.len - off);
 	kbd.len -= off;

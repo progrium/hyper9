@@ -1039,6 +1039,7 @@ void focus_toplevel(struct xdgsurf *x) {
 
 static void usage(void) {
 	fprintf(stderr, "usage: h9wl [--size WxH] [--offscreen] [--dump FILE.ppm] [--socket NAME] [--xwayland] [-- PROGRAM ARGS...]\n");
+	fprintf(stderr, "  with a program, h9wl exits when it does, with its status\n");
 	exit(2);
 }
 
@@ -1052,13 +1053,24 @@ static int on_render_fd(int fd, uint32_t mask, void *data) {
 	return 0;
 }
 
+// The program h9wl was started with: when it exits, so does h9wl.
+static pid_t prog_pid = -1;
+static int prog_status;
+
 static int on_sigchld(int sig, void *data) {
-	while (waitpid(-1, NULL, WNOHANG) > 0) {
-	}
+	pid_t pid;
+	int st;
+	while ((pid = waitpid(-1, &st, WNOHANG)) > 0)
+		if (pid == prog_pid) {
+			prog_status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+			wl_display_terminate(server.display);
+		}
 	return 0;
 }
 
 static int poll_timer(void *data) {
+	static int n;
+	if (getenv("H9WL_DEBUG") && ++n % 250 == 0) fprintf(stderr, "h9wl: tick %d, frames %llu, pending %d\n", n, (unsigned long long)server.frames, server.frame_pending);
 	render_tick();
 	wl_event_source_timer_update(server.poll_timer, 4);
 	return 0;
@@ -1141,7 +1153,7 @@ int main(int argc, char **argv) {
 
 	fprintf(stderr, "h9wl: listening on %s, %dx%d, %s\n", server.socket, server.mode.w, server.mode.h, server.scanout ? "scanout" : "offscreen");
 	if (prog) {
-		pid_t pid = fork();
+		pid_t pid = prog_pid = fork();
 		if (pid == 0) {
 			sigset_t none;
 			sigemptyset(&none);
@@ -1154,5 +1166,5 @@ int main(int argc, char **argv) {
 	wl_display_run(server.display);
 	wl_display_destroy_clients(server.display);
 	wl_display_destroy(server.display);
-	return 0;
+	return prog_status;
 }

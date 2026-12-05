@@ -281,6 +281,7 @@ static char evbuf[8192];
 static size_t evlen;
 
 static void scan_event(char *line) {
+	if (getenv("H9WL_DEBUG")) fprintf(stderr, "h9wl: scanout: %s\n", line);
 	int w, h, s;
 	unsigned long long seq, ns;
 	if (sscanf(line, "size %d %d %d", &w, &h, &s) == 3) {
@@ -320,7 +321,7 @@ static int claim_scanout(void) {
 		fprintf(stderr, "h9wl: this webgpu.h has no scanout (it isn't libwebgpu_h9); use --offscreen\n");
 		return -1;
 	}
-	R.scanfd = h9gpuOpen(R.instance, "scanout", O_RDWR);
+	R.scanfd = h9gpuOpen(R.instance, "scanout", O_RDONLY);
 	if (R.scanfd < 0) {
 		fprintf(stderr, "h9wl: claiming scanout: %s (is the machine run with --gfx and --gpu?)\n", strerror(errno));
 		return -1;
