@@ -538,7 +538,18 @@ Entry* attach(h9gpu_conn* c, Shared* s, uint32_t id, uint32_t gen, uint32_t did,
         seterr(err, nerr, "importing the shared memory failed");
         return nullptr;
     }
-    WGPUTexture tex = P().sharedTextureMemoryCreateTexture(stm, nullptr);
+    // With the format's sRGB view, which Vulkan swapchains on sRGB formats
+    // draw through (design/vulkan-driver.md).
+    WGPUTextureFormat srgb = s->format == WGPUTextureFormat_RGBA8Unorm ? WGPUTextureFormat_RGBA8UnormSrgb
+                                                                       : WGPUTextureFormat_BGRA8UnormSrgb;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst |
+               WGPUTextureUsage_TextureBinding;
+    td.size = {s->w, s->h, 1};
+    td.format = s->format;
+    td.viewFormatCount = 1;
+    td.viewFormats = &srgb;
+    WGPUTexture tex = P().sharedTextureMemoryCreateTexture(stm, &td);
     if (tex == nullptr) {
         P().sharedTextureMemoryRelease(stm);
         seterr(err, nerr, "making a texture from the shared memory failed");

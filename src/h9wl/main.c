@@ -178,7 +178,7 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
 				s->tex = NULL;
 				s->bw = rtex_w(gpubuf_tex(gb));
 				s->bh = rtex_h(gpubuf_tex(gb));
-				s->opaque_alpha = false;
+				s->opaque_alpha = gpubuf_opaque(gb);
 				s->mapped = true;
 			} else {
 				fprintf(stderr, "h9wl: a client committed a GPU buffer without ending its access\n");

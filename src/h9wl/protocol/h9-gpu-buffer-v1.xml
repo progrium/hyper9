@@ -19,10 +19,12 @@
     draw into it again.
   </description>
 
-  <interface name="h9_gpu_buffer_v1" version="1">
+  <interface name="h9_gpu_buffer_v1" version="2">
     <enum name="format">
       <entry name="bgra8unorm" value="0"/>
       <entry name="rgba8unorm" value="1"/>
+      <entry name="bgrx8unorm" value="2" since="2" summary="bgra8unorm with alpha ignored"/>
+      <entry name="rgbx8unorm" value="3" since="2" summary="rgba8unorm with alpha ignored"/>
     </enum>
 
     <enum name="error">

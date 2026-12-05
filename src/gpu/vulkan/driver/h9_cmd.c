@@ -353,7 +353,7 @@ h9_layer_view(VkImageView v, uint32_t layer)
    rd.baseArrayLayer = iv->vk.base_array_layer + layer;
    rd.arrayLayerCount = 1;
    rd.aspect = WGPUTextureAspect_All;
-   return wgpuTextureCreateView(img->tex, &rd);
+   return h9_texture_view(img, &rd);
 }
 
 static void
@@ -518,7 +518,7 @@ h9_clear_view(struct h9_exec *x, struct h9_image *img, uint32_t level, uint32_t 
    vd.mipLevelCount = 1;
    vd.baseArrayLayer = img->vk.image_type == VK_IMAGE_TYPE_3D ? 0 : layer;
    vd.arrayLayerCount = 1;
-   WGPUTextureView view = wgpuTextureCreateView(img->tex, &vd);
+   WGPUTextureView view = h9_texture_view(img, &vd);
 
    WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
    WGPURenderPassColorAttachment c = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -762,7 +762,7 @@ h9_upload_depth(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *img,
    vd.mipLevelCount = 1;
    vd.baseArrayLayer = r->imageSubresource.baseArrayLayer + layer;
    vd.arrayLayerCount = 1;
-   WGPUTextureView view = wgpuTextureCreateView(img->tex, &vd);
+   WGPUTextureView view = h9_texture_view(img, &vd);
    WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
    dsa.view = view;
    dsa.depthLoadOp = WGPULoadOp_Load;
@@ -991,7 +991,7 @@ h9_read_depth24(struct h9_exec *x, struct h9_image *img, const VkBufferImageCopy
    vd.baseArrayLayer = r->imageSubresource.baseArrayLayer + layer;
    vd.arrayLayerCount = 1;
    vd.aspect = WGPUTextureAspect_DepthOnly;
-   WGPUTextureView view = wgpuTextureCreateView(img->tex, &vd);
+   WGPUTextureView view = h9_texture_view(img, &vd);
    WGPUBindGroupEntry be[2] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
    be[0].binding = 0;
    be[0].textureView = view;
@@ -1358,12 +1358,12 @@ h9_blit_draw(struct h9_exec *x, struct h9_image *src, uint32_t src_level, uint32
    vd.arrayLayerCount = 1;
    vd.aspect = kind == H9_BLIT_DEPTH ? WGPUTextureAspect_DepthOnly :
                kind == H9_BLIT_STENCIL ? WGPUTextureAspect_StencilOnly : WGPUTextureAspect_All;
-   WGPUTextureView sv = wgpuTextureCreateView(src->tex, &vd);
+   WGPUTextureView sv = h9_texture_view(src, &vd);
    vd.dimension = dst3d ? WGPUTextureViewDimension_3D : WGPUTextureViewDimension_2D;
    vd.baseMipLevel = dst_level;
    vd.baseArrayLayer = dst3d ? 0 : dst_layer;
    vd.aspect = WGPUTextureAspect_All;
-   WGPUTextureView dv = wgpuTextureCreateView(dst->tex, &vd);
+   WGPUTextureView dv = h9_texture_view(dst, &vd);
 
    WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
    sd.magFilter = sd.minFilter = filter == VK_FILTER_LINEAR ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest;
@@ -1510,10 +1510,10 @@ h9_resolve_image(struct h9_exec *x, const VkResolveImageInfo2 *info)
       vd.arrayLayerCount = 1;
       vd.baseMipLevel = r->srcSubresource.mipLevel;
       vd.baseArrayLayer = r->srcSubresource.baseArrayLayer;
-      WGPUTextureView sv = wgpuTextureCreateView(src->tex, &vd);
+      WGPUTextureView sv = h9_texture_view(src, &vd);
       vd.baseMipLevel = r->dstSubresource.mipLevel;
       vd.baseArrayLayer = r->dstSubresource.baseArrayLayer;
-      WGPUTextureView dv = wgpuTextureCreateView(dst->tex, &vd);
+      WGPUTextureView dv = h9_texture_view(dst, &vd);
       WGPURenderPassColorAttachment c = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
       c.view = sv;
       c.resolveTarget = dv;

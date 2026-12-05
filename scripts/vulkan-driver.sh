@@ -70,7 +70,7 @@ PC
 
 mesa="$H9_LOCAL/src/mesa"
 "$H9_ROOT/scripts/fetch.sh" mesa >/dev/null
-git -C "$mesa" checkout -q -- meson.build meson.options src/meson.build
+git -C "$mesa" checkout -q -- meson.build meson.options src/meson.build src/vulkan/wsi
 git -C "$mesa" apply "$H9_ROOT/src/gpu/vulkan/mesa.patch"
 ln -sfn "$H9_ROOT/src/gpu/vulkan" "$mesa/src/h9"
 
