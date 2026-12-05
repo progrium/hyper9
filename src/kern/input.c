@@ -77,6 +77,23 @@ h9_input_post(H9input *e)
 	unlock(&in.lk);
 }
 
+/*
+ * A scroll step from a backend is a press of 8 or 16 that the backend
+ * never releases (Cocoa's and Win32's wheels), so a second step the same
+ * way left the buttons unchanged and readers that count presses saw one
+ * step. Each step is released right after it.
+ */
+static void
+scrolled(H9input *e)
+{
+	if((e->buttons & (8|16)) == 0)
+		return;
+	e->buttons &= ~(8|16);
+	if(e->kind == Imouserel)
+		e->x = e->y = 0;
+	h9_input_post(e);
+}
+
 void
 h9_input_key(Rune r, int down)
 {
@@ -101,6 +118,7 @@ h9_input_absmouse(int x, int y, int b, ulong msec)
 	e.buttons = b;
 	e.msec = msec;
 	h9_input_post(&e);
+	scrolled(&e);
 }
 
 void
@@ -115,4 +133,5 @@ h9_input_mouse(int dx, int dy, int b, ulong msec)
 	e.buttons = b;
 	e.msec = msec;
 	h9_input_post(&e);
+	scrolled(&e);
 }

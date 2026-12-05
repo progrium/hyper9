@@ -6,7 +6,8 @@
  * telecons proposal posts remote input here too.
  *
  * Scroll steps are buttons 8 (up) and 16 (down), as Plan 9's mouse
- * format carries them.
+ * format carries them; h9_input_absmouse and h9_input_mouse release each
+ * step right after it.
  */
 
 typedef struct H9input H9input;

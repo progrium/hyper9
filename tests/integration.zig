@@ -6702,6 +6702,37 @@ test "a line written to /dev/mousein reaches /dev/mouse [headless-screen]" {
     }
 }
 
+test "each scroll step is released after it, so steps the same way each count [headless-screen]" {
+    const all = try env(@src());
+    var each = engineList(all);
+    while (each.next()) |engine| {
+        const e = only(all, engine);
+        // Cocoa's and Win32's wheels press 8 or 16 and never release it;
+        // two steps up then read as one press.
+        const r = try run(e, &.{ "--gfx=headless", "--rc",
+            \\</dev/mouse {
+            \\    echo A 100 200 8 0 >/dev/mousein
+            \\    echo A 100 200 8 0 >/dev/mousein
+            \\    for(i in 1 2 3 4){
+            \\        read -c 49
+            \\        echo
+            \\    }
+            \\}
+        });
+        defer r.deinit();
+        errdefer std.debug.print("stdout: {s}\nstderr: {s}\n", .{ r.out, r.err });
+        try std.testing.expectEqual(0, r.code);
+        var lines = std.mem.tokenizeScalar(u8, r.out, '\n');
+        for ([_][]const u8{ "8", "0", "8", "0" }) |want| {
+            var f = std.mem.tokenizeScalar(u8, lines.next() orelse return error.Short, ' ');
+            try std.testing.expectEqualStrings("m", f.next().?);
+            _ = f.next();
+            _ = f.next();
+            try std.testing.expectEqualStrings(want, f.next().?);
+        }
+    }
+}
+
 test "text written to /dev/kbdin reaches /dev/kbd as typed keys [headless-screen]" {
     const e = try env(@src());
     // kbdfs's format: 'k' and the keys held for a press, 'c' and the
