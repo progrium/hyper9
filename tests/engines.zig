@@ -3024,15 +3024,19 @@ fn h9wlPaths(buf: *[2][std.fs.max_path_bytes]u8) !?[2][]const u8 {
 /// Starts h9wl in a Linux machine on the headless screen with `prog`,
 /// with h9wl's `flags`.
 fn startH9wl(g: *GfxRun, paths: [2][]const u8, prog: []const u8) !bool {
-    return startH9wlWith(g, paths, "", prog);
+    return startH9wlWith(g, paths, "./h9wl", prog);
 }
 
-fn startH9wlWith(g: *GfxRun, paths: [2][]const u8, flags: []const u8, prog: []const u8) !bool {
+/// `cmd` is h9wl's command line, which may start with environment
+/// assignments.
+fn startH9wlWith(g: *GfxRun, paths: [2][]const u8, cmd: []const u8, prog: []const u8) !bool {
     var sb: [512]u8 = undefined;
-    const script = try std.fmt.bufPrint(&sb, "export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR; cd /mnt/term/cwd && exec ./h9wl {s} -- {s}", .{ flags, prog });
+    const script = try std.fmt.bufPrint(&sb, "export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR; cd /mnt/term/cwd && exec env {s} -- {s}", .{ cmd, prog });
     g.script_buf = sb;
     g.script_argv = .{ "sh", "-c", g.script_buf[0..script.len] };
-    return g.start(.sud, .{ .guest = "/bin/sh", .argv = &g.script_argv, .linux_root = paths[1], .cwd = paths[0], .arch = .amd64, .gpu = true, .timeout_s = 60 });
+    // sud on Linux; elsewhere (an Intel Mac) the emulator runs amd64.
+    const kind: engine.Choice = if (builtin.os.tag == .linux) .sud else .hcpu;
+    return g.start(kind, .{ .guest = "/bin/sh", .argv = &g.script_argv, .linux_root = paths[1], .cwd = paths[0], .arch = .amd64, .gpu = true, .timeout_s = 60 });
 }
 
 /// Waits up to `ms` for the screen's pixel at x, y to be `want`.
@@ -3079,11 +3083,27 @@ test "an X11 program's window shows through Xwayland [wayland-compositor]" {
     defer g.deinit();
     // Xwayland is rootful and fullscreen, so the X11 window is where X
     // puts it; xterm's background fills it.
-    if (!try startH9wlWith(&g, paths, "--xwayland", "sh -c 'xterm -geometry 40x10+100+100 -bg \"#2040c0\" & sleep 15; kill $!'")) return error.SkipZigTest;
+    if (!try startH9wlWith(&g, paths, "./h9wl --xwayland", "sh -c 'xterm -geometry 40x10+100+100 -bg \"#2040c0\" & sleep 15; kill $!'")) return error.SkipZigTest;
     errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
     try std.testing.expect(try waitPixel(150, 130, 0x2040c0, 30000));
     // Xwayland's root, around it, is black.
     try std.testing.expect(try waitPixel(10, 10, 0x000000, 1000));
+}
+
+test "a WebGPU client's frames reach h9wl through h9_gpu_buffer_v1, with no upload [wayland-compositor]" {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    var g: GfxRun = .{};
+    defer g.deinit();
+    // wlgpu shows two exported textures in turn; H9WL_DEBUG logs every
+    // wl_shm upload, and there must be none.
+    if (!try startH9wlWith(&g, paths, "H9WL_DEBUG=1 ./h9wl", "./wlgpu -t 8 -c 2060e0")) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    try std.testing.expect(waitOut(&g, "wlgpu: shown", 30000));
+    try std.testing.expect(try waitPixel(100, 100, 0x2060e0, 5000));
+    // h9wl gave the first texture back, and wlgpu could take it again.
+    try std.testing.expect(waitOut(&g, "wlgpu: released", 5000));
+    try std.testing.expect(std.mem.indexOf(u8, g.err.written(), "h9wl: upload") == null);
 }
 
 test "a key and a click injected by the headless hooks reach a Wayland client [wayland-compositor]" {

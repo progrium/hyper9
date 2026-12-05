@@ -33,6 +33,8 @@ struct rtex {
 	WGPUBindGroup bg;
 	int w, h;
 	bool rgba;
+	bool shared;  // imported from another connection (gpu-sharing)
+	uint32_t handle[4];
 };
 
 struct uniforms {
@@ -136,6 +138,9 @@ static void on_lost(WGPUDevice const *d, WGPUDeviceLostReason r, WGPUStringView 
 	if (r != WGPUDeviceLostReason_Destroyed && r != WGPUDeviceLostReason_CallbackCancelled) die("device lost", msg);
 }
 
+static void rtex_bind(struct rtex *t);
+static int ctl(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
 struct rtex *rtex_new(int w, int h, bool rgba) {
 	struct rtex *t = calloc(1, sizeof *t);
 	t->w = w;
@@ -146,6 +151,40 @@ struct rtex *rtex_new(int w, int h, bool rgba) {
 	td.size = (WGPUExtent3D){w, h, 1};
 	td.format = rgba ? WGPUTextureFormat_RGBA8Unorm : WGPUTextureFormat_BGRA8Unorm;
 	t->tex = wgpuDeviceCreateTexture(R.device, &td);
+	rtex_bind(t);
+	return t;
+}
+
+bool render_can_share(void) { return h9gpuCtl && h9gpuReserveTexture; }
+
+// rtex_import makes a texture of the one another connection exported with
+// token (gpu-sharing's "import"). h9wl has access to it only between
+// rtex_begin and rtex_end.
+struct rtex *rtex_import(const char *token, int w, int h, bool rgba) {
+	if (!render_can_share()) return NULL;
+	struct rtex *t = calloc(1, sizeof *t);
+	t->w = w;
+	t->h = h;
+	t->rgba = rgba;
+	t->shared = true;
+	WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+	td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+	td.size = (WGPUExtent3D){w, h, 1};
+	td.format = rgba ? WGPUTextureFormat_RGBA8Unorm : WGPUTextureFormat_BGRA8Unorm;
+	t->tex = h9gpuReserveTexture(R.device, &td, t->handle);
+	if (!t->tex || ctl("import %s %u %u %u %u", token, t->handle[0], t->handle[1], t->handle[2], t->handle[3]) < 0) {
+		if (t->tex) wgpuTextureRelease(t->tex);
+		free(t);
+		return NULL;
+	}
+	rtex_bind(t);
+	return t;
+}
+
+int rtex_begin(struct rtex *t) { return ctl("begin %u %u", t->handle[0], t->handle[1]); }
+int rtex_end(struct rtex *t) { return ctl("end %u %u", t->handle[0], t->handle[1]); }
+
+static void rtex_bind(struct rtex *t) {
 	t->view = wgpuTextureCreateView(t->tex, NULL);
 	WGPUBindGroupEntry e[3] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
 	e[0].binding = 0;
@@ -160,7 +199,6 @@ struct rtex *rtex_new(int w, int h, bool rgba) {
 	bd.entryCount = 3;
 	bd.entries = e;
 	t->bg = wgpuDeviceCreateBindGroup(R.device, &bd);
-	return t;
 }
 
 void rtex_free(struct rtex *t) {
@@ -170,7 +208,7 @@ void rtex_free(struct rtex *t) {
 		if (R.draws[i].t == t) R.draws[i].t = NULL;
 	wgpuBindGroupRelease(t->bg);
 	wgpuTextureViewRelease(t->view);
-	wgpuTextureDestroy(t->tex);
+	if (!t->shared) wgpuTextureDestroy(t->tex);
 	wgpuTextureRelease(t->tex);
 	free(t);
 }
@@ -234,7 +272,6 @@ static void *scan_reader(void *arg) {
 	return NULL;
 }
 
-static int ctl(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static int ctl(const char *fmt, ...) {
 	char cmd[512];
 	va_list ap;
@@ -569,8 +606,10 @@ void render_end(struct box damage) {
 		damage = box_intersect(damage, (struct box){0, 0, R.rw, R.rh});
 		ctl("present %d %d %d %d %d", slot, damage.x, damage.y, damage.w, damage.h);
 		R.cur = (R.cur + 1) % R.nring;
+		after_frame();
 		// frame_done follows the "frame" event.
 	} else if (readback) {
+		after_frame();
 		R.mapping = true;
 		wgpuBufferAddRef(R.readback);
 		WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
@@ -579,6 +618,7 @@ void render_end(struct box damage) {
 		cb.userdata1 = R.readback;
 		wgpuBufferMapAsync(R.readback, WGPUMapMode_Read, 0, (size_t)((R.w * 4 + 255) & ~255) * R.h, cb);
 	} else {
+		after_frame();
 		WGPUQueueWorkDoneCallbackInfo cb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
 		cb.mode = WGPUCallbackMode_AllowProcessEvents;
 		cb.callback = on_done;

@@ -47,6 +47,7 @@ struct surface {
 	bool mapped;  // has content
 	bool opaque_alpha;  // XRGB: ignore the buffer's alpha
 	struct rtex *tex;
+	struct gpubuf *gbuf;  // a shared texture shown instead of tex
 	bool vp_src_set;
 	double vp_src[4];
 	int vp_dst[2];
@@ -140,6 +141,18 @@ uint32_t now_ms(void);
 void schedule_repaint(void);
 void frame_done(uint64_t ns);
 void output_resized(int w, int h, int scale);
+void after_frame(void);
+
+// gpubuf.c: h9_gpu_buffer_v1's wl_buffers, of textures other connections
+// export (gpu-sharing).
+struct gpubuf;
+void gpubuf_init(void);
+struct gpubuf *gpubuf_from(struct wl_resource *buffer);
+struct rtex *gpubuf_tex(struct gpubuf *b);
+bool gpubuf_take(struct gpubuf *b);
+void gpubuf_attach(struct gpubuf *b, struct surface *s);
+void gpubuf_drop(struct gpubuf *b);
+void gpubuf_after_frame(void);
 struct surface *surface_at(double x, double y, double *sx, double *sy);
 void focus_toplevel(struct xdgsurf *x);
 
@@ -152,6 +165,10 @@ int rtex_w(struct rtex *t);
 int rtex_h(struct rtex *t);
 bool rtex_rgba(struct rtex *t);
 void rtex_upload(struct rtex *t, const void *data, int stride, struct box b);
+bool render_can_share(void);
+struct rtex *rtex_import(const char *token, int w, int h, bool rgba);
+int rtex_begin(struct rtex *t);
+int rtex_end(struct rtex *t);
 void render_begin(void);
 void render_quad(struct rtex *t, struct box dst, const double *src, const float color[4], bool opaque);
 void render_end(struct box damage);

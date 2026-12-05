@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="h9_gpu_buffer_v1">
+  <copyright>
+    Copyright the hyper9 authors. Same license as hyper9.
+  </copyright>
+
+  <description summary="wl_buffers from textures shared through h9's GPU device">
+    A program in an h9 guest that renders with WebGPU through
+    libwebgpu_h9 hands a texture to the compositor without a copy
+    (design/wayland-compositor.md). It exports the texture on its own
+    GPU connection with gpu-sharing's "export" ctl command, which gives
+    a token, and makes a wl_buffer from the token here.
+
+    Access to the texture passes between the program and the compositor
+    with gpu-sharing's "begin" and "end" commands. The program writes
+    "end" for a buffer before committing it; the compositor writes
+    "begin" before compositing it, and "end" before sending
+    wl_buffer.release, after which the program writes "begin" and may
+    draw into it again.
+  </description>
+
+  <interface name="h9_gpu_buffer_v1" version="1">
+    <enum name="format">
+      <entry name="bgra8unorm" value="0"/>
+      <entry name="rgba8unorm" value="1"/>
+    </enum>
+
+    <enum name="error">
+      <entry name="invalid_format" value="0" summary="the format isn't one of format's"/>
+      <entry name="invalid_size" value="1" summary="the width or height isn't positive"/>
+      <entry name="import_failed" value="2" summary="the token couldn't be imported"/>
+    </enum>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="create_buffer">
+      <description summary="a wl_buffer for an exported texture">
+        Makes a wl_buffer showing the texture exported with token, which
+        is width by height pixels in format, premultiplied.
+      </description>
+      <arg name="id" type="new_id" interface="wl_buffer"/>
+      <arg name="token" type="string"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="format" type="uint" enum="format"/>
+    </request>
+  </interface>
+</protocol>
