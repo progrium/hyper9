@@ -902,14 +902,18 @@ static const struct wl_output_interface output_impl = {output_release};
 
 static void output_gone(struct wl_resource *r) { wl_list_remove(wl_resource_get_link(r)); }
 
-static void output_send(struct wl_resource *r) {
+// bound is true on a bind and false on a resize: wl_output's name and
+// description are sent once, after binding, and Xwayland refuses a second
+// name ("An output named 'h9' already exists") and so never resizes its
+// root.
+static void output_send(struct wl_resource *r, bool bound) {
 	int v = wl_resource_get_version(r);
 	// 96 dpi, as h9's window has no physical size to report.
 	wl_output_send_geometry(r, 0, 0, server.mode.w * 254 / 960, server.mode.h * 254 / 960, WL_OUTPUT_SUBPIXEL_UNKNOWN, "h9", "window", WL_OUTPUT_TRANSFORM_NORMAL);
 	wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, server.mode.w, server.mode.h, 60000);
 	if (v >= WL_OUTPUT_SCALE_SINCE_VERSION) wl_output_send_scale(r, server.mode.scale);
-	if (v >= WL_OUTPUT_NAME_SINCE_VERSION) wl_output_send_name(r, "h9");
-	if (v >= WL_OUTPUT_DESCRIPTION_SINCE_VERSION) wl_output_send_description(r, "h9's window");
+	if (bound && v >= WL_OUTPUT_NAME_SINCE_VERSION) wl_output_send_name(r, "h9");
+	if (bound && v >= WL_OUTPUT_DESCRIPTION_SINCE_VERSION) wl_output_send_description(r, "h9's window");
 	if (v >= WL_OUTPUT_DONE_SINCE_VERSION) wl_output_send_done(r);
 }
 
@@ -918,7 +922,7 @@ static void bind_output(struct wl_client *c, void *data, uint32_t version, uint3
 	if (!r) return;
 	wl_resource_set_implementation(r, &output_impl, NULL, output_gone);
 	wl_list_insert(&server.outputs, wl_resource_get_link(r));
-	output_send(r);
+	output_send(r, true);
 }
 
 void output_resized(int w, int h, int scale) {
@@ -926,7 +930,11 @@ void output_resized(int w, int h, int scale) {
 	server.mode = (struct output_mode){w, h, scale};
 	render_resize(w, h);
 	struct wl_resource *r;
-	wl_resource_for_each(r, &server.outputs) output_send(r);
+	wl_resource_for_each(r, &server.outputs) output_send(r, false);
+	// Fullscreen and maximized windows, Xwayland's root among them, take
+	// the new size.
+	struct xdgsurf *x;
+	wl_list_for_each(x, &server.toplevels, link) if (x->configured && (x->fullscreen || x->maximized)) send_configure(x, 0, 0);
 	schedule_repaint();
 }
 
