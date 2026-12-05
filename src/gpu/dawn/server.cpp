@@ -97,6 +97,15 @@ struct Scope {
 // ---- H9_GPU_PROFILE ---------------------------------------------------
 
 bool gProfile = false;
+bool gTimeline = false;  // H9_GPU_PROFILE=timeline
+// The profile's GPU fields, which a work-done callback on Dawn's own
+// thread (Metal's) updates while the kproc reads them.
+std::mutex gProfMu;
+
+uint64_t nowNs();
+void timeline(const char* what, uint64_t n) {
+    if (gTimeline) fprintf(stderr, "h9tl s %llu %s %llu\n", (unsigned long long)nowNs(), what, (unsigned long long)n);
+}
 
 uint64_t nowNs() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -124,6 +133,7 @@ struct Timed {
 // submit, which for llama.cpp's generation is close to per token over
 // its submit batch count.
 void profileReport(h9gpu_conn* c) {
+    std::lock_guard<std::mutex> l(gProfMu);
     auto& p = c->prof;
     uint64_t now = nowNs();
     if (p.since == 0) {
@@ -520,9 +530,12 @@ void wQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer* cbs) {
     // How long the GPU takes from this submit to its work done, which is
     // the GPU's own time plus any queueing behind earlier submits.
     WGPUQueueWorkDoneCallbackInfo info = {};
-    info.mode = WGPUCallbackMode_AllowProcessEvents;
+    // Spontaneous, so that on Metal it runs when the GPU finishes rather
+    // than at the next tick.
+    info.mode = WGPUCallbackMode_AllowSpontaneous;
     info.callback = [](WGPUQueueWorkDoneStatus status, WGPUStringView, void* c, void* t0) {
         if (status != WGPUQueueWorkDoneStatus_Success) return;
+        std::lock_guard<std::mutex> l(gProfMu);
         auto& p = static_cast<h9gpu_conn*>(c)->prof;
         uint64_t now = nowNs(), start = uint64_t(reinterpret_cast<uintptr_t>(t0));
         p.gpu += now - start;
@@ -532,8 +545,10 @@ void wQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer* cbs) {
         p.busy += now - std::max(start, std::min(p.lastdone, now));
         p.lastdone = now;
         if (p.outstanding > 0) p.outstanding--;
+        timeline("done", p.outstanding);
     };
     info.userdata1 = tlsConn;
+    std::unique_lock<std::mutex> l(gProfMu);
     uint64_t now = nowNs();
     auto& p = tlsConn->prof;
     // Idle: the queue had finished everything before this submit.
@@ -546,7 +561,9 @@ void wQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer* cbs) {
         }
     }
     p.outstanding++;
+    timeline("submit", p.outstanding);
     info.userdata2 = reinterpret_cast<void*>(uintptr_t(now));
+    l.unlock();
     g.native.queueOnSubmittedWorkDone(q, info);
 }
 
@@ -568,6 +585,7 @@ void wQueueWriteBuffer(WGPUQueue q, WGPUBuffer b, uint64_t off, const void* data
 void initProcs() {
     const char* pe = getenv("H9_GPU_PROFILE");
     gProfile = pe != nullptr && *pe != 0 && strcmp(pe, "0") != 0;
+    gTimeline = pe != nullptr && strcmp(pe, "timeline") == 0;
     g.native = dawn::native::GetProcs();
     g.wrapped = g.native;
     DawnProcTable& p = g.wrapped;
@@ -769,10 +787,12 @@ int h9gpu_conn_handle(h9gpu_conn* c, const uint8_t* frame, size_t len, char* err
         return -1;
     }
     uint64_t t0 = gProfile ? nowNs() : 0;
+    timeline("frame", len);
     bool ok = c->server->HandleCommands(
         std::span<const volatile std::byte>(reinterpret_cast<const volatile std::byte*>(frame), len));
     if (gProfile) {
         c->prof.handle += nowNs() - t0;
+        timeline("handled", len);
         c->prof.frames++;
         c->prof.bytes += len;
     }

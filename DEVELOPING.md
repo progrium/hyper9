@@ -306,6 +306,9 @@ H9_GPU_PROFILE=1`), the library prints its time in calls, writing to the
 device, and waiting, and the time from a wait's end to the next submit.
 On lavapipe, for example, llama.cpp's generation
 shows the GPU busy 92% of the time and the server's own work at 2%.
+`H9_GPU_PROFILE=timeline`, in both, also logs each frame, submit, wait,
+and finished submit as an `h9tl` line with its host time, for following
+one token through the guest and the server.
 `H9_GPU_UNSAFE=1`, also in h9's environment and for measuring only,
 gives devices the toggles llama.cpp asks for natively
 (`disable_robustness`, `disable_workgroup_init`, and

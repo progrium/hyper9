@@ -55,6 +55,7 @@ bool gDebug = false;
 bool gTraceCalls = false;
 bool gRemoteDone = false;
 bool gProfile = false;  // H9_GPU_PROFILE=1: where the guest's time goes, every few seconds
+bool gTimeline = false;  // H9_GPU_PROFILE=timeline: also each frame, submit, and wait, with its time
 
 uint64_t NowNs() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -71,6 +72,12 @@ struct Profile {
     // between a result and the GPU's next job, which leaves the GPU idle.
     uint64_t waited = 0, tosubmit = 0, tosubmits = 0;
 } gProf;
+
+// One timeline event: "h9tl c <monotonic ns> <what> <n>", which sorts
+// with the server's "h9tl s" lines, on the same host clock.
+void Timeline(const char* what, uint64_t n) {
+    if (gTimeline) fprintf(stderr, "h9tl c %llu %s %llu\n", (unsigned long long)NowNs(), what, (unsigned long long)n);
+}
 
 void ProfileReport() {
     uint64_t now = NowNs();
@@ -254,6 +261,7 @@ bool Serializer::Flush() {
         ok = WriteAll(mConn->wire, h, kHeader) && WriteAll(mConn->wire, mBuf.data(), len);
     }
     DBG("conn %d: sent frame of %zu bytes\n", mConn->n, len);
+    Timeline("sent", len);
     if (gProfile) {
         gProf.flush += NowNs() - t0;
         gProf.frames++;
@@ -304,6 +312,7 @@ void Connection::Reader() {
             }
             if (have < kHeader + len) break;
             DBG("conn %d: got frame of %zu bytes\n", n, len);
+            Timeline("got", len);
             // The commands must be 8-byte aligned, which they're not after
             // a length at an odd place in the stream: copy them if so.
             const std::byte* p = in.data() + off + kHeader;
@@ -632,6 +641,7 @@ void QueueSubmit(WGPUQueue queue, size_t count, const WGPUCommandBuffer* command
         gProf.tosubmits++;
         gProf.waited = 0;
     }
+    Timeline("submit", StateOf(queue).submitted);
     gClient.queueSubmit(queue, count, commands);
     if (gRemoteDone) return;
     // Track this submit's work done in the same frame, with no callback of
@@ -706,7 +716,9 @@ WGPUWaitStatus InstanceWaitAny(WGPUInstance inst, size_t count, WGPUFutureWaitIn
         if (futures[i].future.id & kLocalFuture) return WaitAnyWithLocal(inst, count, futures);
     if (!gProfile) return WaitAnyRemote(inst, count, futures, timeoutNS);
     uint64_t t0 = NowNs();
+    Timeline("wait", count);
     WGPUWaitStatus st = WaitAnyRemote(inst, count, futures, timeoutNS);
+    Timeline("waited", count);
     std::lock_guard<std::recursive_mutex> l(G().mu);
     uint64_t now = NowNs();
     gProf.wait += now - t0;
@@ -791,6 +803,7 @@ __attribute__((constructor)) void Init() {
     gRemoteDone = ld && strcmp(ld, "0") == 0;
     const char* pf = getenv("H9_GPU_PROFILE");
     gProfile = pf && *pf && strcmp(pf, "0") != 0;
+    gTimeline = pf && strcmp(pf, "timeline") == 0;
     const char* f = getenv("H9_GPU_FLUSH");
     gFlushAll = f && strcmp(f, "all") == 0;
     static DawnProcTable procs = MakeProcs();
