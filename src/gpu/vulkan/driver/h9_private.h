@@ -152,6 +152,7 @@ VK_DEFINE_HANDLE_CASTS(h9_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
 
 struct h9_device_memory {
    struct vk_device_memory vk;
+   struct list_head buffers;  /* h9_buffer.mem_link: bound here */
    void *map;          /* guest copy, for host-visible types */
    bool owns_map;
    bool mapped;        /* vkMapMemory'd: upload at every submit */
@@ -162,8 +163,15 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(h9_device_memory, vk.base, VkDeviceMemory,
 
 struct h9_buffer {
    struct vk_buffer vk;
+   /* The buffer's bytes are buf's from base on. A buffer bound within
+    * another bound to the same memory shares that one's WGPUBuffer, as
+    * Vulkan's buffers on one memory share bytes (h9_BindBufferMemory2). */
    WGPUBuffer buf;
+   uint64_t base;
    uint64_t wsize;
+   WGPUBufferUsage wusage;
+   struct list_head mem_link;
+   bool on_mem_list;
    struct h9_device_memory *mem;
    uint64_t offset;
    struct list_head host_link;  /* in device->host_buffers when mem->map */

@@ -340,7 +340,7 @@ h9_descriptor_set_bind_group(struct h9_device *dev, struct h9_descriptor_set *se
                                                                 : d->sampler->sampler;
       } else if (d && d->buffer) {
          e->buffer = d->buffer->buf;
-         e->offset = d->offset;
+         e->offset = d->buffer->base + d->offset;
          uint64_t range = d->range == VK_WHOLE_SIZE ? d->buffer->vk.size - d->offset : d->range;
          /* WebGPU wants the binding at least as large as the shader's
           * type, padding included, where Vulkan only checks accesses;

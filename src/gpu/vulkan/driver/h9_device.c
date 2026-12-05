@@ -893,6 +893,7 @@ h9_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
       vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator, sizeof(*mem));
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   list_inithead(&mem->buffers);
 
    if (pAllocateInfo->memoryTypeIndex == 1) {
       if (mem->vk.host_ptr) {
@@ -917,6 +918,12 @@ h9_FreeMemory(VkDevice _device, VkDeviceMemory _mem, const VkAllocationCallbacks
    VK_FROM_HANDLE(h9_device_memory, mem, _mem);
    if (!mem)
       return;
+   simple_mtx_lock(&dev->mutex);
+   list_for_each_entry_safe(struct h9_buffer, b, &mem->buffers, mem_link) {
+      list_del(&b->mem_link);
+      b->on_mem_list = false;
+   }
+   simple_mtx_unlock(&dev->mutex);
    if (mem->owns_map)
       free(mem->map);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
@@ -998,6 +1005,7 @@ h9_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pCreateInfo,
    /* Storage too, for vkCmdCopyQueryPoolResults's shader to write. */
    if (u & VK_BUFFER_USAGE_TRANSFER_DST_BIT)
       bd.usage |= WGPUBufferUsage_QueryResolve | WGPUBufferUsage_Storage;
+   buf->wusage = bd.usage;
    buf->buf = wgpuDeviceCreateBuffer(dev->dev, &bd);
    *pBuffer = h9_buffer_to_handle(buf);
    return VK_SUCCESS;
@@ -1013,6 +1021,8 @@ h9_DestroyBuffer(VkDevice _device, VkBuffer _buffer, const VkAllocationCallbacks
    simple_mtx_lock(&dev->mutex);
    if (buf->on_host_list)
       list_del(&buf->host_link);
+   if (buf->on_mem_list)
+      list_del(&buf->mem_link);
    simple_mtx_unlock(&dev->mutex);
    wgpuBufferRelease(buf->buf);
    vk_buffer_destroy(&dev->vk, pAllocator, &buf->vk);
@@ -1059,6 +1069,27 @@ h9_BindBufferMemory2(VkDevice _device, uint32_t count, const VkBindBufferMemoryI
       VK_FROM_HANDLE(h9_device_memory, mem, infos[i].memory);
       buf->mem = mem;
       buf->offset = infos[i].memoryOffset;
+      /* ANGLE's robust contexts bind a buffer of the exact size over
+       * part of a larger one's memory and draw from it after copying
+       * into the larger one: it takes the larger one's WGPUBuffer, at
+       * its offset there. Bases stay multiples of 256, as offsets in
+       * memory are, so bindings at them are aligned. */
+      simple_mtx_lock(&dev->mutex);
+      list_for_each_entry(struct h9_buffer, o, &mem->buffers, mem_link) {
+         if (o == buf || o->offset > buf->offset ||
+             buf->offset - o->offset + o->base + buf->wsize > o->base + o->wsize ||
+             (o->wusage & buf->wusage) != buf->wusage)
+            continue;
+         wgpuBufferAddRef(o->buf);
+         wgpuBufferRelease(buf->buf);
+         buf->buf = o->buf;
+         buf->base = o->base + (buf->offset - o->offset);
+         break;
+      }
+      if (!buf->on_mem_list)
+         list_addtail(&buf->mem_link, &mem->buffers);
+      buf->on_mem_list = true;
+      simple_mtx_unlock(&dev->mutex);
       if (mem->map) {
          simple_mtx_lock(&dev->mutex);
          if (!buf->on_host_list)

@@ -778,6 +778,8 @@ h9_upload_depth(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *img,
    WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
    be.binding = 0;
    be.buffer = buf->buf;
+   be.offset = buf->base;
+   be.size = buf->wsize;
    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
    bgd.layout = wgpuRenderPipelineGetBindGroupLayout(rp, 0);
    bgd.entryCount = 1;
@@ -995,6 +997,7 @@ h9_read_depth24(struct h9_exec *x, struct h9_image *img, const VkBufferImageCopy
    be[0].textureView = view;
    be[1].binding = 1;
    be[1].buffer = buf->buf;
+   be[1].offset = buf->base;
    be[1].size = buf->wsize & ~3ull;
    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
    bgd.layout = dev->depth_read_bgl;
@@ -1072,13 +1075,13 @@ h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *
          b.layout.bytesPerRow = (uint32_t)pitch;
          b.layout.rowsPerImage = copy_rows;
          if (to_image) {
-            h9_pack16(x, false, hf->pack16, buf->buf, layer_off, bpr, staging, 0, pitch,
+            h9_pack16(x, false, hf->pack16, buf->buf, buf->base + layer_off, bpr, staging, 0, pitch,
                       ext.width, copy_rows, sd.size);
             wgpuCommandEncoderCopyBufferToTexture(x->enc, &b, &t, &ext);
          } else {
             wgpuCommandEncoderCopyTextureToBuffer(x->enc, &t, &b, &ext);
-            h9_pack16(x, true, hf->pack16, staging, 0, pitch, buf->buf, layer_off, bpr,
-                      ext.width, copy_rows, buf->wsize);
+            h9_pack16(x, true, hf->pack16, staging, 0, pitch, buf->buf, buf->base + layer_off, bpr,
+                      ext.width, copy_rows, buf->base + buf->wsize);
          }
          wgpuBufferRelease(staging);
          continue;
@@ -1090,7 +1093,7 @@ h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *
       if ((bpr % 256) == 0 || copy_rows == 1) {
          if ((layer_off & 3) == 0 || !(bpp & 3)) {
             b.buffer = buf->buf;
-            b.layout.offset = layer_off;
+            b.layout.offset = buf->base + layer_off;
             if (copy_rows > 1)
                b.layout.bytesPerRow = (uint32_t)bpr;
             if (to_image)
@@ -1113,11 +1116,12 @@ h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *
       b.layout.bytesPerRow = (uint32_t)pitch;
       b.layout.rowsPerImage = copy_rows;
       if (to_image) {
-         h9_repack(x, buf->buf, layer_off, bpr, staging, 0, pitch, row_bytes, copy_rows, sd.size);
+         h9_repack(x, buf->buf, buf->base + layer_off, bpr, staging, 0, pitch, row_bytes, copy_rows, sd.size);
          wgpuCommandEncoderCopyBufferToTexture(x->enc, &b, &t, &ext);
       } else {
          wgpuCommandEncoderCopyTextureToBuffer(x->enc, &t, &b, &ext);
-         h9_repack(x, staging, 0, pitch, buf->buf, layer_off, bpr, row_bytes, copy_rows, buf->wsize);
+         h9_repack(x, staging, 0, pitch, buf->buf, buf->base + layer_off, bpr, row_bytes, copy_rows,
+                   buf->base + buf->wsize);
       }
       wgpuBufferRelease(staging);
    }
@@ -1715,7 +1719,8 @@ h9_vertex_merge(struct h9_exec *x, struct h9_pipeline *p)
          uint32_t s = m->slot[k], b = p->vslot_binding[s];
          if (!x->vbuf[b] || !m->width[k])
             continue;
-         h9_repack(x, x->vbuf[b]->buf, x->vbuf_offset[b] + p->vslot_offset[s], p->vbuf_strides[b],
+         h9_repack(x, x->vbuf[b]->buf, x->vbuf[b]->base + x->vbuf_offset[b] + p->vslot_offset[s],
+                   p->vbuf_strides[b],
                    x->vmerge[g], m->base[k], pitch, m->width[k], rows, bd.size);
       }
    }
@@ -1763,7 +1768,7 @@ h9_vertex_repack(struct h9_exec *x, struct h9_pipeline *p)
       bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
       x->vcopy[b] = wgpuDeviceCreateBuffer(x->dev->dev, &bd);
       if (rows && row)
-         h9_repack(x, buf->buf, off, pitch ? stride : row, x->vcopy[b], 0,
+         h9_repack(x, buf->buf, buf->base + off, pitch ? stride : row, x->vcopy[b], 0,
                    pitch ? pitch : row, row, rows, size);
    }
    h9_xfb_reenter_pass(x, in_pass);
@@ -1828,13 +1833,14 @@ h9_flush_draw(struct h9_exec *x, bool indexed, int pass)
          wgpuRenderPassEncoderSetVertexBuffer(x->rp, i, x->vcopy[b], p->vslot_offset[i], WGPU_WHOLE_SIZE);
          continue;
       }
-      wgpuRenderPassEncoderSetVertexBuffer(x->rp, i, x->vbuf[b]->buf, x->vbuf_offset[b] + p->vslot_offset[i],
+      wgpuRenderPassEncoderSetVertexBuffer(x->rp, i, x->vbuf[b]->buf,
+                                           x->vbuf[b]->base + x->vbuf_offset[b] + p->vslot_offset[i],
                                            WGPU_WHOLE_SIZE);
    }
    if (indexed && x->ibuf)
       wgpuRenderPassEncoderSetIndexBuffer(x->rp, x->ibuf->buf,
          x->itype == VK_INDEX_TYPE_UINT32 ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16,
-         x->ibuf_offset, WGPU_WHOLE_SIZE);
+         x->ibuf->base + x->ibuf_offset, WGPU_WHOLE_SIZE);
    if (p->push_size)
       wgpuRenderPassEncoderSetImmediates(x->rp, 0, x->push, p->push_size);
    h9_apply_viewport(x);
@@ -1989,6 +1995,7 @@ h9_rewrite_draw(struct h9_exec *x, bool indexed, uint32_t count, uint32_t instan
       imm[0] = (uint32_t)(x->ibuf_offset / isize) + first;
       imm[3] = isize == 4 ? 2 : 1;
       be[0].buffer = x->ibuf->buf;
+      be[0].offset = x->ibuf->base;
       be[0].size = x->ibuf->wsize;
    }
    be[1].binding = 1;
@@ -2142,6 +2149,7 @@ h9_restart_draw(struct h9_exec *x, uint32_t count, uint32_t instances, uint32_t 
                                 WGPU_BIND_GROUP_ENTRY_INIT };
    be[0].binding = 0;
    be[0].buffer = x->ibuf->buf;
+   be[0].offset = x->ibuf->base;
    be[0].size = x->ibuf->wsize;
    be[1].binding = 1;
    be[1].buffer = out;
@@ -2291,6 +2299,7 @@ h9_copy_query_results(struct h9_exec *x, const struct vk_cmd_copy_query_pool_res
    be[1].size = bd.size;
    be[2].binding = 2;
    be[2].buffer = buf->buf;
+   be[2].offset = buf->base;
    be[2].size = buf->wsize;
    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
    WGPUComputePipeline cp = h9_query_copy_pipeline(dev);
@@ -2813,7 +2822,7 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
       VK_FROM_HANDLE(h9_buffer, buf, d->buffer);
       for (int pass = 0; h9_flush_draw(x, false, pass); pass++)
          for (uint32_t i = 0; i < d->draw_count; i++)
-            wgpuRenderPassEncoderDrawIndirect(x->rp, buf->buf, d->offset + (uint64_t)i * d->stride);
+            wgpuRenderPassEncoderDrawIndirect(x->rp, buf->buf, buf->base + d->offset + (uint64_t)i * d->stride);
       break;
    }
    case VK_CMD_DRAW_INDEXED_INDIRECT: {
@@ -2821,7 +2830,7 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
       VK_FROM_HANDLE(h9_buffer, buf, d->buffer);
       for (int pass = 0; h9_flush_draw(x, true, pass); pass++)
          for (uint32_t i = 0; i < d->draw_count; i++)
-            wgpuRenderPassEncoderDrawIndexedIndirect(x->rp, buf->buf, d->offset + (uint64_t)i * d->stride);
+            wgpuRenderPassEncoderDrawIndexedIndirect(x->rp, buf->buf, buf->base + d->offset + (uint64_t)i * d->stride);
       break;
    }
    case VK_CMD_DISPATCH:
@@ -2840,7 +2849,8 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
    case VK_CMD_DISPATCH_INDIRECT: {
       VK_FROM_HANDLE(h9_buffer, buf, c->u.dispatch_indirect.buffer);
       if (h9_flush_dispatch(x))
-         wgpuComputePassEncoderDispatchWorkgroupsIndirect(x->cp, buf->buf, c->u.dispatch_indirect.offset);
+         wgpuComputePassEncoderDispatchWorkgroupsIndirect(x->cp, buf->buf,
+                                                          buf->base + c->u.dispatch_indirect.offset);
       break;
    }
    case VK_CMD_BEGIN_RENDERING:
@@ -2895,31 +2905,30 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
          VK_FROM_HANDLE(h9_buffer, dst, ci->dstBuffer);
          for (uint32_t i = 0; i < ci->regionCount; i++) {
             const VkBufferCopy2 *r = &ci->pRegions[i];
-            bool aligned = !((r->srcOffset | r->dstOffset | r->size) & 3);
-            if (aligned && src != dst) {
-               wgpuCommandEncoderCopyBufferToBuffer(x->enc, src->buf, r->srcOffset, dst->buf,
-                                                    r->dstOffset, r->size);
+            uint64_t so = src->base + r->srcOffset, dof = dst->base + r->dstOffset;
+            bool aligned = !((so | dof | r->size) & 3);
+            if (aligned && src->buf != dst->buf) {
+               wgpuCommandEncoderCopyBufferToBuffer(x->enc, src->buf, so, dst->buf, dof, r->size);
                continue;
             }
-            if (!aligned && src != dst) {
-               h9_repack(x, src->buf, r->srcOffset, r->size, dst->buf, r->dstOffset, r->size, r->size, 1,
-                         dst->wsize);
+            if (!aligned && src->buf != dst->buf) {
+               h9_repack(x, src->buf, so, r->size, dst->buf, dof, r->size, r->size, 1,
+                         dst->base + dst->wsize);
                continue;
             }
             /* WebGPU copies within one buffer neither way: through a
              * staging buffer holding the source's words. */
-            uint64_t lo = r->srcOffset & ~3ull, hi = align64(r->srcOffset + r->size, 4);
+            uint64_t lo = so & ~3ull, hi = align64(so + r->size, 4);
             WGPUBufferDescriptor sd = WGPU_BUFFER_DESCRIPTOR_INIT;
             sd.size = hi - lo;
             sd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
             WGPUBuffer staging = wgpuDeviceCreateBuffer(x->dev->dev, &sd);
             wgpuCommandEncoderCopyBufferToBuffer(x->enc, src->buf, lo, staging, 0, sd.size);
             if (aligned)
-               wgpuCommandEncoderCopyBufferToBuffer(x->enc, staging, 0, dst->buf, r->dstOffset,
-                                                    r->size);
+               wgpuCommandEncoderCopyBufferToBuffer(x->enc, staging, 0, dst->buf, dof, r->size);
             else
-               h9_repack(x, staging, r->srcOffset - lo, r->size, dst->buf, r->dstOffset, r->size, r->size, 1,
-                         dst->wsize);
+               h9_repack(x, staging, so - lo, r->size, dst->buf, dof, r->size, r->size, 1,
+                         dst->base + dst->wsize);
             wgpuBufferRelease(staging);
          }
          h9_written(x, dst);
@@ -2952,7 +2961,7 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
          break;
       case VK_CMD_UPDATE_BUFFER: {
          VK_FROM_HANDLE(h9_buffer, dst, c->u.update_buffer.dst_buffer);
-         wgpuCommandEncoderWriteBuffer(x->enc, dst->buf, c->u.update_buffer.dst_offset,
+         wgpuCommandEncoderWriteBuffer(x->enc, dst->buf, dst->base + c->u.update_buffer.dst_offset,
                                        c->u.update_buffer.data, c->u.update_buffer.data_size);
          h9_written(x, dst);
          break;
@@ -2962,12 +2971,12 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
          uint64_t size = c->u.fill_buffer.size == VK_WHOLE_SIZE ?
             (dst->vk.size - c->u.fill_buffer.dst_offset) & ~3ull : c->u.fill_buffer.size;
          if (c->u.fill_buffer.data == 0) {
-            wgpuCommandEncoderClearBuffer(x->enc, dst->buf, c->u.fill_buffer.dst_offset, size);
+            wgpuCommandEncoderClearBuffer(x->enc, dst->buf, dst->base + c->u.fill_buffer.dst_offset, size);
          } else {
             uint32_t *data = malloc(size);
             for (uint64_t i = 0; i < size / 4; i++)
                data[i] = c->u.fill_buffer.data;
-            wgpuCommandEncoderWriteBuffer(x->enc, dst->buf, c->u.fill_buffer.dst_offset, data, size);
+            wgpuCommandEncoderWriteBuffer(x->enc, dst->buf, dst->base + c->u.fill_buffer.dst_offset, data, size);
             free(data);
          }
          h9_written(x, dst);
@@ -3052,7 +3061,7 @@ h9_upload_host_memory(struct h9_device *dev)
          continue;
       uint64_t size = MIN2(buf->wsize, mem->vk.size - buf->offset) & ~3ull;
       if (size)
-         wgpuQueueWriteBuffer(dev->q, buf->buf, 0, (char *)mem->map + buf->offset, size);
+         wgpuQueueWriteBuffer(dev->q, buf->buf, buf->base, (char *)mem->map + buf->offset, size);
    }
    list_for_each_entry(struct h9_image, img, &dev->host_images, host_link) {
       struct h9_device_memory *mem = img->mem;
@@ -3142,7 +3151,7 @@ h9_readback(struct h9_device *dev, struct util_dynarray *written)
       bd.size = buf->wsize;
       bd.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
       staging[i] = wgpuDeviceCreateBuffer(dev->dev, &bd);
-      wgpuCommandEncoderCopyBufferToBuffer(enc, buf->buf, 0, staging[i], 0, buf->wsize);
+      wgpuCommandEncoderCopyBufferToBuffer(enc, buf->buf, buf->base, staging[i], 0, buf->wsize);
       i++;
    }
    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);

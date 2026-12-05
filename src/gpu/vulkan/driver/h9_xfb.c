@@ -204,7 +204,7 @@ h9_xfb_begin(struct h9_device *dev, struct h9_xfb_state *s, WGPUCommandEncoder e
    for (uint32_t i = 0; counters && i < count && first + i < H9_XFB_MAX_BUFFERS; i++) {
       VK_FROM_HANDLE(h9_buffer, c, counters[i]);
       if (c)
-         wgpuCommandEncoderCopyBufferToBuffer(enc, c->buf, offsets ? offsets[i] : 0, s->counts,
+         wgpuCommandEncoderCopyBufferToBuffer(enc, c->buf, c->base + (offsets ? offsets[i] : 0), s->counts,
                                               4 * (first + i), 4);
    }
    s->active = true;
@@ -218,7 +218,7 @@ h9_xfb_end(struct h9_device *dev, struct h9_xfb_state *s, WGPUCommandEncoder enc
       VK_FROM_HANDLE(h9_buffer, c, counters[i]);
       if (c)
          wgpuCommandEncoderCopyBufferToBuffer(enc, s->counts, 4 * (first + i), c->buf,
-                                              offsets ? offsets[i] : 0, 4);
+                                              c->base + (offsets ? offsets[i] : 0), 4);
    }
    if (s->counts)
       wgpuBufferRelease(s->counts);
@@ -358,7 +358,7 @@ h9_xfb_entry(struct h9_device *dev, const struct h9_xfb_draw *d, const struct h9
          return true;
       }
       e->buffer = desc->buffer->buf;
-      e->offset = desc->offset;
+      e->offset = desc->buffer->base + desc->offset;
       if (bl->dynamic_index >= 0 && bl->dynamic_index + elem < 32)
          e->offset += d->dyn[r->group][bl->dynamic_index + elem];
       uint64_t range = desc->range == VK_WHOLE_SIZE ? desc->buffer->vk.size - desc->offset : desc->range;
@@ -472,16 +472,18 @@ h9_xfb_capture(struct h9_device *dev, struct h9_xfb_state *s, WGPUCommandEncoder
             e->size = 16;
          } else if (r->binding == H9_XFB_BINDING_INDEX) {
             e->buffer = d->indexed && d->ibuf ? d->ibuf->buf : dev->dummy_buffer;
+            e->offset = d->indexed && d->ibuf ? d->ibuf->base : 0;
             e->size = d->indexed && d->ibuf ? d->ibuf->wsize : 256;
          } else if (r->binding >= H9_XFB_BINDING_OUT && r->binding < H9_XFB_BINDING_OUT + H9_XFB_MAX_BUFFERS) {
             uint32_t xi = r->binding - H9_XFB_BINDING_OUT;
             e->buffer = s->buf[xi]->buf;
-            e->offset = out_base[xi];
+            e->offset = s->buf[xi]->base + out_base[xi];
             e->size = out_size[xi];
          } else if (r->binding >= H9_XFB_BINDING_VERTEX &&
                     r->binding < H9_XFB_BINDING_VERTEX + H9_XFB_MAX_VBUFS) {
             struct h9_buffer *vb = d->vbuf[r->binding - H9_XFB_BINDING_VERTEX];
             e->buffer = vb ? vb->buf : dev->dummy_buffer;
+            e->offset = vb ? vb->base : 0;
             e->size = vb ? vb->wsize : 256;
          } else if (!h9_xfb_entry(dev, d, r, e)) {
             fprintf(stderr, "h9vk: transform feedback: no descriptor at set %u binding %u\n",
