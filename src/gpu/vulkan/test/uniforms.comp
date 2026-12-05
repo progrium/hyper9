@@ -1,0 +1,22 @@
+#version 450
+// 16 uniform buffers in one stage, more than WebGPU's 12: the driver
+// turns the last four into read-only storage buffers.
+layout(local_size_x = 1) in;
+#define U(n) layout(set = 0, binding = n) uniform U##n { uvec4 v[4]; float f; } u##n;
+U(0) U(1) U(2) U(3) U(4) U(5) U(6) U(7) U(8) U(9) U(10) U(11) U(12) U(13) U(14) U(15)
+layout(set = 0, binding = 16) buffer Out { uint r[]; } o;
+uint get(uint n) {
+  switch (n) {
+  case 0: return u0.v[3].w + uint(u0.f); case 1: return u1.v[3].w + uint(u1.f);
+  case 2: return u2.v[3].w + uint(u2.f); case 3: return u3.v[3].w + uint(u3.f);
+  case 4: return u4.v[3].w + uint(u4.f); case 5: return u5.v[3].w + uint(u5.f);
+  case 6: return u6.v[3].w + uint(u6.f); case 7: return u7.v[3].w + uint(u7.f);
+  case 8: return u8.v[3].w + uint(u8.f); case 9: return u9.v[3].w + uint(u9.f);
+  case 10: return u10.v[3].w + uint(u10.f); case 11: return u11.v[3].w + uint(u11.f);
+  case 12: return u12.v[3].w + uint(u12.f); case 13: return u13.v[3].w + uint(u13.f);
+  case 14: return u14.v[3].w + uint(u14.f); default: return u15.v[3].w + uint(u15.f);
+  }
+}
+void main() {
+  for (uint n = 0; n < 16; n++) o.r[n] = get(n);
+}

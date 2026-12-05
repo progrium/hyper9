@@ -20,6 +20,7 @@ case "${1:-$(uname -s)-$(uname -m)}" in
 Linux-x86_64|x86_64-linux-gnu) target=x86_64-linux-gnu zt=x86_64-linux-gnu.2.31 ;;
 Linux-aarch64|aarch64-linux-gnu) target=aarch64-linux-gnu zt=aarch64-linux-gnu.2.31 ;;
 Darwin-arm64|aarch64-macos) target=aarch64-macos zt=native ;;
+Darwin-x86_64|x86_64-macos) target=x86_64-macos zt=native ;;
 *) echo "dawn-build: unknown target ${1:-}" >&2; exit 2 ;;
 esac
 
@@ -33,7 +34,7 @@ printf '#!/bin/sh\nexec zig ranlib "$@"\n' >"$wrap/ranlib"
 chmod +x "$wrap"/*
 
 backends=(-DDAWN_ENABLE_VULKAN=ON -DDAWN_ENABLE_METAL=OFF)
-[ "$target" = aarch64-macos ] && backends=(-DDAWN_ENABLE_VULKAN=OFF -DDAWN_ENABLE_METAL=ON)
+case $target in *-macos) backends=(-DDAWN_ENABLE_VULKAN=OFF -DDAWN_ENABLE_METAL=ON) ;; esac
 
 out="$H9_LOCAL/dawn/build-$target"
 prefix="$H9_LOCAL/dawn/$target"
@@ -57,7 +58,7 @@ cmake --install "$out" >/dev/null 2>&1 || true
 cp "$out/src/dawn/wire/libdawn_wire.a" "$out/src/dawn/libdawn_proc.a" "$prefix/lib/"
 cp -R "$src/include/dawn/wire/." "$prefix/include/dawn/wire/"
 cp "$out"/gen/include/dawn/wire/client/*.h "$prefix/include/dawn/wire/client/"
-if command -v strip >/dev/null && [ "$target" != aarch64-macos ]; then strip -g "$prefix"/lib/*.a; fi
+if command -v strip >/dev/null && [ "${target%-macos}" = "$target" ]; then strip -g "$prefix"/lib/*.a; fi
 echo "$DAWN_REV" >"$prefix/REVISION"
 stage="$H9_LOCAL/dawn/stage"
 rm -rf "$stage" && mkdir -p "$stage" && cp -R "$prefix" "$stage/dawn-$DAWN_REV-$target"

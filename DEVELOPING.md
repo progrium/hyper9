@@ -292,6 +292,34 @@ The library looks for the device at `$H9_GPU`, `/dev/gpu`, then
 the ones a program can wait on (submits, `Async` calls, `ProcessEvents`,
 and `WaitAny`).
 
+### Vulkan driver
+
+The guest's Vulkan driver ([vulkan-driver](design/vulkan-driver.md)),
+`libvulkan_h9.so`, is a Mesa driver in `src/gpu/vulkan/driver`, on Mesa's
+Vulkan runtime at `MESA_REV` (`scripts/pins.sh`), with
+`src/gpu/vulkan/mesa.patch` adding it to Mesa's build. It translates
+SPIR-V to WGSL with `libh9_tint.so` (`src/gpu/vulkan/tint`), Tint behind a
+C API, built in Dawn's tree. For now it's developed on the Linux host
+against native Dawn rather than in a guest: `scripts/vulkan-driver.sh`
+builds Dawn at the pin with Tint's SPIR-V reader, then Mesa with the
+driver, into `.local/vulkan-driver`, and prints the `VK_DRIVER_FILES`
+that picks it. Dawn needs a Vulkan driver of its own beneath it, such
+as lavapipe:
+
+```sh
+scripts/fetch.sh dawn
+scripts/vulkan-driver.sh
+export VK_DRIVER_FILES=.local/vulkan-driver/mesa/src/h9/driver/h9_devenv_icd.x86_64.json:/usr/share/vulkan/icd.d/lvp_icd.json
+vulkaninfo --summary
+vkcube --gpu_number 0
+```
+
+`src/gpu/vulkan/test` has programs that check the driver against
+lavapipe: `compute` (a compute shader with push constants over storage
+buffers) and `uniforms` (16 uniform buffers in one stage, more than
+WebGPU allows). Build their shaders with `glslangValidator -V`.
+`H9VK_DEBUG=1` prints each shader's WGSL.
+
 ### Wine
 
 `scripts/wine-root.sh` makes an Alpine amd64 root with Wine 11 in it, at
