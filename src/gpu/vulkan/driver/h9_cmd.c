@@ -1909,10 +1909,32 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
          VK_FROM_HANDLE(h9_buffer, dst, ci->dstBuffer);
          for (uint32_t i = 0; i < ci->regionCount; i++) {
             const VkBufferCopy2 *r = &ci->pRegions[i];
-            if ((r->srcOffset | r->dstOffset | r->size) & 3)
-               fprintf(stderr, "h9vk: unaligned buffer copy rounded\n");
-            wgpuCommandEncoderCopyBufferToBuffer(x->enc, src->buf, r->srcOffset & ~3ull, dst->buf,
-                                                 r->dstOffset & ~3ull, align64(r->size, 4));
+            bool aligned = !((r->srcOffset | r->dstOffset | r->size) & 3);
+            if (aligned && src != dst) {
+               wgpuCommandEncoderCopyBufferToBuffer(x->enc, src->buf, r->srcOffset, dst->buf,
+                                                    r->dstOffset, r->size);
+               continue;
+            }
+            if (!aligned && src != dst) {
+               h9_repack(x, src->buf, r->srcOffset, r->size, dst->buf, r->dstOffset, r->size, r->size, 1,
+                         dst->wsize);
+               continue;
+            }
+            /* WebGPU copies within one buffer neither way: through a
+             * staging buffer holding the source's words. */
+            uint64_t lo = r->srcOffset & ~3ull, hi = align64(r->srcOffset + r->size, 4);
+            WGPUBufferDescriptor sd = WGPU_BUFFER_DESCRIPTOR_INIT;
+            sd.size = hi - lo;
+            sd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+            WGPUBuffer staging = wgpuDeviceCreateBuffer(x->dev->dev, &sd);
+            wgpuCommandEncoderCopyBufferToBuffer(x->enc, src->buf, lo, staging, 0, sd.size);
+            if (aligned)
+               wgpuCommandEncoderCopyBufferToBuffer(x->enc, staging, 0, dst->buf, r->dstOffset,
+                                                    r->size);
+            else
+               h9_repack(x, staging, r->srcOffset - lo, r->size, dst->buf, r->dstOffset, r->size, r->size, 1,
+                         dst->wsize);
+            wgpuBufferRelease(staging);
          }
          h9_written(x, dst);
          break;

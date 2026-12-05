@@ -184,22 +184,41 @@ void PackLocations(core::ir::Module& mod) {
             fn->SetParams(params);
         }
 
-        // Outputs.
+        // Outputs. A fragment shader's are widened too: WebGPU wants at least
+        // as many components as the attachment's format has, and four to
+        // blend, where Vulkan leaves the missing ones undefined.
         auto* str = fn->ReturnType()->As<core::type::Struct>();
         if (!str) {
-            if (auto loc = fn->ReturnLocation()) fn->SetReturnLocation(loc_of(*loc));
+            auto loc = fn->ReturnLocation();
+            if (!loc) continue;
+            fn->SetReturnLocation(loc_of(*loc));
+            auto* rt = fn->ReturnType();
+            uint32_t n = width(rt);
+            if (!fn->IsFragment() || n == 4) continue;
+            auto* wide = ty.vec4(rt->DeepestElement());
+            fn->SetReturnType(wide);
+            for (auto* inst = fn->Block()->Front(); inst; inst = inst->next) {
+                auto* ret = inst->As<core::ir::Return>();
+                if (!ret || !ret->Value()) continue;
+                auto* v = ret->Value();
+                b.InsertBefore(ret, [&] {
+                    Vector<core::ir::Value*, 4> cs;
+                    for (uint32_t k = 0; k < 4; k++)
+                        cs.Push(k >= n ? b.Zero(rt->DeepestElement())
+                                : n == 1 ? v
+                                         : b.Access(rt->DeepestElement(), v, b.Constant(core::u32(k))));
+                    ret->SetValue(b.Construct(wide, cs));
+                });
+            }
             continue;
         }
         bool any = false;
         for (auto* m : str->Members()) any |= m->Attributes().location.has_value();
         if (!any) continue;
-        if (!fn->IsVertex()) {
-            for (auto* m : str->Members()) {
-                if (auto loc = m->Attributes().location)
-                    const_cast<core::type::StructMember*>(m)->SetLocation(loc_of(*loc));
-            }
-            continue;
-        }
+        // Members share a slot by location and, for dual-source blending, blend source.
+        auto key = [&](const core::IOAttributes& a) {
+            return loc_of(*a.location) | (a.blend_src.value_or(0) << 16);
+        };
 
         // A new member for each builtin and each location, in that order.
         Vector<core::type::Manager::StructMemberDesc, 8> descs;
@@ -212,8 +231,8 @@ void PackLocations(core::ir::Module& mod) {
                 elems.push_back(nullptr);
                 continue;
             }
-            if (slot.count(loc_of(*loc))) continue;
-            slot[loc_of(*loc)] = descs.Length();
+            if (slot.count(key(m->Attributes()))) continue;
+            slot[key(m->Attributes())] = descs.Length();
             auto attrs = m->Attributes();
             attrs.location = loc_of(*loc);
             descs.Push({mod.symbols.New(), ty.vec4(m->Type()->DeepestElement()), attrs});
@@ -239,7 +258,7 @@ void PackLocations(core::ir::Module& mod) {
                         args[bi++] = mv;
                         continue;
                     }
-                    uint32_t i = slot[loc_of(*loc)], c = comp_of(*loc), n = width(m->Type());
+                    uint32_t i = slot[key(m->Attributes())], c = comp_of(*loc), n = width(m->Type());
                     if (n == 4) {
                         args[i] = mv;
                         continue;
