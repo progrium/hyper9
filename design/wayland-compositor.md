@@ -67,7 +67,7 @@ None beyond its dependencies: h9wl is an ordinary guest program, and reaches onl
 
 - [x] Integration: "a wl_shm client's window shows in the headless screen through h9wl".
 - [x] Integration: "an X11 program's window shows through Xwayland".
-- [ ] Integration: "a WebGPU client's frames reach h9wl through h9_gpu_buffer_v1, with no upload".
+- [x] Integration: "a WebGPU client's frames reach h9wl through h9_gpu_buffer_v1, with no upload".
 - [x] Integration: "a key and a click injected by the headless hooks reach a Wayland client".
 - [x] Integration: "the clipboard passes between a Wayland client and /dev/snarf".
 - [ ] By hand: a GTK 4 program and an SDL game on llvmpipe in the window on macOS, Windows, and Linux.
@@ -89,3 +89,4 @@ None beyond its dependencies: h9wl is an ordinary guest program, and reaches onl
 ## Updates
 
 - 2026-12-05: On `gpu-spike`, h9wl's core, input, clipboard, and Xwayland are in `src/h9wl/`, built by `zig build h9wl` against a pinned Alpine root from `scripts/fetch.sh gui`. The four checked cases are engine cases in `tests/engines.zig`, run by `zig build present` on a `-Dgpu=dawn` build, since only the in-process headless hooks can read the screen and inject input; they pass on SwiftShader. Xwayland runs rootful and fullscreen with `-shm` (the root has no GL driver), not rootless, so h9wl needs no X11 window manager. Running h9wl in h9 needed the Linux fixes from the desktop-gaps work (`recvmsg` with `MSG_DONTWAIT` on a blocking socket, `mremap` of shared file mappings). `h9_gpu_buffer_v1` and the archive aren't built yet.
+- 2026-12-05: `h9_gpu_buffer_v1` is built (`src/h9wl/gpubuf.c`, the XML in `src/h9wl/protocol/`), with the `wlgpu` client and its engine case, which passes on SwiftShader (lavapipe exports no semaphores). `zig build h9wl` also makes the layer, `zig-out/h9wl/h9wl-amd64-musl.tar.gz`. By hand, in h9 on Linux with Mesa's llvmpipe in the guest and h9wl offscreen: GTK 4's `gtk4-demo` and the SDL 2 game `lbreakouthd` render. The window runs on macOS and Windows are still to do; on an Intel Mac, the four first cases pass on Metal's headless screen.

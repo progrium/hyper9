@@ -91,4 +91,18 @@ pub fn addSteps(b: *std.Build) void {
     step.dependOn(&b.addInstallArtifact(gpu, .{ .dest_dir = .{ .override = dest } }).step);
 
     step.dependOn(&b.addInstallFileWithDir(.{ .cwd_relative = b.pathJoin(&.{ client, "libwebgpu_h9.so" }) }, dest, "libwebgpu_h9.so").step);
+
+    // The layer for Linux roots: h9wl and the library where a root keeps
+    // them, and the protocol's XML for toolkits and programs, as a tar to
+    // unpack over a root that has Wayland's and xkbcommon's libraries.
+    const stage = b.addWriteFiles();
+    _ = stage.addCopyFile(exe.getEmittedBin(), "usr/bin/h9wl");
+    _ = stage.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ client, "libwebgpu_h9.so" }) }, "usr/lib/libwebgpu_h9.so");
+    _ = stage.addCopyFile(b.path("src/h9wl/protocol/h9-gpu-buffer-v1.xml"), "usr/share/wayland-protocols/h9/h9-gpu-buffer-v1.xml");
+    const tar = b.addSystemCommand(&.{ "tar", "-czf" });
+    const archive = tar.addOutputFileArg("h9wl-amd64-musl.tar.gz");
+    tar.addArg("-C");
+    tar.addDirectoryArg(stage.getDirectory());
+    tar.addArgs(&.{ "usr" });
+    step.dependOn(&b.addInstallFileWithDir(archive, .{ .custom = "h9wl" }, "h9wl-amd64-musl.tar.gz").step);
 }

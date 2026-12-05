@@ -2067,9 +2067,13 @@ guest ([wayland-compositor](design/wayland-compositor.md)), gives Linux
 programs windows in the `--gfx` window: it composites on the host's GPU
 through `#G`, claims the window with scanout, and takes the pointer and
 keys from `/9/dev/mouse` and `/9/dev/kbd` and the clipboard from
-`/9/dev/snarf`. `zig build h9wl` builds it for amd64 musl, with a root to
-run it in from `scripts/fetch.sh gui` (DEVELOPING.md). Run it with a
-program, and it exits when the program does:
+`/9/dev/snarf`. `zig build h9wl` builds it for amd64 musl, and a layer
+to unpack over a Linux root, `zig-out/h9wl/h9wl-amd64-musl.tar.gz`, with
+`/usr/bin/h9wl` and `/usr/lib/libwebgpu_h9.so`; the root needs Wayland's
+server library, xkbcommon, and xkeyboard-config (on Alpine, `apk add
+wayland-libs-server libxkbcommon xkeyboard-config`, and `xwayland` for X11
+programs). `scripts/fetch.sh gui` makes such a root (DEVELOPING.md). Run
+h9wl with a program, and it exits when the program does:
 
 ```sh
 h9 --gfx --gpu --dir .local/linux/gui-amd64:#L --cwd zig-out/h9wl/amd64-musl \
@@ -2083,9 +2087,15 @@ h9 --gfx --gpu --dir .local/linux/gui-amd64:#L --cwd zig-out/h9wl/amd64-musl \
 - `--xwayland` starts Xwayland when an X11 program first connects to `:0`.
   Xwayland runs rootful and fullscreen, so X11 programs' windows are inside
   its root window, under whatever X11 window manager the guest runs.
-- Programs hand h9wl their windows as `wl_shm` buffers, shared memory
-  it uploads to the GPU. `h9_gpu_buffer_v1`, for programs rendering with
-  WebGPU, isn't built yet.
+- Programs that draw on the CPU, GTK 4 and SDL on Mesa's llvmpipe among
+  them, hand h9wl `wl_shm` buffers, shared memory it uploads to the GPU.
+  Programs rendering with WebGPU through `libwebgpu_h9` hand it their
+  textures with no copy: they export a texture
+  ([gpu-sharing](design/gpu-sharing.md)), make a `wl_buffer` from the
+  token with `h9_gpu_buffer_v1.create_buffer`, and write `end` for it
+  before committing it; once h9wl releases the buffer, they write `begin`
+  and draw into it again. The protocol's XML is
+  `/usr/share/wayland-protocols/h9/h9-gpu-buffer-v1.xml` in the layer.
 - `--offscreen` renders without scanout, and `--dump FILE.ppm` writes each
   frame out, which is how h9wl runs on a host with Dawn for development.
 

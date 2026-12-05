@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "h9wl.h"
@@ -245,6 +246,8 @@ static void surface_gone(struct wl_resource *r) {
 	}
 	if (s->xdg) s->xdg->surface = NULL;
 	if (s->gbuf) gpubuf_drop(s->gbuf);
+	// A viewport can outlive its surface.
+	if (s->viewport) wl_resource_set_user_data(s->viewport, NULL);
 	wl_list_remove(&s->pbuf_destroy.link);
 	if (s->tex) rtex_free(s->tex);
 	wl_list_remove(&s->link);
@@ -1087,6 +1090,19 @@ void focus_toplevel(struct xdgsurf *x) {
 
 // ---- main ----
 
+// crashed reports where, for addr2line against the unstripped binary:
+// the program counter less the executable's load address.
+static void crashed(int sig, siginfo_t *si, void *uc) {
+	ucontext_t *u = uc;
+	uintptr_t pc = (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
+	extern char __executable_start;
+	char buf[160];
+	int n = snprintf(buf, sizeof buf, "h9wl: signal %d at %p, pc %#lx (offset %#lx)\n", sig, si->si_addr, (unsigned long)pc,
+		(unsigned long)(pc - (uintptr_t)&__executable_start));
+	if (write(2, buf, n) < 0) (void)0;
+	_exit(128 + sig);
+}
+
 static void usage(void) {
 	fprintf(stderr, "usage: h9wl [--size WxH] [--offscreen] [--dump FILE.ppm] [--socket NAME] [--xwayland] [-- PROGRAM ARGS...]\n");
 	fprintf(stderr, "  with a program, h9wl exits when it does, with its status\n");
@@ -1152,6 +1168,12 @@ int main(int argc, char **argv) {
 		}
 	}
 	signal(SIGPIPE, SIG_IGN);
+#if defined(__x86_64__)
+	struct sigaction sa = {.sa_sigaction = crashed, .sa_flags = SA_SIGINFO};
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGBUS, &sa, NULL);
+	sigaction(SIGILL, &sa, NULL);
+#endif
 	// The event loop takes these through signalfd, so every thread must
 	// block them, and libwebgpu_h9 starts a thread in render_init.
 	sigset_t sigs;
