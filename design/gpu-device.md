@@ -57,7 +57,7 @@ A connection ends when the last of its `ctl` and `wire` is closed. Its device, a
 
 [gpu-screen](gpu-screen.md) and [gpu-sharing](gpu-sharing.md) add commands of their own.
 
-**Framing.** `wire` is a byte stream of frames in both directions: a 4-byte little-endian length, then that many bytes of whole commands, which is what one `Flush` holds. A write can hold any part of the stream, so the 1 MiB split and short writes don't matter; the device reassembles frames and hands each whole one to `HandleCommands`. A read returns as many bytes of whole frames as fit, and at least one frame's worth when one is waiting, so a reader with a buffer of the frame maximum always makes progress. A frame is at most 16 MiB, set by the library's `GetMaximumAllocationSize`; a larger length is a protocol error, which ends the connection as `lost`. The client's own chunking keeps larger commands, such as a big `writeTexture`, under it.
+**Framing.** `wire` is a byte stream of frames in both directions: a 4-byte little-endian length, then that many bytes of whole commands, which is what one `Flush` holds. A write can hold any part of the stream, so the 1 MiB split and short writes don't matter; the device reassembles frames and hands each whole one to `HandleCommands`. A read returns whatever bytes are waiting, up to its count, and sleeps only when none are, so the client reassembles return frames the same way: h9 hands a long read that isn't contiguous in host memory to the device in pieces of at most 1 MiB, the same as a write, so a frame can't be promised to fit one read. A frame is at most 16 MiB, set by the library's `GetMaximumAllocationSize`; a larger length is a protocol error, which ends the connection as `lost`. The client's own chunking keeps larger commands, such as a big `writeTexture`, under it.
 
 ### One Dawn device per connection, and a kproc for each
 
@@ -138,14 +138,14 @@ New flags `--gpu[=low-power]` and `--gpu-memory`, the plan line `gpu`, `Machine.
 
 ## Done criteria
 
-- [ ] `h9 --gpu --plan ... --print` shows `#G` bound on `/dev` and the caveat, and `h9 --print` without it shows `G` masked.
+- [x] `h9 --gpu --plan ... --print` shows `#G` bound on `/dev` and the caveat, and `h9 --print` without it shows `G` masked.
 - [ ] Integration: "a Linux WebGPU program clears a texture, copies it to a buffer, maps it, and reads the color back" through `/9/dev/gpu`, with `gpu-client` mounted.
 - [ ] Integration: "a Linux WebGPU program runs a compute shader and reads the result".
 - [ ] Integration: "a write over 1 MiB to wire is one frame", with a `writeTexture` of 8 MiB checked by reading it back.
 - [ ] Integration: "a client with another Dawn revision is refused by version", from a 9front fixture writing `ctl` by hand.
 - [ ] Integration: "a buffer over --gpu-memory fails as out of memory, and the connection keeps working".
 - [ ] Integration: "two connections don't share a device": one's `device.Destroy()` leaves the other's work running.
-- [ ] Integration: "a note interrupts a writer blocked on a full wire queue".
+- [x] Integration: "a note interrupts a writer blocked on a full wire queue".
 - [ ] Integration: "G is masked without --gpu", and "a child without the gpu line has no #G".
 - [ ] The cases run in CI on Linux with Mesa's lavapipe as the Vulkan driver, and by hand on macOS (Metal) and Windows (D3D12).
 
@@ -163,3 +163,7 @@ New flags `--gpu[=low-power]` and `--gpu-memory`, the plan line `gpu`, `Machine.
 - **The default memory cap.** A quarter of the adapter's memory is a guess; integrated GPUs report shared system memory, which may make it too generous.
 - **Callbacks on a timer.** How often the kproc processes events while work is outstanding, against the latency a `MapAsync` sees.
 - **Dawn's release cadence.** How often to move the pin, given that each move needs a new client archive in every root that uses the GPU.
+
+## Updates
+
+- 2026-12-05: On `gpu-spike`: `#G` in `src/kern/dev/gpu.zig`, with its backend behind `src/gpu/h9gpu.h` and the echo backend in `src/gpu/echo.c` (`-Dgpu=echo`, the default for now); `--gpu`, `--gpu=low-power`, `--gpu-memory`, the plan line, narrowing, the mask, child machines, and the `--print` caveat. Ctl commands `#G` doesn't know go to the backend in the connection's order, through `h9gpu_conn_ctl`, which [gpu-screen](gpu-screen.md) and [gpu-sharing](gpu-sharing.md) build on, and backend events through its `event` callback. The `[gpu-device]` cases run on echo, from the Linux fixture `tests/fixtures/linux/gpu.c`; the Dawn ones wait on the Dawn server.

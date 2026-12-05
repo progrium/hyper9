@@ -161,7 +161,7 @@ const badptr_fixtures = [_][]const u8{ "read", "write", "stat" };
 const net_fixtures = [_][]const u8{ "ctl", "cs", "dns" };
 /// C programs in tests/fixtures/linux, built static for Linux on arm64 and
 /// amd64, for the linux-personality cases in tests/integration.zig.
-const linux_fixture_names = [_][]const u8{ "hello", "probe", "die", "sigreturn", "net", "threads", "files", "tls386", "bigexe", "pty", "fifo", "cowfork", "symlink", "chroot", "vecsig", "wintty", "runnine" };
+const linux_fixture_names = [_][]const u8{ "hello", "probe", "die", "sigreturn", "net", "threads", "files", "tls386", "bigexe", "pty", "fifo", "cowfork", "symlink", "chroot", "vecsig", "wintty", "runnine", "gpu" };
 
 /// Programs in tests/fixtures/gfx, for tests/engines.zig's [gfx] cases on
 /// the headless backend, with the same lib.S.
@@ -587,7 +587,7 @@ fn builtinArches(target: std.Target, emu: Emu) []const []const u8 {
 /// place of posix.c, the executor its processes run on
 /// (src/kern/sched/web.zig), and setjmp/longjmp on wasm exception
 /// handling.
-fn addKern(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, web: bool, gfx: Gfx, exported: bool) *std.Build.Step.Compile {
+fn addKern(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, web: bool, gfx: Gfx, gpu: Gpu, exported: bool) *std.Build.Step.Compile {
     const os = target.result.os.tag;
     const flags: []const []const u8 = if (web) &kern_flags_web else if (os == .windows) &kern_flags_win32 else &kern_flags;
     // The library's root is the kernel's Zig, which exports the C
@@ -633,6 +633,7 @@ fn addKern(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
         kern.root_module.addCSourceFiles(.{ .root = b.path("src/host"), .files = &.{ "hostsock-wasm.c", "ipsock-wasm.c" }, .flags = flags });
     } else if (os != .windows) kern.root_module.addCSourceFiles(.{ .root = b.path("src/host"), .files = &.{ "hostsock-posix.c", "hostif-posix.c", "ipsock-posix.c" }, .flags = flags });
     addGfxSources(b, kern, gfx, flags);
+    addGpuSources(b, kern, if (web) .none else gpu, flags);
     for (kern_libs) |l| kern.root_module.addCSourceFiles(.{
         .root = b.path(b.pathJoin(&.{ drawterm, l.dir })),
         .files = l.files,
@@ -1011,6 +1012,36 @@ fn pin(pins: []const u8, comptime name: []const u8) []const u8 {
     return "unknown";
 }
 
+/// The GPU device's backend (design/gpu-device.md, src/gpu/h9gpu.h),
+/// from -Dgpu. `#G` itself is built into every kernel but the web host's
+/// and the namespace kernel; this decides what runs its frames.
+pub const Gpu = enum {
+    /// None: --gpu fails with GpuNotBuilt.
+    none,
+    /// src/gpu/echo.c, which hands every frame back and needs no Dawn,
+    /// for the device's own cases.
+    echo,
+    /// Dawn's wire server, on Metal, D3D12, or Vulkan.
+    dawn,
+};
+
+/// The GPU device's backend in kern: src/gpu/echo.c (with H9GPU_NONE for
+/// `none`), or the Dawn server.
+fn addGpuSources(b: *std.Build, kern: *std.Build.Step.Compile, gpu: Gpu, flags: []const []const u8) void {
+    const m = kern.root_module;
+    m.addIncludePath(b.path("src/gpu"));
+    switch (gpu) {
+        .none => m.addCSourceFiles(.{ .root = b.path("src/gpu"), .files = &.{"echo.c"}, .flags = std.mem.concat(b.allocator, []const u8, &.{ flags, &.{"-DH9GPU_NONE"} }) catch @panic("OOM") }),
+        .echo => m.addCSourceFiles(.{ .root = b.path("src/gpu"), .files = &.{"echo.c"}, .flags = flags }),
+        // The Dawn server (the gpu-device proposal's src/gpu/ C++), which
+        // implements the same symbols.
+        .dawn => {
+            const fail = b.addFail("-Dgpu=dawn: the Dawn server isn't built into this tree yet");
+            kern.step.dependOn(&fail.step);
+        },
+    }
+}
+
 /// The GUI backend behind --gfx (design/epoch-0/gfx.md), from -Dgfx.
 pub const Gfx = enum {
     /// No screen: src/kern/nogfx.c, and --gfx fails with GfxNotBuilt.
@@ -1079,6 +1110,8 @@ const ModuleParts = struct {
     have_drawterm: bool,
     version: []const u8,
     pins: []const u8,
+    /// The GPU device's backend (design/gpu-device.md), from -Dgpu.
+    gpu: Gpu = .echo,
 };
 
 const H9Module = struct { mod: *std.Build.Module, kern: *std.Build.Step.Compile };
@@ -1109,7 +1142,7 @@ fn addH9Module(b: *std.Build, p: ModuleParts, gfx: Gfx, exported: bool) H9Module
     const web = os == .wasi;
     // The web host's kern turns on wasm exception handling, for setjmp
     // and longjmp.
-    const kern = addKern(b, if (web) webTarget(b, true) else target, optimize, web, gfx, exported);
+    const kern = addKern(b, if (web) webTarget(b, true) else target, optimize, web, gfx, p.gpu, exported);
     if (!p.have_drawterm) {
         const fail = b.addFail(drawterm ++ " is missing; run scripts/vendor-drawterm.sh");
         kern.step.dependOn(&fail.step);
@@ -1127,6 +1160,7 @@ fn addH9Module(b: *std.Build, p: ModuleParts, gfx: Gfx, exported: bool) H9Module
     options.addOption(bool, "jit_verify", p.jit_verify);
     options.addOption(bool, "kern", p.have_drawterm);
     options.addOption([]const u8, "gfx", @tagName(gfx));
+    options.addOption([]const u8, "gpu", @tagName(if (web) Gpu.none else p.gpu));
     options.addOption([]const u8, "version", p.version);
     options.addOption([]const u8, "ninefront_release", pin(p.pins, "NINEFRONT_RELEASE"));
     options.addOption([]const u8, "ninefront_rev", pin(p.pins, "NINEFRONT_REV"));
@@ -1214,6 +1248,7 @@ pub fn build(b: *std.Build) void {
     const web_optimize = b.option(std.lang.Optimize, "web-optimize", "Optimize mode for the web host (zig build web, web-test, and integration -Dweb): default ReleaseFast, whatever -Doptimize is") orelse .fast;
     const no_jit = b.option(bool, "no-jit", "The emulator's interpreter tier only, as on hosts that forbid generated code") orelse false;
 
+    const gpu_opt = b.option(Gpu, "gpu", "The GPU device's backend for --gpu (design/gpu-device.md): dawn, echo (frames come back unchanged, for the device's own cases), or none (default echo)") orelse .echo;
     const gfx_opt = b.option(Gfx, "gfx", "GUI backend for --gfx (design/epoch-0/gfx.md): cocoa, win32, x11, web, headless (only --gfx=headless) or none (default: cocoa on macOS, win32 on Windows, web for zig build web, headless elsewhere); the window backends also link the headless screen");
     const gfx = gfx_opt orelse Gfx.default(target.result);
     // zig build web's: web, the web host's only GUI backend, unless
@@ -1304,6 +1339,7 @@ pub fn build(b: *std.Build) void {
         .have_drawterm = have_drawterm,
         .version = version,
         .pins = pins,
+        .gpu = gpu_opt,
     };
     // The h9 module, with the -Dgfx backend: h9, embedders and the tools.
     const mod = addH9Module(b, parts, gfx, true);

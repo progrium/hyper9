@@ -219,6 +219,17 @@ always builds `web`, the web host's canvas backend
 ([browser-gfx](design/epoch-0/browser-gfx.md)), unless `-Dgfx=none` leaves it
 out.
 
+### GPU
+
+`-Dgpu` picks the backend behind the GPU device, `#G`
+([gpu-device](design/gpu-device.md)), whose C interface is
+`src/gpu/h9gpu.h`. `echo` (the default) is `src/gpu/echo.c`, which needs no
+Dawn and hands every frame back, so the device's own cases (tagged
+`[gpu-device]`, with the Linux fixture `tests/fixtures/linux/gpu.c`) run in
+any build; `dawn` is Dawn's wire server; `none` builds the device but makes
+`--gpu` fail. `zig build proposal -Dp=gpu-device` runs the cases, which need
+the Alpine root (`scripts/fetch.sh alpine-<arch>`).
+
 ### Wine
 
 `scripts/wine-root.sh` makes an Alpine amd64 root with Wine 11 in it, at

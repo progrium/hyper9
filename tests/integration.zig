@@ -858,7 +858,7 @@ test "--print shows the plan and doesn't run [baseline]" {
     try std.testing.expect(std.mem.indexOf(u8, r.out, "profile:  tight\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.out, "net.disable") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.out, "memory=512M timeout=1m") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.out, "devmask:  #C #I #ℏ #U #ū #ι #b #i #m #μ\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, "devmask:  #C #I #ℏ #U #ū #ι #b #i #m #G #μ\n") != null);
 }
 
 test "--memory caps guest memory [baseline]" {
@@ -5147,7 +5147,7 @@ test "--no-guest-tools leaves out the bind and masks #H [guest-tools]" {
     defer p.deinit();
     try std.testing.expect(std.mem.indexOf(u8, p.out, "#H/bin") == null);
     // The web host also masks #I, having no sockets.
-    const want = if (getenv(3, "H9_TEST_WEB") != null) "devmask:  #C #I #H #U #ū #ι #b #i #m #μ\n" else "devmask:  #C #H #U #ū #ι #b #i #m #μ\n";
+    const want = if (getenv(3, "H9_TEST_WEB") != null) "devmask:  #C #I #H #U #ū #ι #b #i #m #G #μ\n" else "devmask:  #C #H #U #ū #ι #b #i #m #G #μ\n";
     try std.testing.expect(std.mem.indexOf(u8, p.out, want) != null);
     const r = try run(e, &.{ "--no-guest-tools", "ls", "#H" });
     defer r.deinit();
@@ -7128,6 +7128,74 @@ test "a static Linux program runs and exits with its status (demo) [linux-person
     errdefer std.debug.print("stderr: {s}\n", .{r.err});
     try std.testing.expectEqualStrings("hello from linux, argc=3\narg x\narg y\n", r.out);
     try std.testing.expectEqual(3, r.code);
+}
+
+// The GPU device (design/gpu-device.md), from Linux at /9/dev/gpu, on
+// the echo backend (src/gpu/echo.c): tests/fixtures/linux/gpu.c.
+
+fn runGpu(le: *const LinuxEnv, flags: []const []const u8, case: []const u8) !void {
+    const v = try runProcess(&.{ le.h9, "--version" }, null);
+    defer gpa.free(v.stdout);
+    defer gpa.free(v.stderr);
+    if (std.mem.indexOf(u8, v.stdout, "gpu: echo\n") == null) return skip("the GPU device's cases need -Dgpu=echo", .{});
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.appendSlice(gpa, flags);
+    try argv.appendSlice(gpa, &.{ "/mnt/term/cwd/gpu", case });
+    const r = try runLinux(le, false, argv.items);
+    defer r.deinit();
+    errdefer std.debug.print("stdout: {s}\nstderr: {s}\n", .{ r.out, r.err });
+    var want: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "ok {s}\n", .{case}), r.out);
+    try std.testing.expectEqual(0, r.code);
+}
+
+test "G is masked without --gpu [gpu-device]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpu(&le, &.{}, "masked");
+}
+
+test "a GPU connection is made by clone, checks the revision, and passes frames written in pieces [gpu-device]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpu(&le, &.{"--gpu"}, "basic");
+}
+
+test "a write over 1 MiB to wire is one frame, and a frame over the maximum loses the connection [gpu-device]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpu(&le, &.{"--gpu"}, "big");
+}
+
+test "ctl commands for the backend run in order with the wire's frames [gpu-device]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpu(&le, &.{"--gpu"}, "order");
+}
+
+test "GPU memory over --gpu-memory fails as out of memory, counted across the machine's connections [gpu-device]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpu(&le, &.{ "--gpu", "--gpu-memory", "1m" }, "memory");
+}
+
+test "a lost GPU connection reads 0, and another keeps working [gpu-device]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpu(&le, &.{"--gpu"}, "lost");
+}
+
+test "the GPU kproc ticks the backend while work is outstanding [gpu-device]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpu(&le, &.{"--gpu"}, "tick");
+}
+
+test "a note interrupts a writer blocked on a full wire queue [gpu-device]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpu(&le, &.{"--gpu"}, "note");
 }
 
 test "--dir on #L makes a Linux tree, and /dev stays devlinux's [mounts]" {
