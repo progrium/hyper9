@@ -16,12 +16,13 @@
 # manifest, h9_icd.<cpu>.json, which names /usr/lib/libvulkan_h9.so,
 # go into out.
 #
-# The build is without X11, DRM, zlib, zstd, Expat, or LLVM, so the driver
+# The build is without DRM, zlib, zstd, Expat, or LLVM, so the driver
 # needs only libc, libwebgpu_h9.so, and libh9_tint.so, which it finds
 # beside itself. With wayland-root, a Linux root for the same target with
-# libwayland-client and its headers (such as h9wl's gui-<arch>), it has
-# Wayland WSI too and needs libwayland-client.so.0 from the guest; without
-# it, it's headless (VK_EXT_headless_surface).
+# libwayland-client, libxcb, libX11, and libxshmfence and their headers
+# (h9wl's gui-<arch>), it has Wayland and X11 WSI too, and needs those
+# libraries from the guest; without it, it's headless
+# (VK_EXT_headless_surface).
 set -eu
 mesa=$1 build=$2 target=$3 family=$4 gen=$5 ver=$6 inc=$7 webgpu=$8 tint=$9 out=${10} wl=${11:-}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -50,18 +51,23 @@ Version: 0
 Libs: -L$build/deps/lib -lh9_tint
 PC
 platforms=
-rm -f "$build/pc/wayland-"*.pc "$build/pc/libffi.pc" "$build/native.ini"
+rm -f "$build/pc/wayland-"*.pc "$build/pc/x"*.pc "$build/pc/"*proto.pc "$build/pc/libffi.pc" "$build/native.ini"
 if [ -n "$wl" ]; then
 	# The root's .pc files, made to name it: a pkg-config sysroot would
-	# apply to the ones above too.
-	for p in wayland-client wayland-server; do
-		sed "s|^prefix=.*|prefix=$wl/usr|" "$wl/usr/lib/pkgconfig/$p.pc" >"$build/pc/$p.pc"
+	# apply to the ones above too. X11's WSI takes xcb and its extensions,
+	# x11-xcb, and xshmfence, with what they require (x11, xau, xdmcp, and
+	# xorgproto's xproto and kbproto).
+	for f in "$wl"/usr/lib/pkgconfig/wayland-client.pc "$wl"/usr/lib/pkgconfig/wayland-server.pc \
+		"$wl"/usr/lib/pkgconfig/x*.pc "$wl"/usr/lib/pkgconfig/*proto.pc; do
+		[ -f "$f" ] || continue
+		sed "s|^prefix=.*|prefix=$wl/usr|" "$f" >"$build/pc/$(basename "$f")"
 	done
 	# libwayland-client.so's own dependency, for the linker, and a .pc for
 	# it, which the root (without libffi-dev) lacks.
 	cp -L "$wl"/usr/lib/libffi.so.* "$build/deps/lib/"
 	printf 'Name: libffi\nDescription: libffi\nVersion: 3\n' >"$build/pc/libffi.pc"
 	platforms=wayland
+	[ -f "$build/pc/xcb.pc" ] && [ -f "$build/pc/x11-xcb.pc" ] && [ -f "$build/pc/xshmfence.pc" ] && platforms=wayland,x11
 	# A wayland-scanner of the root's libwayland version, which Mesa
 	# requires: the build machine's, or else the Alpine root's for the
 	# build machine (gui-amd64 or gui-arm64 beside wl), run by its own

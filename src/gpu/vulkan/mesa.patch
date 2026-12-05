@@ -1,5 +1,5 @@
 diff --git a/meson.build b/meson.build
-index 59d30c8..fc7d9d7 100644
+index 59d30c8..9ea546a 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -314,6 +314,7 @@ with_nouveau_vk = _vulkan_drivers.contains('nouveau')
@@ -15,9 +15,9 @@ index 59d30c8..fc7d9d7 100644
  endif
  
 +# The h9 driver alone, for an h9 guest, needs no DRM: the guest has none,
-+# and the driver reaches the GPU over webgpu.h. Builds with X11 keep it,
-+# since its WSI uses DRM; Wayland's works without.
-+if _vulkan_drivers == ['h9'] and not get_option('platforms').contains('x11')
++# and the driver reaches the GPU over webgpu.h. Both WSIs work without it:
++# Wayland's presents through wl_shm, and X11's through xcb_put_image.
++if _vulkan_drivers == ['h9'] and get_option('h9-webgpu') == 'webgpu_h9'
 +  system_has_kms_drm = false
 +endif
 +

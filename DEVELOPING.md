@@ -362,10 +362,12 @@ builds from Mesa at the pin (`scripts/fetch.sh mesa`, or `-Dmesa-src`),
 with `mesa.patch` applied, by Meson with zig cc as its cross compiler
 (`src/gpu/vulkan/mesa-cross.sh` and `zigcc.sh`), without libdrm, in
 `.local/vulkan-driver/cross/<arch>-<libc>` so rebuilds are incremental.
-The musl builds have Wayland WSI (`VK_KHR_wayland_surface`, presenting
-through `wl_shm`) when h9wl's Alpine roots are there (`scripts/fetch.sh
-gui`), built against their libwayland-client, and are headless
-otherwise, as the glibc builds are. It needs meson, ninja, pkg-config,
+The musl builds have Wayland and X11 WSI (`VK_KHR_wayland_surface`,
+presenting through `wl_shm`, and `VK_KHR_xcb_surface` and
+`VK_KHR_xlib_surface`, presenting with `xcb_put_image`, through Xwayland
+under h9wl) when h9wl's Alpine roots are there (`scripts/fetch.sh gui`),
+built against their libwayland-client, libxcb, and libX11, and are
+headless otherwise, as the glibc builds are. It needs meson, ninja, pkg-config,
 glslang, and Python 3 with Mako on the build machine, and for Wayland a
 wayland-scanner of the roots' version (or a Linux build machine that can
 run the root's own):
@@ -387,6 +389,15 @@ VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json zig-out/bin/h9 --engine sud --gfx=he
   --dir root:#L /bin/sh -c 'export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; \
   chmod 700 $XDG_RUNTIME_DIR; cd /opt/h9wl && ./h9wl -- vkcube --wsi wayland'
 ```
+
+Chromium composites on the GPU through the driver only on X11, through
+Xwayland (`h9wl --xwayland`, with `DISPLAY=:0`): with
+`--ozone-platform=x11 --use-gl=angle --use-angle=vulkan
+--ignore-gpu-blocklist --disable-gpu-sandbox`, `chrome://gpu` shows
+compositing as hardware accelerated. On Wayland, Chromium's GPU process
+has no Wayland connection and draws its window only into buffers from a
+GBM device, which needs a DRM render node the guest doesn't have, so it
+composites on the CPU and uses the driver only for WebGL.
 
 ### Wayland
 
