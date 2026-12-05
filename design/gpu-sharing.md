@@ -6,7 +6,7 @@ created: 2026-12-05
 authors: [progrium]
 depends: [gpu-device]
 areas: [kern, gfx]
-branch: []
+branch: [gpu-spike]
 ---
 
 # Proposal: Textures shared between GPU device connections

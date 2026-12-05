@@ -6,7 +6,7 @@ created: 2026-12-05
 authors: [progrium]
 depends: [gpu-device]
 areas: [kern, gfx, build, linux]
-branch: []
+branch: [gpu-spike]
 ---
 
 # Proposal: The window presented on the GPU, and scanout from the GPU device

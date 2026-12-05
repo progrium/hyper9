@@ -6,7 +6,7 @@ created: 2026-12-05
 authors: [progrium]
 depends: []
 areas: [kern, build, cli, sandbox, linux, gfx]
-branch: []
+branch: [gpu-spike]
 ---
 
 # Proposal: A GPU device over Dawn Wire (--gpu)

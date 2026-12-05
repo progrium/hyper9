@@ -1,0 +1,128 @@
+---
+slug: vulkan-driver
+title: A guest Vulkan driver over the GPU device
+status: draft
+created: 2026-12-05
+authors: [progrium]
+depends: [gpu-device, gpu-sharing, wayland-compositor]
+areas: [linux, gfx, build, tests]
+branch: [gpu-spike]
+---
+
+# Proposal: A guest Vulkan driver over the GPU device
+
+[Sign here once you've reviewed the whole doc and take responsibility for it, by hand, with `zig build design -- sign vulkan-driver`, or with a `/sign vulkan-driver` comment on the PR, as described under Signature in README.md. Agents never sign.]
+
+## Abstract
+
+Linux programs that render with Vulkan run on the host's GPU through `libvulkan_h9.so`, a Vulkan driver (an ICD) in the guest that translates Vulkan to WebGPU and sends it as Dawn Wire to `/9/dev/gpu` ([gpu-device](gpu-device.md)). Its swapchains on Wayland are shared textures ([gpu-sharing](gpu-sharing.md)) handed to h9wl through `h9_gpu_buffer_v1` ([wayland-compositor](wayland-compositor.md)), so a frame goes from the program to the window without leaving the host GPU. It's a subset of Vulkan 1.1, the part WebGPU can express, aimed at what ANGLE, toolkits, and simpler games need. With ANGLE's Vulkan backend, it also gives OpenGL ES, which is how Chrome and Electron draw, and with Zink, desktop OpenGL.
+
+## Background
+
+- **Linux programs render with Vulkan or GL, not WebGPU.** GTK 4, Qt Quick, SDL, Godot, and most games use Vulkan or GL. Chrome's GPU process draws through ANGLE, on Vulkan or GL. In a root without a GPU driver they all fall back to Mesa's llvmpipe and lavapipe, on the CPU, and present through `wl_shm` ([wayland-compositor](wayland-compositor.md)).
+- **The Vulkan loader** (`libvulkan.so.1`) finds drivers through JSON manifests in `/usr/share/vulkan/icd.d/` (or `VK_ICD_FILENAMES`), each naming a shared library that implements `vk_icdGetInstanceProcAddr`. A driver doesn't need a kernel device: lavapipe has none.
+- **Mesa's Vulkan runtime** (`src/vulkan/runtime/` and `src/vulkan/wsi/`) gives a driver its dispatch tables, object bookkeeping, render pass emulation over dynamic rendering, command buffer recording helpers, and WSI for Wayland, X11, and headless surfaces. Lavapipe, Venus, and the hardware drivers are built on it.
+- **Tint**, Dawn's shader compiler, reads SPIR-V and writes WGSL. Its SPIR-V reader handles the SPIR-V that GLSL and HLSL compilers produce for Vulkan, within what WGSL can express.
+- **The wire server refuses SPIR-V.** [gpu-device](gpu-device.md) turns off SPIR-V shader modules for guests, so shaders must cross as WGSL.
+- **How far WebGPU reaches into Vulkan.** WebGPU was designed to run on Vulkan, so most of Vulkan's core maps onto it, but not all of it. The table under Proposal lists what doesn't.
+
+## Proposal
+
+### The driver
+
+A Mesa Vulkan driver, `h9`, built in Mesa's tree on its runtime, as `libvulkan_h9.so` with its manifest, `h9_icd.json`. It's built by `zig build vulkan-driver` from a pinned Mesa release, for amd64 and arm64 against glibc and musl, and shipped in the same kind of archive layer as the GPU client, which it links. A root with the layer and a Vulkan loader gets the driver; `VK_ICD_FILENAMES` picks it when the root has others.
+
+The driver opens one `#G` connection per `VkInstance`, and maps:
+
+| Vulkan | WebGPU |
+| --- | --- |
+| `VkPhysicalDevice` | The adapter `#G` offers, with Vulkan's features and limits computed from WebGPU's |
+| `VkDevice`, `VkQueue` | A device and its one queue. One queue family, with graphics, compute, and transfer |
+| `VkBuffer`, `VkImage`, `VkImageView`, `VkSampler` | Buffers, textures, views, and samplers, made when memory is bound |
+| `VkDeviceMemory` | See Memory, below |
+| `VkShaderModule` | SPIR-V translated to WGSL by Tint, in the guest, when a pipeline is made (so specialization constants are known) |
+| Descriptor set layouts, sets, and pipeline layouts | Bind group layouts, bind groups (made at first use after an update), and pipeline layouts |
+| Push constants | A uniform buffer per command buffer, bound at a reserved group, written with `writeBuffer` before each draw that changed them |
+| Graphics and compute pipelines | Render and compute pipelines; dynamic state is folded into a pipeline variant per combination used, cached |
+| Render passes and dynamic rendering | Render passes; a subpass is its own pass, and input attachments are sampled textures |
+| Command buffers | Recorded in the guest, encoded into a command encoder at `vkQueueSubmit` |
+| Barriers and image layouts | Nothing: WebGPU tracks usage itself |
+| Fences, binary and timeline semaphores | Tracked in the guest, signaled from `OnSubmittedWorkDone`; one queue makes semaphore waits within the device trivial |
+| Queries | Occlusion and timestamp query sets |
+
+### Memory
+
+Vulkan lets a program map device memory persistently and write it directly, which WebGPU can't: buffers are mapped asynchronously, and only while the GPU isn't using them. The driver backs every host-visible `VkDeviceMemory` with guest memory, and keeps device-local memory on the GPU:
+
+- **Host-visible, host-coherent memory** is a guest allocation. The driver tracks which ranges have changed (by `vkFlushMappedMemoryRanges` where the program calls it, and by write-protecting the mapping and taking faults where it doesn't), and uploads them with `writeBuffer` at the next `vkQueueSubmit`, ahead of the commands.
+- **Host-visible, cached memory** read by the program (readbacks) is filled by a copy to a staging buffer and a `MapAsync` once the fence of the submit that wrote it signals.
+- **Device-local memory** is a WebGPU buffer or texture, made at bind time from the resource's size, since WebGPU has no memory objects to suballocate from. Aliasing two resources in one allocation isn't supported.
+
+### Surfaces and swapchains
+
+| Surface | Swapchain images |
+| --- | --- |
+| `VK_KHR_wayland_surface` | Textures exported with [gpu-sharing](gpu-sharing.md), attached with `h9_gpu_buffer_v1`; acquire and present follow `begin`, `end`, and `wl_buffer.release` |
+| `VK_EXT_headless_surface` | Plain textures, for tests and offscreen programs |
+| `VK_KHR_xcb_surface`, `VK_KHR_xlib_surface` | Read back and put with `xcb_put_image` through Xwayland, a copy per frame, as Mesa's software drivers do |
+
+The WSI is Mesa's, with a buffer path for `h9_gpu_buffer_v1` beside its `wl_shm` and dmabuf paths.
+
+### What it doesn't support
+
+Reported as absent through features and extensions, so programs that check fall back:
+
+- **Geometry and tessellation shaders**, which WGSL has no stages for. DXVK, and with it most Wine Direct3D 10 and 11 games, needs geometry shaders, so it won't run.
+- **Sparse resources**, memory aliasing, and **descriptor indexing** (bindless): WebGPU has fixed bind groups.
+- **64-bit floats and integers in shaders**, subgroup operations beyond WebGPU's subgroups feature, and image atomics on most formats.
+- **Polygon modes other than fill**, wide lines, logic ops, and pipeline statistics queries.
+- **Multiple queues.** One family with one queue.
+- **Shaders Tint can't translate**, which fail at pipeline creation with the reason.
+
+What it does report depends on the adapter's WebGPU features: BC, ETC2, and ASTC compression, depth clamping, dual-source blending, clip distances, indirect first instance, and timestamp queries are each exposed only when the host's adapter has them.
+
+### ANGLE and Chrome
+
+ANGLE's Vulkan backend needs Vulkan 1.1 and a set of features of its own; the first milestone is the subset that covers them for OpenGL ES 3.0. Then a program that uses ANGLE as its GL (Chrome, Electron, and anything built with them) runs with `--use-angle=vulkan` on this driver, and its compositor's frames reach h9wl with no copy. Chrome's WebGPU in such a guest runs on Dawn's Vulkan backend over this driver, a translation from WebGPU to Vulkan and back that works but costs a layer.
+
+## Rationale
+
+- **A Vulkan driver rather than a GL one.** ANGLE and Zink already turn GL into Vulkan, so one Vulkan driver gives GL ES and desktop GL too; a GL driver over WebGPU would cover only GL.
+- **Built on Mesa's runtime rather than from scratch.** The runtime gives dispatch, WSI, render pass emulation, and the object model that every Mesa driver shares, and its WSI already speaks Wayland and X11. What's left is the translation.
+- **ANGLE's WebGPU backend instead.** It would put GL ES on `#G` with one fewer layer, but it's experimental, and it covers only programs that use ANGLE, not Vulkan programs or desktop GL.
+- **Venus.** It serializes Vulkan fully to a host Vulkan driver, so it covers everything this doesn't, but its transport needs virtio-gpu and memory shared with the host, which h9 doesn't have, and it gives the guest the host's Vulkan driver unfiltered, rather than WebGPU's validated subset.
+- **Translating shaders in the guest.** Tint runs in the driver, so the guest pays for translation and the host only ever sees WGSL, which [gpu-device](gpu-device.md)'s restrictions require.
+
+## Compatibility
+
+Nothing in h9 changes: the driver is a guest library on [gpu-device](gpu-device.md), [gpu-sharing](gpu-sharing.md), and [wayland-compositor](wayland-compositor.md)'s protocol. The build gains `zig build vulkan-driver` and its archive.
+
+## Security
+
+None beyond `#G`'s: the driver is guest code, and everything it sends is WebGPU through the wire server's validation and h9's restrictions.
+
+## Done criteria
+
+- [ ] Integration: "vkcube renders in the headless screen through h9wl on the h9 driver".
+- [ ] Integration: "vulkaninfo lists the h9 driver with the adapter's features".
+- [ ] Integration: "a compute program's results match lavapipe's".
+- [ ] Integration: "a GL ES program on ANGLE's Vulkan backend renders through the driver".
+- [ ] The dEQP-VK cases for the supported subset run, with the pass rate recorded; the failures are listed by cause (translation, a missing feature, or a driver bug).
+- [ ] By hand: Chrome with `--use-angle=vulkan` and a GTK 4 program on its Vulkan renderer, in the window on macOS, Windows, and Linux.
+
+## Implementation
+
+1. The driver skeleton in Mesa's tree: instance, physical device from `#G`'s adapter, device, and queue.
+2. Resources, memory with change tracking, and transfers.
+3. Shaders through Tint, descriptors, push constants, and pipelines with their variant cache.
+4. Command buffers, render passes, submission, fences, and semaphores.
+5. WSI for headless, Wayland through `h9_gpu_buffer_v1`, and X11.
+6. ANGLE on the driver, and the dEQP-VK subset.
+
+## Open issues
+
+- **ANGLE's needs.** Which of the features ANGLE's Vulkan backend requires, or emulates when absent, fall outside WebGPU, and whether ES 3.1's compute and ES 3.2 are reachable.
+
+- **Write tracking.** Write-protecting mapped memory to find changed pages costs a fault per page per frame; whether flushes alone are enough for the programs that matter.
+- **Pipeline variants.** How many dynamic-state combinations real programs use, and whether a variant cache stays small.
+- **Mesa upstream.** Whether the driver can live in Mesa's tree upstream, or stays a patch set h9 carries against a pinned release.

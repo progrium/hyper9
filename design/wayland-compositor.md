@@ -6,7 +6,7 @@ created: 2026-12-05
 authors: [progrium]
 depends: [gpu-screen, gpu-sharing]
 areas: [linux, gfx, build, tests]
-branch: []
+branch: [gpu-spike]
 ---
 
 # Proposal: Linux windows through a guest Wayland compositor on the GPU device
