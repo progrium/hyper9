@@ -794,7 +794,7 @@ h9_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCrea
    WGPUBindGroupLayoutDescriptor ebgl = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
    dev->empty_bgl = wgpuDeviceCreateBindGroupLayout(dev->dev, &ebgl);
    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-   bd.size = 256;
+   bd.size = 4096; /* zeros: H9_TINT_WRAP_SIZE of them for sets without wraps */
    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage | WGPUBufferUsage_Vertex |
               WGPUBufferUsage_CopyDst;
    dev->dummy_buffer = wgpuDeviceCreateBuffer(dev->dev, &bd);
@@ -1147,13 +1147,11 @@ h9_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    td.sampleCount = pCreateInfo->samples;
    switch (pCreateInfo->imageType) {
    case VK_IMAGE_TYPE_1D:
-      td.dimension = WGPUTextureDimension_1D;
-      td.size = (WGPUExtent3D){ pCreateInfo->extent.width, 1, 1 };
-      if (pCreateInfo->arrayLayers > 1 || pCreateInfo->mipLevels > 1) {
-         /* WebGPU's 1D textures have one level and layer: use 2D. */
-         td.dimension = WGPUTextureDimension_2D;
-         td.size.depthOrArrayLayers = pCreateInfo->arrayLayers;
-      }
+      /* WebGPU's 1D textures have one level and layer, no depth form, and no
+       * filtering on some backends: a 1D image is a 2D texture one texel high,
+       * and the shader translation samples its middle row. */
+      td.dimension = WGPUTextureDimension_2D;
+      td.size = (WGPUExtent3D){ pCreateInfo->extent.width, 1, pCreateInfo->arrayLayers };
       break;
    case VK_IMAGE_TYPE_3D:
       td.dimension = WGPUTextureDimension_3D;
@@ -1347,8 +1345,6 @@ h9_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
    vd.format = h9_view_format(view->vk.view_format, view->vk.aspects);
    vd.dimension = h9_view_dim(view->vk.view_type);
-   if (img->vk.image_type == VK_IMAGE_TYPE_1D && wgpuTextureGetDimension(img->tex) == WGPUTextureDimension_1D)
-      vd.dimension = WGPUTextureViewDimension_1D;
    vd.baseMipLevel = view->vk.base_mip_level;
    vd.mipLevelCount = view->vk.level_count;
    vd.baseArrayLayer = view->vk.base_array_layer;
@@ -1435,6 +1431,20 @@ h9_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo,
        sd.minFilter == WGPUFilterMode_Linear && sd.mipmapFilter == WGPUMipmapFilterMode_Linear)
       sd.maxAnisotropy = (uint16_t)CLAMP(pCreateInfo->maxAnisotropy, 1.0f, 16.0f);
    s->sampler = wgpuDeviceCreateSampler(dev->dev, &sd);
+   uint32_t border = 0;
+   switch (pCreateInfo->borderColor) {
+   case VK_BORDER_COLOR_INT_OPAQUE_BLACK:
+   case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK: border = 1; break;
+   case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
+   case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE: border = 2; break;
+   default: break;
+   }
+   s->wrap = ((pCreateInfo->addressModeU ^ 2) & 7) | ((pCreateInfo->addressModeV ^ 2) & 7) << 3 |
+             ((pCreateInfo->addressModeW ^ 2) & 7) << 6 | border << 9;
+   if (pCreateInfo->compareEnable) {
+      sd.compare = WGPUCompareFunction_Undefined;
+      s->plain = wgpuDeviceCreateSampler(dev->dev, &sd);
+   }
    *pSampler = h9_sampler_to_handle(s);
    return VK_SUCCESS;
 }
@@ -1447,6 +1457,8 @@ h9_DestroySampler(VkDevice _device, VkSampler _sampler, const VkAllocationCallba
    if (!s)
       return;
    wgpuSamplerRelease(s->sampler);
+   if (s->plain)
+      wgpuSamplerRelease(s->plain);
    vk_sampler_destroy(&dev->vk, pAllocator, &s->vk);
 }
 

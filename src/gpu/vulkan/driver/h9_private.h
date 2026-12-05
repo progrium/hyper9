@@ -204,6 +204,10 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(h9_image_view, vk.base, VkImageView,
 struct h9_sampler {
    struct vk_sampler vk;
    WGPUSampler sampler;
+   /* For a comparison sampler, its twin without the comparison, for shaders
+    * that only query the image (no Dref), whose binding is a plain sampler. */
+   WGPUSampler plain;
+   uint32_t wrap;             /* its H9_TINT_WRAP_BINDING word */
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_sampler, vk.base, VkSampler, VK_OBJECT_TYPE_SAMPLER)
 
@@ -253,6 +257,7 @@ struct h9_descriptor_set {
       WGPUBindGroup group;
    } cache[H9_BG_CACHE];
    uint32_t cache_next;
+   WGPUBuffer wraps;          /* its samplers' wrap words, made when a shader wants them */
    struct h9_descriptor descriptors[];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_descriptor_set, base, VkDescriptorSet,
@@ -272,6 +277,8 @@ struct h9_bgl_entry {
    uint32_t vk_element;       /* and the element of it, for arrays of buffers */
    bool array_view;           /* textures: the shader reads a 2D array */
    bool sampler_half;         /* the sampler of a combined image sampler */
+   bool plain_sampler;        /* a sampler binding without comparison */
+   bool wraps;                /* the group's sampler wrap modes (H9_TINT_WRAP_BINDING) */
    bool dynamic;
    int32_t dynamic_index;
    uint64_t min_size;         /* buffers: the size the shaders' types need */
@@ -404,6 +411,7 @@ WGPUTextureAspect h9_aspect(VkImageAspectFlags aspects, VkFormat format);
 VkResult h9_device_check_error(struct h9_device *dev, const char *what);
 
 /* Pipelines and descriptors */
+WGPUBuffer h9_set_wraps(struct h9_device *dev, struct h9_descriptor_set *set);
 WGPUBindGroup h9_descriptor_set_bind_group(struct h9_device *dev,
                                            struct h9_descriptor_set *set,
                                            struct h9_group *group,
