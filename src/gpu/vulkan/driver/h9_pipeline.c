@@ -312,7 +312,8 @@ h9_descriptor_set_bind_group(struct h9_device *dev, struct h9_descriptor_set *se
          range = align64(MAX2(range, ge->min_size), 4);
          e->size = MIN2(range, d->buffer->wsize - d->offset);
       } else if (d && d->view) {
-         e->textureView = d->view->view;
+         e->textureView = ge->array_view && d->view->array_view ? d->view->array_view
+                                                                : d->view->view;
       } else {
          e->buffer = dev->dummy_buffer;
          e->size = 256;
@@ -617,6 +618,7 @@ h9_pipeline_build_layout(struct h9_device *dev, struct h9_pipeline *p,
                                     r->kind == H9_TINT_KIND_UNFILTERABLE_FLOAT ? WGPUTextureSampleType_UnfilterableFloat :
                                     WGPUTextureSampleType_Float;
             e->texture.viewDimension = h9_tint_view_dim(r->dim);
+            ge->array_view = r->dim == H9_TINT_DIM_2D_ARRAY;
             e->texture.multisampled = r->type == H9_TINT_MULTISAMPLED_TEXTURE;
             if (e->texture.multisampled && e->texture.sampleType == WGPUTextureSampleType_Float)
                e->texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
@@ -1226,6 +1228,18 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
                if (a->alphaBlendOp == VK_BLEND_OP_MIN || a->alphaBlendOp == VK_BLEND_OP_MAX)
                   p->blends[i].alpha.srcFactor = p->blends[i].alpha.dstFactor = WGPUBlendFactor_One;
                t->blend = &p->blends[i];
+               /* WebGPU's constant factors take the constant's color for
+                * color: a pipeline whose color factors use only its alpha
+                * gets the alpha in all four (h9_cmd.c). */
+               VkBlendFactor cf[2] = { a->srcColorBlendFactor, a->dstColorBlendFactor };
+               for (int k = 0; k < 2; k++) {
+                  if (cf[k] == VK_BLEND_FACTOR_CONSTANT_ALPHA ||
+                      cf[k] == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA)
+                     p->constant_alpha = true;
+                  if (cf[k] == VK_BLEND_FACTOR_CONSTANT_COLOR ||
+                      cf[k] == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR)
+                     p->constant_color = true;
+               }
             }
          }
          if (!(fres.output_locations & (1u << i)))

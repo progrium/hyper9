@@ -1352,6 +1352,12 @@ h9_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
    }
    vd.aspect = h9_aspect(view->vk.aspects, img->vk.format);
    view->view = wgpuTextureCreateView(img->tex, &vd);
+   if (vd.dimension == WGPUTextureViewDimension_Cube ||
+       vd.dimension == WGPUTextureViewDimension_CubeArray) {
+      /* For shaders that read integer cubes as 2D arrays (h9_tint). */
+      vd.dimension = WGPUTextureViewDimension_2DArray;
+      view->array_view = wgpuTextureCreateView(img->tex, &vd);
+   }
 
    if (img->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
       WGPUTextureViewDescriptor rd = vd;
@@ -1380,6 +1386,8 @@ h9_DestroyImageView(VkDevice _device, VkImageView _view, const VkAllocationCallb
    wgpuTextureViewRelease(view->view);
    if (view->rt_view)
       wgpuTextureViewRelease(view->rt_view);
+   if (view->array_view)
+      wgpuTextureViewRelease(view->array_view);
    vk_image_view_destroy(&dev->vk, pAllocator, &view->vk);
 }
 

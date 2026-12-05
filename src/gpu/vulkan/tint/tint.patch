@@ -81,8 +81,31 @@ index 490cc8af8..67537e792 100644
              } else if (inst->Is<core::ir::Load>()) {
                  // Load instructions are OK.
              } else if (auto* let = inst->As<core::ir::Let>()) {
+diff --git a/src/tint/lang/spirv/reader/lower/transpose_row_major.cc b/src/tint/lang/spirv/reader/lower/transpose_row_major.cc
+index cf9536ff5..9490204e1 100644
+--- a/src/tint/lang/spirv/reader/lower/transpose_row_major.cc
++++ b/src/tint/lang/spirv/reader/lower/transpose_row_major.cc
+@@ -668,9 +668,16 @@ struct State {
+             auto* new_member_type = RewriteType(member->Type(), member->RowMajor());
+             if (member->RowMajor() || new_member_type != member->Type()) {
+                 // Recreate the struct member without the row major attribute, using the new type.
++                // h9: a transposed matrix can need a larger alignment than the original, such
++                // as mat2x3 for a row-major mat3x2: take it when the offset allows.
++                uint32_t align = member->Align();
++                if (new_member_type->Align() > align &&
++                    member->Offset() % new_member_type->Align() == 0) {
++                    align = new_member_type->Align();
++                }
+                 auto* new_member = ty.Get<core::type::StructMember>(
+-                    member->Name(), new_member_type, member->Index(), member->Offset(),
+-                    member->Align(), member->Size(), member->Attributes());
++                    member->Name(), new_member_type, member->Index(), member->Offset(), align,
++                    member->Size(), member->Attributes());
+                 if (member->HasMatrixStride()) {
+                     new_member->SetMatrixStride(member->MatrixStride());
+                 }
 diff --git a/src/tint/lang/spirv/reader/parser/parser.cc b/src/tint/lang/spirv/reader/parser/parser.cc
-index bc9906357..20a000f92 100644
+index bc9906357..06fd449b2 100644
 --- a/src/tint/lang/spirv/reader/parser/parser.cc
 +++ b/src/tint/lang/spirv/reader/parser/parser.cc
 @@ -254,6 +254,9 @@ class Parser {
@@ -95,7 +118,21 @@ index bc9906357..20a000f92 100644
          TINT_CHECK_RESULT(EmitEntryPointAttributes());
  
          RemapSamplers();
-@@ -1047,9 +1050,7 @@ class Parser {
+@@ -884,6 +887,13 @@ class Parser {
+                                                      : type::Multisampled::kSingleSampled;
+                     auto sampled = static_cast<type::Sampled>(img->sampled());
+                     auto texel_format = ToTexelFormat(img->format()).Get();
++                    // h9: WGSL can only sample float cube textures and can't load from cube
++                    // textures at all, so integer ones are 2D arrays of six layers per cube,
++                    // which EmitIntegerSample picks the face of. The driver binds them so.
++                    if (IsIntegerCube(img)) {
++                        dim = type::Dim::kD2;
++                        arrayed = type::Arrayed::kArrayed;
++                    }
+ 
+                     // If the access mode is undefined then default to read/write for the image
+                     access_mode = access_mode == core::Access::kUndefined ? core::Access::kReadWrite
+@@ -1047,9 +1057,7 @@ class Parser {
                      if (IsHandleType(arr_ty->element_type())) {
                          return Failure("arrays of handle types are not supported");
                      }
@@ -106,7 +143,7 @@ index bc9906357..20a000f92 100644
                      const auto& length = arr_ty->length_info();
                      if (length.words.empty() ||
                          length.words[0] != spvtools::opt::analysis::Array::LengthInfo::kConstant) {
-@@ -3642,6 +3643,11 @@ class Parser {
+@@ -3642,6 +3650,11 @@ class Parser {
          // textures can only be read with textureLoad or textureGather.
          const core::type::Type* elem = Type(inst.type_id())->DeepestElement();
          if (!elem->Is<core::type::F32>()) {
@@ -118,10 +155,73 @@ index bc9906357..20a000f92 100644
              return Failure(std::string(spv::OpToString(inst.opcode())) +
                             " on a texture with sampled type " + elem->FriendlyName() +
                             " is not supported");
-@@ -3662,6 +3668,133 @@ class Parser {
+@@ -3662,6 +3675,237 @@ class Parser {
          return Success;
      }
  
++    /// h9: whether `img` is an integer cube texture, read as a 2D array.
++    static bool IsIntegerCube(const spvtools::opt::analysis::Image* img) {
++        return img && img->dim() == spv::Dim::Cube && img->sampled() == 1 &&
++               img->depth() != 1 && img->sampled_type()->AsInteger();
++    }
++
++    /// h9: the SPIR-V image type of the image or sampled image with SPIR-V id `id`.
++    const spvtools::opt::analysis::Image* SpirvImageOf(uint32_t id) {
++        auto* def = spirv_context_->get_def_use_mgr()->GetDef(id);
++        if (!def || !def->type_id()) {
++            return nullptr;
++        }
++        const spvtools::opt::analysis::Type* t =
++            spirv_context_->get_type_mgr()->GetType(def->type_id());
++        if (auto* si = t ? t->AsSampledImage() : nullptr) {
++            t = si->image_type();
++        }
++        return t ? t->AsImage() : nullptr;
++    }
++
++    /// h9: emits a size query of an integer cube texture, read as a 2D array: a cube's size
++    /// is the layers' width and height, and a cube array's has the cube count after them.
++    void EmitIntegerCubeSize(const spvtools::opt::Instruction& inst,
++                             core::ir::Value* image,
++                             core::ir::Value* level) {
++        auto* i32 = ty_.i32();
++        auto* res_ty = Type(inst.type_id());
++        auto* el = res_ty->DeepestElement();
++        auto* v3 = ty_.vec3(el);
++        core::ir::Instruction* q;
++        if (level) {
++            q = b_.CallExplicit<spirv::ir::BuiltinCall>(
++                v3, spirv::BuiltinFn::kImageQuerySizeLod,
++                Vector<core::ir::TemplateParameter, 1>{el}, image, level);
++        } else {
++            q = b_.CallExplicit<spirv::ir::BuiltinCall>(
++                v3, spirv::BuiltinFn::kImageQuerySize,
++                Vector<core::ir::TemplateParameter, 1>{el}, image);
++        }
++        EmitWithoutSpvResult(q->Result());
++        (void)i32;
++        if (res_ty->As<core::type::Vector>()->Width() == 2) {
++            auto* sw = b_.Swizzle(res_ty, q->Result(), Vector<uint32_t, 2>{0u, 1u});
++            EmitWithoutSpvResult(sw);
++            AddValue(inst.result_id(), sw);
++            return;
++        }
++        auto* x = b_.Access(el, q->Result(), b_.Constant(core::u32(0)));
++        auto* y = b_.Access(el, q->Result(), b_.Constant(core::u32(1)));
++        auto* z = b_.Access(el, q->Result(), b_.Constant(core::u32(2)));
++        EmitWithoutSpvResult(x);
++        EmitWithoutSpvResult(y);
++        EmitWithoutSpvResult(z);
++        core::ir::Value* six = el->Is<core::type::I32>()
++                                   ? static_cast<core::ir::Value*>(b_.Constant(core::i32(6)))
++                                   : b_.Constant(core::u32(6));
++        auto* cubes = b_.Divide(z, six);
++        EmitWithoutSpvResult(cubes);
++        auto* res = b_.Construct(res_ty, x, y, cubes);
++        EmitWithoutSpvResult(res);
++        AddValue(inst.result_id(), res);
++    }
++
 +    /// h9: emits an integer texture's sample as a fetch of the texel its coordinates fall in,
 +    /// clamped to the edge, at the sample's level of detail rounded (0 for implicit ones).
 +    /// @returns false if the sample's form isn't handled
@@ -216,6 +316,47 @@ index bc9906357..20a000f92 100644
 +            Vector<core::ir::TemplateParameter, 1>{i32}, image, lod));
 +
 +        auto* coord = Value(inst.GetSingleWordInOperand(1));
++        if (auto* spv_img = SpirvImageOf(inst.GetSingleWordInOperand(0));
++            IsIntegerCube(spv_img)) {
++            // Vulkan's cube face selection: the major axis picks the face, and the other two
++            // the coordinates on it. The coordinates become (s, t, layer) of the 2D array.
++            auto* rx = comp(coord, 0);
++            auto* ry = comp(coord, 1);
++            auto* rz = comp(coord, 2);
++            auto abs = [&](core::ir::Value* v) { return E(b_.Call(f32, core::BuiltinFn::kAbs, v)); };
++            auto neg = [&](core::ir::Value* v) { return E(b_.Negation(v)); };
++            auto ge = [&](core::ir::Value* a, core::ir::Value* c) {
++                return E(b_.GreaterThanEqual(a, c));
++            };
++            auto sel = [&](core::ir::Value* t, core::ir::Value* f, core::ir::Value* c) {
++                return E(b_.Call(f->Type(), core::BuiltinFn::kSelect, f, t, c));
++            };
++            auto* zero = b_.Constant(core::f32(0.0f));
++            auto* ax = abs(rx);
++            auto* ay = abs(ry);
++            auto* az = abs(rz);
++            auto* is_x = E(b_.And(ge(ax, ay), ge(ax, az)));
++            auto* is_y = E(b_.And(E(b_.Not(is_x)), ge(ay, az)));
++            auto* px = ge(rx, zero);
++            auto* py = ge(ry, zero);
++            auto* pz = ge(rz, zero);
++            auto* sc = sel(sel(neg(rz), rz, px), sel(rx, sel(rx, neg(rx), pz), is_y), is_x);
++            auto* tc = sel(neg(ry), sel(sel(rz, neg(rz), py), neg(ry), is_y), is_x);
++            auto* ma = sel(ax, sel(ay, az, is_y), is_x);
++            auto f = [&](float v) { return b_.Constant(core::f32(v)); };
++            auto* face = sel(sel(f(0), f(1), px), sel(sel(f(2), f(3), py), sel(f(4), f(5), pz), is_y),
++                             is_x);
++            auto half = [&](core::ir::Value* c) {
++                return E(b_.Multiply(E(b_.Add(E(b_.Divide(c, ma)), f(1))), f(0.5f)));
++            };
++            core::ir::Value* layer = face;
++            if (spv_img->is_arrayed()) {
++                auto* cl = E(b_.Call(f32, core::BuiltinFn::kFloor,
++                                     E(b_.Add(comp(coord, 3), f(0.5f)))));
++                layer = E(b_.Add(face, E(b_.Multiply(cl, f(6)))));
++            }
++            coord = E(b_.Construct(ty_.vec3f(), half(sc), half(tc), layer));
++        }
 +        core::ir::Value* q = proj ? comp(coord, coord->Type()->As<core::type::Vector>()->Width() - 1)
 +                                  : nullptr;
 +        Vector<core::ir::Value*, 4> ic;
@@ -252,7 +393,30 @@ index bc9906357..20a000f92 100644
      bool HasLod(uint32_t mask) {
          return (mask & static_cast<uint32_t>(spv::ImageOperandsMask::Lod)) != 0;
      }
-@@ -4669,6 +4802,28 @@ class Parser {
+@@ -3730,6 +3974,11 @@ class Parser {
+ 
+     void EmitImageQuery(const spvtools::opt::Instruction& inst, spirv::BuiltinFn fn) {
+         auto* image = Value(inst.GetSingleWordInOperand(0));
++        if (fn == spirv::BuiltinFn::kImageQuerySize &&
++            IsIntegerCube(SpirvImageOf(inst.GetSingleWordInOperand(0)))) {
++            EmitIntegerCubeSize(inst, image, nullptr);
++            return;
++        }
+ 
+         auto* ty = Type(inst.type_id());
+         Emit(b_.CallExplicit<spirv::ir::BuiltinCall>(
+@@ -3740,6 +3989,10 @@ class Parser {
+     void EmitImageQuerySizeLod(const spvtools::opt::Instruction& inst) {
+         auto* image = Value(inst.GetSingleWordInOperand(0));
+         auto* level = Value(inst.GetSingleWordInOperand(1));
++        if (IsIntegerCube(SpirvImageOf(inst.GetSingleWordInOperand(0)))) {
++            EmitIntegerCubeSize(inst, image, level);
++            return;
++        }
+ 
+         auto* ty = Type(inst.type_id());
+         Emit(b_.CallExplicit<spirv::ir::BuiltinCall>(
+@@ -4669,6 +4922,28 @@ class Parser {
      /// @param inst the SPIR-V instruction for OpAccessChain
      void EmitAccess(const spvtools::opt::Instruction& inst) {
          Vector indices = Args(inst, 3);
@@ -281,7 +445,7 @@ index bc9906357..20a000f92 100644
          auto* base = Value(inst.GetSingleWordOperand(2));
  
          if (indices.IsEmpty()) {
-@@ -4864,6 +5019,7 @@ class Parser {
+@@ -4864,6 +5139,7 @@ class Parser {
          std::optional<uint32_t> binding;
          core::Access access_mode = core::Access::kUndefined;
          core::IOAttributes io_attributes;
@@ -289,7 +453,7 @@ index bc9906357..20a000f92 100644
          auto interpolation = [&]() -> core::Interpolation& {
              // Create the interpolation field with the default values on first call.
              if (!io_attributes.interpolation.has_value()) {
-@@ -4904,6 +5060,11 @@ class Parser {
+@@ -4904,6 +5180,11 @@ class Parser {
                  case spv::Decoration::Location:
                      io_attributes.location = deco->GetSingleWordOperand(2);
                      break;
@@ -301,7 +465,7 @@ index bc9906357..20a000f92 100644
                  case spv::Decoration::NoPerspective:
                      interpolation().type = core::InterpolationType::kLinear;
                      break;
-@@ -4931,6 +5092,10 @@ class Parser {
+@@ -4931,6 +5212,10 @@ class Parser {
              }
          }
  
@@ -312,7 +476,7 @@ index bc9906357..20a000f92 100644
          if (io_attributes.interpolation.has_value()) {
              // WGSL requires that '@interpolate(flat)' needs to be paired with '@location', however
              // SPIR-V requires all fragment shader integer Inputs are 'flat'. If the decorations do
-@@ -4965,6 +5130,34 @@ class Parser {
+@@ -4965,6 +5250,34 @@ class Parser {
              }
          }
  
@@ -347,7 +511,7 @@ index bc9906357..20a000f92 100644
          auto* var = b_.Var(element_ty);
          if (inst.NumOperands() > 3) {
              var->SetInitializer(Value(inst.GetSingleWordOperand(3)));
-@@ -5040,6 +5233,10 @@ class Parser {
+@@ -5040,6 +5353,10 @@ class Parser {
      Hashmap<uint32_t, uint32_t, 4> max_binding;
      /// A map of binding point to the count of usages
      Hashmap<BindingPoint, uint32_t, 4> used_bindings;

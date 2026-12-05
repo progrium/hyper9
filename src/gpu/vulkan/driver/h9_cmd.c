@@ -1073,7 +1073,10 @@ h9_flush_draw(struct h9_exec *x, bool indexed)
       wgpuRenderPassEncoderSetImmediates(x->rp, 0, x->push, p->push_size);
    h9_apply_viewport(x);
    const float *bc = p->static_blend_constants ? p->blend_constants : x->blend;
-   wgpuRenderPassEncoderSetBlendConstant(x->rp, &(WGPUColor){ bc[0], bc[1], bc[2], bc[3] });
+   if (p->constant_alpha && !p->constant_color)
+      wgpuRenderPassEncoderSetBlendConstant(x->rp, &(WGPUColor){ bc[3], bc[3], bc[3], bc[3] });
+   else
+      wgpuRenderPassEncoderSetBlendConstant(x->rp, &(WGPUColor){ bc[0], bc[1], bc[2], bc[3] });
    wgpuRenderPassEncoderSetStencilReference(x->rp, p->static_stencil_ref ? p->stencil_ref[0] : x->stencil_ref);
    return true;
 }

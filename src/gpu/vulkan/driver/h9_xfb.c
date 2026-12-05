@@ -362,7 +362,7 @@ h9_xfb_entry(struct h9_device *dev, const struct h9_xfb_draw *d, const struct h9
    default:
       if (!desc || !desc->view)
          return false;
-      e->textureView = desc->view->view;
+      e->textureView = r->dim == H9_TINT_DIM_2D_ARRAY && desc->view->array_view ? desc->view->array_view : desc->view->view;
       return true;
    }
 }

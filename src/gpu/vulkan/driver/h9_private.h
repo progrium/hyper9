@@ -185,6 +185,8 @@ struct h9_image_view {
    WGPUTextureView view;
    /* Single-level, single-layer views for render attachments. */
    WGPUTextureView rt_view;
+   /* Cube views: the same layers as a 2D array. */
+   WGPUTextureView array_view;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_image_view, vk.base, VkImageView,
                                VK_OBJECT_TYPE_IMAGE_VIEW)
@@ -258,6 +260,7 @@ struct h9_bgl_entry {
    uint32_t binding;          /* WebGPU binding */
    uint32_t vk_binding;       /* the Vulkan binding it reads */
    uint32_t vk_element;       /* and the element of it, for arrays of buffers */
+   bool array_view;           /* textures: the shader reads a 2D array */
    bool sampler_half;         /* the sampler of a combined image sampler */
    bool dynamic;
    int32_t dynamic_index;
@@ -328,6 +331,7 @@ struct h9_pipeline {
    bool static_viewport, static_scissor;
    float blend_constants[4];
    bool static_blend_constants;
+   bool constant_alpha, constant_color;  /* blend color factors that use them */
    uint32_t stencil_ref[2];
    bool static_stencil_ref;
    uint32_t variant_count;
