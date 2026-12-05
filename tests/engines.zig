@@ -3136,6 +3136,54 @@ test "a key and a click injected by the headless hooks reach a Wayland client [w
     try std.testing.expect(waitOut(&g, "key 30 0", 5000));
 }
 
+test "a client that draws its own frame gets no title bar from h9wl [wayland-compositor]" {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    var g: GfxRun = .{};
+    defer g.deinit();
+    if (!try startH9wl(&g, paths, "./wlfill -t 20 -c 20c040 -csd")) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    try std.testing.expect(waitOut(&g, "deco client", 30000));
+    try std.testing.expect(waitOut(&g, "wlfill: shown", 30000));
+    // The window starts at 32, 32, where a title bar would be.
+    try std.testing.expect(try waitPixel(100, 40, 0x20c040, 5000));
+}
+
+test "an interactive resize from a client's frame resizes its window [wayland-compositor]" {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    var g: GfxRun = .{};
+    defer g.deinit();
+    if (!try startH9wl(&g, paths, "./wlfill -t 20 -c 20c040 -csd -resize")) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    try std.testing.expect(waitOut(&g, "wlfill: shown", 30000));
+    // wlfill's 200x150 window is at 32, 32; a press in it starts a resize
+    // from its bottom-right corner, which the drag moves by 100, 50.
+    gfx.headless.mouse(220, 170, 0);
+    try std.testing.expect(waitOut(&g, "enter ", 5000));
+    gfx.headless.mouse(220, 170, 1);
+    try std.testing.expect(waitOut(&g, "button 272 1", 5000));
+    sleepMs(200);
+    gfx.headless.mouse(270, 195, 1);
+    gfx.headless.mouse(320, 220, 1);
+    gfx.headless.mouse(320, 220, 0);
+    try std.testing.expect(waitOut(&g, "size 300x200", 5000));
+    // Inside the new corner, away from the cursor at 320, 220.
+    try std.testing.expect(try waitPixel(300, 210, 0x20c040, 5000));
+}
+
+test "/dev/screen in the machine shows h9wl's frames on the headless screen [wayland-compositor]" {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    var g: GfxRun = .{};
+    defer g.deinit();
+    // The pixel at 100, 100 of the 1024-wide XRGB32 screen, after
+    // image(6)'s 60-byte header: blue, green, red.
+    if (!try startH9wlWith(&g, paths, "./h9wl", "sh -c './wlfill -t 20 -c 20c040 & sleep 3; dd if=/9/dev/screen bs=1 skip=410060 count=3 2>/dev/null | od -An -tx1; kill $!'")) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    try std.testing.expect(waitOut(&g, " 40 c0 20", 30000));
+}
+
 test "the clipboard passes between a Wayland client and /dev/snarf [wayland-compositor]" {
     var pb: [2][std.fs.max_path_bytes]u8 = undefined;
     const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;

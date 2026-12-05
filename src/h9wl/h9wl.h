@@ -86,7 +86,7 @@ struct xdgsurf {
 	struct xdgsurf *parent;  // popups: the parent's xdg surface
 	struct box anchor;  // popup positioner
 	int pw, ph, ox, oy;
-	uint32_t panchor, pgravity;
+	uint32_t panchor, pgravity, pconstraint;
 };
 
 struct output_mode {
@@ -118,6 +118,10 @@ struct server {
 	bool cursor_hidden;
 	struct xdgsurf *moving;
 	int move_dx, move_dy;
+	struct xdgsurf *resizing;  // an interactive resize (xdg_toplevel.resize)
+	uint32_t resize_edges;
+	int resize_cx, resize_cy;  // the pointer where it started
+	struct box resize_from;    // the window geometry where it started
 	uint32_t mods_depressed, mods_latched, mods_locked, group;
 	struct xkb_state *xkb_state;
 	int keymap_fd;
@@ -155,6 +159,8 @@ void gpubuf_drop(struct gpubuf *b);
 void gpubuf_after_frame(void);
 struct surface *surface_at(double x, double y, double *sx, double *sy);
 void focus_toplevel(struct xdgsurf *x);
+void resize_motion(double x, double y);
+void resize_end(void);
 
 // render.c
 int render_init(int w, int h, bool scanout, const char *dump);
