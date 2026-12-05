@@ -1253,6 +1253,8 @@ pub fn build(b: *std.Build) void {
     // cached between runs.
     b.graph.poisonCache();
     const target = b.standardTargetOptions(.{});
+    // libwebgpu_h9, the guest's webgpu.h (design/gpu-device.md).
+    @import("src/gpu/client/build.zig").addSteps(b);
     const optimize = b.standardOptimizeOption(.{});
     const os = target.result.os.tag;
     // hcpu is built in wherever it has a JIT, arm64 and x86-64 hosts, so
