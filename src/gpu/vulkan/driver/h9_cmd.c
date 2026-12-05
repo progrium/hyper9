@@ -1044,6 +1044,8 @@ h9_flush_draw(struct h9_exec *x, bool indexed)
       memcpy(b, x->depth_bias, sizeof(b));
       key ^= (b[0] * 31ull + b[1]) * 31ull + b[2] + 1;
    }
+   /* The hash keeps clear of the flag bits. */
+   key &= ~(H9_VARIANT_NOFLIP | H9_VARIANT_STRIP16 | H9_VARIANT_STRIP32);
    VkViewport vp = p->static_viewport ? p->viewport : x->viewport;
    if ((p->static_viewport || x->have_viewport) && vp.height < 0)
       key |= H9_VARIANT_NOFLIP;

@@ -408,13 +408,24 @@ h9_xfb_capture(struct h9_device *dev, struct h9_xfb_state *s, WGPUCommandEncoder
    for (uint32_t b = 0; b < H9_XFB_MAX_VBUFS; b++)
       if (d->vbuf[b])
          prm.vb_offset[b] = (uint32_t)d->vbuf_offset[b];
+   /* Each buffer is bound from its offset (aligned down) to its end, so
+    * buffers that are parts of one WebGPU buffer, as ANGLE suballocates
+    * them, don't alias: WebGPU forbids writable storage bindings that
+    * overlap. */
+   struct h9_physical_device *pdev = container_of(dev->vk.physical, struct h9_physical_device, vk);
+   uint64_t align = MAX2(pdev->limits.minStorageBufferOffsetAlignment, 4);
+   uint64_t out_base[H9_XFB_MAX_BUFFERS] = { 0 }, out_size[H9_XFB_MAX_BUFFERS] = { 0 };
    uint32_t written = 0;
    for (uint32_t b = 0; b < H9_XFB_MAX_BUFFERS; b++) {
       if (!((xp->res.buffer_mask >> b) & 1))
          continue;
       if (!s->buf[b])
          return 0;  /* a capture into an unbound buffer: nothing */
-      prm.xfb_offset[b] = (uint32_t)s->offset[b];
+      out_base[b] = s->offset[b] / align * align;
+      out_size[b] = MIN2(align64(s->offset[b] + s->size[b], 4), s->buf[b]->wsize) - out_base[b];
+      if (!out_size[b])
+         return 0;
+      prm.xfb_offset[b] = (uint32_t)(s->offset[b] - out_base[b]);
       prm.xfb_size[b] = (uint32_t)MIN2(s->size[b], UINT32_MAX);
       prm.xfb_stride[b] = xp->res.strides[b] ? xp->res.strides[b] : 4;
       written |= 1u << b;
@@ -456,9 +467,10 @@ h9_xfb_capture(struct h9_device *dev, struct h9_xfb_state *s, WGPUCommandEncoder
             e->buffer = d->indexed && d->ibuf ? d->ibuf->buf : dev->dummy_buffer;
             e->size = d->indexed && d->ibuf ? d->ibuf->wsize : 256;
          } else if (r->binding >= H9_XFB_BINDING_OUT && r->binding < H9_XFB_BINDING_OUT + H9_XFB_MAX_BUFFERS) {
-            struct h9_buffer *xb = s->buf[r->binding - H9_XFB_BINDING_OUT];
-            e->buffer = xb->buf;
-            e->size = xb->wsize;
+            uint32_t xi = r->binding - H9_XFB_BINDING_OUT;
+            e->buffer = s->buf[xi]->buf;
+            e->offset = out_base[xi];
+            e->size = out_size[xi];
          } else if (r->binding >= H9_XFB_BINDING_VERTEX &&
                     r->binding < H9_XFB_BINDING_VERTEX + H9_XFB_MAX_VBUFS) {
             struct h9_buffer *vb = d->vbuf[r->binding - H9_XFB_BINDING_VERTEX];
