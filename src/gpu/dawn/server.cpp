@@ -582,7 +582,46 @@ WGPUBindGroup wDeviceCreateBindGroup(WGPUDevice dev, const WGPUBindGroupDescript
     return g.native.deviceCreateBindGroup(dev, d);
 }
 
+// The guest's work-done and map requests, for the timeline: when each
+// was asked for and when Dawn answered it.
+struct Answer {
+    const char* what;
+    WGPUQueueWorkDoneCallbackInfo wd;
+    WGPUBufferMapCallbackInfo map;
+};
+
+WGPUFuture wQueueOnSubmittedWorkDone(WGPUQueue q, WGPUQueueWorkDoneCallbackInfo info) {
+    if (!gTimeline) return g.native.queueOnSubmittedWorkDone(q, info);
+    timeline("askdone", 0);
+    auto* a = new Answer{"donecb", info, {}};
+    WGPUQueueWorkDoneCallbackInfo w = info;
+    w.userdata1 = a;
+    w.userdata2 = nullptr;
+    w.callback = [](WGPUQueueWorkDoneStatus st, WGPUStringView m, void* u, void*) {
+        std::unique_ptr<Answer> a(static_cast<Answer*>(u));
+        timeline(a->what, uint64_t(st));
+        if (a->wd.callback != nullptr) a->wd.callback(st, m, a->wd.userdata1, a->wd.userdata2);
+    };
+    return g.native.queueOnSubmittedWorkDone(q, w);
+}
+
+WGPUFuture wBufferMapAsync(WGPUBuffer b, WGPUMapMode mode, size_t off, size_t n, WGPUBufferMapCallbackInfo info) {
+    if (!gTimeline) return g.native.bufferMapAsync(b, mode, off, n, info);
+    timeline("askmap", n);
+    auto* a = new Answer{"mapcb", {}, info};
+    WGPUBufferMapCallbackInfo w = info;
+    w.userdata1 = a;
+    w.userdata2 = nullptr;
+    w.callback = [](WGPUMapAsyncStatus st, WGPUStringView m, void* u, void*) {
+        std::unique_ptr<Answer> a(static_cast<Answer*>(u));
+        timeline(a->what, uint64_t(st));
+        if (a->map.callback != nullptr) a->map.callback(st, m, a->map.userdata1, a->map.userdata2);
+    };
+    return g.native.bufferMapAsync(b, mode, off, n, w);
+}
+
 void wQueueWriteBuffer(WGPUQueue q, WGPUBuffer b, uint64_t off, const void* data, size_t n) {
+    timeline("write", n);
     Timed t(&h9gpu_conn::Profile::write, &h9gpu_conn::Profile::writes);
     g.native.queueWriteBuffer(q, b, off, data, n);
 }
@@ -620,6 +659,8 @@ void initProcs() {
     p.commandEncoderFinish = wCommandEncoderFinish;
     p.deviceCreateBindGroup = wDeviceCreateBindGroup;
     p.queueWriteBuffer = wQueueWriteBuffer;
+    p.queueOnSubmittedWorkDone = wQueueOnSubmittedWorkDone;
+    p.bufferMapAsync = wBufferMapAsync;
 }
 
 const char* const kInstanceDisabledToggles[] = {
@@ -831,6 +872,7 @@ int h9gpu_conn_tick(h9gpu_conn* c) {
     uint64_t t0 = gProfile ? nowNs() : 0;
     timeline("tick", 0);
     bool busy = dawn::native::InstanceProcessEvents(c->instance);
+    timeline("ticked", busy ? 1 : 0);
     if (gProfile) {
         c->prof.tick += nowNs() - t0;
         c->prof.ticks++;
