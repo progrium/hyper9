@@ -2093,8 +2093,10 @@ On an arm64 host (a Mac, or arm64 Linux with KVM), use `gui-arm64` and
   draw their own, such as Chromium, move and resize their windows from it,
   and their menus flip, slide, or shrink to stay on the screen.
 - `--xwayland` starts Xwayland when an X11 program first connects to `:0`.
-  Xwayland runs rootful and fullscreen, so X11 programs' windows are inside
-  its root window, under whatever X11 window manager the guest runs.
+  Xwayland runs rootful, so X11 programs' windows are inside its root
+  window, under whatever X11 window manager the guest runs. The root fills
+  the screen, under the Wayland windows, and takes the window's new size
+  when it resizes.
 - Programs that draw on the CPU, GTK 4 and SDL on Mesa's llvmpipe among
   them, hand h9wl `wl_shm` buffers, shared memory it uploads to the GPU.
   Programs rendering with WebGPU through `libwebgpu_h9` hand it their

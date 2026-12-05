@@ -3089,13 +3089,50 @@ test "an X11 program's window shows through Xwayland [wayland-compositor]" {
     const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
     var g: GfxRun = .{};
     defer g.deinit();
-    // Xwayland is rootful and fullscreen, so the X11 window is where X
-    // puts it; xterm's background fills it.
+    // Xwayland is rootful and fills the screen, so the X11 window is where
+    // X puts it; xterm's background fills it.
     if (!try startH9wlWith(&g, paths, "./h9wl --xwayland", "sh -c 'xterm -geometry 40x10+100+100 -bg \"#2040c0\" & sleep 15; kill $!'")) return error.SkipZigTest;
     errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
     try std.testing.expect(try waitPixel(150, 130, 0x2040c0, 30000));
     // Xwayland's root, around it, is black.
     try std.testing.expect(try waitPixel(10, 10, 0x000000, 1000));
+}
+
+test "Xwayland's root follows the screen when it resizes [wayland-compositor]" {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    var g: GfxRun = .{};
+    defer g.deinit();
+    // The second xterm is past the 1024x768 root's corner, so it shows only
+    // once the root grows with the screen; a root that kept its size and
+    // was scaled to the screen would never show it.
+    if (!try startH9wlWith(&g, paths, "./h9wl --xwayland", "sh -c 'xterm -geometry 40x10+100+100 -bg \"#2040c0\" & a=$!; xterm -geometry 20x4+1200+800 -bg \"#c04020\" & b=$!; sleep 30; kill $a $b'")) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    defer restoreScreen();
+    try std.testing.expect(try waitPixel(150, 130, 0x2040c0, 30000));
+    try std.testing.expect(resizeScreen(1600, 1000));
+    try std.testing.expect(try waitPixel(1230, 820, 0xc04020, 10000));
+    // The first stays where X put it, unscaled, on the black root.
+    try std.testing.expect(try waitPixel(150, 130, 0x2040c0, 1000));
+    try std.testing.expect(try waitPixel(1550, 50, 0x000000, 1000));
+}
+
+/// Resizes the headless screen and waits up to 5 s for it to take the size.
+fn resizeScreen(dx: u32, dy: u32) bool {
+    gfx.headless.resize(dx, dy);
+    var t: u64 = 0;
+    while (t < 5000) : (t += 50) {
+        const sz = gfx.headless.size() orelse return false;
+        if (sz.dx == dx and sz.dy == dy) return true;
+        sleepMs(50);
+    }
+    return false;
+}
+
+/// Puts the headless screen back at its 1024x768, for the cases after a
+/// resize.
+fn restoreScreen() void {
+    _ = resizeScreen(1024, 768);
 }
 
 test "a WebGPU client's frames reach h9wl through h9_gpu_buffer_v1, with no upload [wayland-compositor]" {
