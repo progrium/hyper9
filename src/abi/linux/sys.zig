@@ -5448,11 +5448,28 @@ fn mremap(p: *Process, old: u64, old_len_in: u64, new_len_in: u64, flags: u32, n
     const v = p.mm.find(old) orelse return -E.FAULT;
     if (old_len > v.end - old) return -E.FAULT;
     const vma = v.*;
-    // A shared mapping's pages are its chunks', which don't move or grow.
-    if (vma.shared and new_len != old_len) return -E.INVAL;
     if (new_len <= old_len) {
         p.mm.unmap(old + new_len, old + old_len) catch return -E.NOMEM;
         return @intCast(old);
+    }
+    // A shared mapping's pages are its chunks', which don't move or grow:
+    // a file's grows by mapping the file again, longer, elsewhere, and
+    // unmapping the old one, which shows the same pages, as Linux's does.
+    // libwayland's wl_shm_pool.resize does this to a client's memfd.
+    if (vma.shared) {
+        if (vma.kind != .file) return -E.INVAL;
+        if (flags & MREMAP_MAYMOVE == 0) return -E.NOMEM;
+        const pages = p.mm.chunkPages(old) orelse return -E.INVAL;
+        const fd = shmfile.reopen(pages, vma.prot.write) orelse return -E.INVAL;
+        defer kern.close(fd) catch {};
+        var bits: u32 = 0;
+        if (vma.prot.read) bits |= 1;
+        if (vma.prot.write) bits |= 2;
+        if (vma.prot.exec) bits |= 4;
+        const r = try mmap(p, 0, new_len, bits, MAP_SHARED, fd, vma.offset + (old - vma.start));
+        if (r < 0) return r;
+        p.mm.unmap(old, old + old_len) catch {};
+        return r;
     }
     // Grow in place when the space after it is free.
     // The top first: new_len is the guest's, and old + new_len could wrap.
@@ -6722,6 +6739,16 @@ fn sendBuf(p: *Process, fd: i32, s: *Sock, data: []const u8, flags: u32, to_va: 
     }
 }
 
+/// MSG_DONTWAIT on a pipe-backed socket (Unix or netlink) whose fd
+/// blocks: whether nothing's there to read, so the call fails with
+/// EAGAIN rather than waiting in the pipe's read. libwayland and
+/// Chromium's netlink reader both read this way until EAGAIN.
+fn pipeWouldBlock(p: *Process, fd: i32, flags: u32) bool {
+    if (flags & MSG_DONTWAIT == 0 or flagsOf(p, fd).nonblock) return false;
+    const r = kc.fdReady(fd, kc.POLLIN) orelse return false;
+    return r == 0;
+}
+
 fn recvCall(p: *Process, fd: i32, buf_va: u64, len_in: u64, flags: u32, from_va: u64, from_len: u64) Err!i64 {
     const so = sockOf(p, fd) orelse {
         if (kc.fdInfo(fd) catch null) |info| if (info.dc == '|') {
@@ -6729,6 +6756,7 @@ fn recvCall(p: *Process, fd: i32, buf_va: u64, len_in: u64, flags: u32, from_va:
                 if (r >= 0 and from_va != 0) try writeNlAddr(p, from_va, from_len, 0);
                 return r;
             }
+            if (pipeWouldBlock(p, fd, flags)) return -E.AGAIN;
             const r = try rw(p, fd, buf_va, len_in, -1, .read);
             if (r >= 0 and from_va != 0) if (unixOf(p, fd)) |u| if (u.netlink) try writeNlAddr(p, from_va, from_len, 0);
             return r;
@@ -6825,6 +6853,7 @@ fn recvmsg(p: *Process, fd: i32, msg_va: u64, flags: u32) Err!i64 {
                     return r;
                 }
             }
+            if (pipeWouldBlock(p, fd, flags)) return -E.AGAIN;
             p.scm_want = true;
             p.scm_got = null;
             const r = rwv(p, fd, m.iov, m.iovlen, -1, .read) catch |e| {
@@ -7297,15 +7326,22 @@ fn unixSwap(p: *Process, fd: i32, from: u31) i64 {
 /// AF_NETLINK (netlink.zig): a pipe end, as a Unix socket is, so close,
 /// fork, poll and reads work as for any pipe. A send's answers are
 /// written to a new pipe whose read end replaces the fd's, one message
-/// to a write, so each read takes one datagram, then EOF.
+/// to a write, so each read takes one datagram. The pipe's other end is
+/// held open (`NlQueue.peer`) until the socket closes, so once the
+/// answers are read the socket is idle, as a Linux one with no events
+/// is: a read blocks, or fails with EAGAIN, and poll doesn't see it
+/// ready. A hung-up pipe was always ready, and Chromium's address
+/// tracker, which watches the socket for link changes, spun on it.
 fn netlinkSocket(p: *Process, type_in: u32, protocol: u32) i64 {
     const st = type_in & 0xf;
     const SOCK_RAW = 3;
     if (st != SOCK_RAW and st != SOCK_DGRAM) return -E.PROTONOSUPPORT;
     if (protocol != netlink.NETLINK_ROUTE) return -E.PROTONOSUPPORT;
     const fds = kern.pipe() catch return kerr();
+    const peer = kc.chanGet(fds[1]);
     kern.close(fds[1]) catch {};
     const fd = fds[0];
+    if (peer) |ch| if (scmReadKey(fd)) |k| nlqPut(k, &.{}, ch) else kc.chanPut(ch);
     if (type_in & SOCK_CLOEXEC != 0) kc.setCloexec(fd, true) catch {};
     if (type_in & SOCK_NONBLOCK != 0) setFlags(p, fd, .{ .nonblock = true });
     const r = unixPut(p, fd, .{ .stype = @intCast(st), .netlink = true, .state = .connected });
@@ -7358,12 +7394,16 @@ fn netlinkSend(p: *Process, fd: i32, req: []const u8) Err!i64 {
         kern.close(fds[1]) catch {};
         return kerr();
     };
+    const peer = kc.chanGet(fds[1]);
     kern.close(fds[1]) catch {};
     const old_key = scmReadKey(fd);
     const r = unixSwap(p, fd, fds[0]);
-    if (r < 0) return r;
+    if (r < 0) {
+        if (peer) |ch| kc.chanPut(ch);
+        return r;
+    }
     if (old_key) |k| nlqDrop(k);
-    if (scmReadKey(fd)) |k| nlqPut(k, out.items);
+    if (scmReadKey(fd)) |k| nlqPut(k, out.items, peer) else if (peer) |ch| kc.chanPut(ch);
     return @intCast(req.len);
 }
 
@@ -7378,6 +7418,9 @@ const NlQueue = struct {
     lens: []u32,
     head: usize = 0,
     off: usize = 0,
+    /// The pipe's other end (`kc.chanGet`), held so the socket doesn't
+    /// hang up once its answers are read.
+    peer: ?*anyopaque = null,
 };
 var nlq_mutex: std.atomic.Mutex = .unlocked;
 var nlq: std.AutoHashMapUnmanaged(u64, NlQueue) = .empty;
@@ -7390,14 +7433,21 @@ fn nlqLock() void {
 fn nlqFree(q: NlQueue) void {
     scm_gpa.free(q.data);
     scm_gpa.free(q.lens);
+    if (q.peer) |ch| kc.chanPut(ch);
 }
 
-fn nlqPut(key: u64, msgs: []const []u8) void {
+/// Queues msgs as the answers on `key`'s pipe, whose other end `peer`
+/// is; the queue takes the reference to `peer`.
+fn nlqPut(key: u64, msgs: []const []u8, peer: ?*anyopaque) void {
     var total: usize = 0;
     for (msgs) |m| total += m.len;
-    const data = scm_gpa.alloc(u8, total) catch return;
+    const data = scm_gpa.alloc(u8, total) catch {
+        if (peer) |ch| kc.chanPut(ch);
+        return;
+    };
     const lens = scm_gpa.alloc(u32, msgs.len) catch {
         scm_gpa.free(data);
+        if (peer) |ch| kc.chanPut(ch);
         return;
     };
     var o: usize = 0;
@@ -7409,11 +7459,11 @@ fn nlqPut(key: u64, msgs: []const []u8) void {
     nlqLock();
     defer nlq_mutex.unlock();
     const g = nlq.getOrPut(scm_gpa, key) catch {
-        nlqFree(.{ .data = data, .lens = lens });
+        nlqFree(.{ .data = data, .lens = lens, .peer = peer });
         return;
     };
     if (g.found_existing) nlqFree(g.value_ptr.*);
-    g.value_ptr.* = .{ .data = data, .lens = lens };
+    g.value_ptr.* = .{ .data = data, .lens = lens, .peer = peer };
     nlq_live.store(nlq.count(), .monotonic);
 }
 
