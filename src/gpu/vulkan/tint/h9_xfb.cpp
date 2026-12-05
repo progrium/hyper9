@@ -141,8 +141,9 @@ Decorations ReadDecorations(const uint32_t* w, size_t n) {
 
 // The SPIR-V without what Tint's reader refuses: transform feedback (the
 // TransformFeedback capability, the Xfb execution mode, and the
-// XfbBuffer, XfbStride, and (on outputs) Offset decorations), and integer
-// vertex outputs without Flat, which gain it.
+// XfbBuffer, XfbStride, and (on outputs) Offset decorations, as ANGLE
+// emits them), Component 0, which says nothing, and integer vertex
+// outputs without Flat, which gain it.
 std::vector<uint32_t> h9_xfb_strip(const uint32_t* w, size_t n) {
     std::vector<uint32_t> out(w, w + (n < 5 ? n : 5));
     if (n < 5) return out;
@@ -200,6 +201,7 @@ std::vector<uint32_t> h9_xfb_strip(const uint32_t* w, size_t n) {
         if (op == 71 && len >= 3 && w[i + 2] == 35 && has(out_vars, w[i + 1])) drop = true;
         if (op == 72 && len >= 4 && (w[i + 3] == 36 || w[i + 3] == 37)) drop = true;
         if (op == 72 && len >= 4 && w[i + 3] == 35 && has(out_types, w[i + 1])) drop = true;
+        if (op == 71 && len >= 4 && w[i + 2] == 31 && w[i + 3] == 0) drop = true;  // Component 0
         if (!drop) out.insert(out.end(), w + i, w + i + len);
         i += len;
     }
