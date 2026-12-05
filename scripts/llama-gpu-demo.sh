@@ -35,6 +35,8 @@
 #   MCPU     zig's -mcpu for the guest build (default x86_64_v3 on amd64,
 #            apple_m1 on arm64 Macs, neoverse_n1 on other arm64 hosts)
 #   SKIP     "cpu" or "gpu" to run only the other
+#   LLAMA_CMAKE  more CMake flags for llama.cpp, such as
+#            -DGGML_WEBGPU_GPU_PROFILE=ON, built in LLAMA_BUILD (build-extra)
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 . "$H9_ROOT/scripts/pins.sh"
@@ -101,17 +103,25 @@ if [ "$(uname)" = Darwin ]; then
 	done
 	flags+=(-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=$zarch -DCMAKE_AR="$work/zig-ar" -DCMAKE_RANLIB="$work/zig-ranlib")
 fi
-if [ ! -f "$work/build/build.ninja" ]; then
-	cmake -S "$src" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+# LLAMA_CMAKE adds CMake flags, such as -DGGML_WEBGPU_GPU_PROFILE=ON, in a
+# build directory of its own (LLAMA_BUILD, build-extra by default).
+build=$work/build
+if [ -n "${LLAMA_CMAKE:-}" ]; then
+	build=$work/${LLAMA_BUILD:-build-extra}
+	read -r -a extra <<<"$LLAMA_CMAKE"
+	flags+=("${extra[@]}")
+fi
+if [ ! -f "$build/build.ninja" ]; then
+	cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_C_COMPILER="$work/zig-cc" -DCMAKE_CXX_COMPILER="$work/zig-c++" \
 		-DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF ${flags[@]+"${flags[@]}"} -DGGML_OPENMP=OFF \
 		-DGGML_WEBGPU=ON -DDawn_DIR="$work/cmake" \
 		-DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
 		-DLLAMA_BUILD_TESTS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' >/dev/null
 fi
-ninja -C "$work/build" llama-bench llama-completion test-backend-ops | grep -v '^\[' || true
+ninja -C "$build" llama-bench llama-completion test-backend-ops | grep -v '^\[' || true
 for b in llama-bench llama-completion test-backend-ops; do
-	cp "$work/build/bin/$b" "$work/run/$b"
+	cp "$build/bin/$b" "$work/run/$b"
 done
 cp "$client/libwebgpu_h9.so" "$work/run/"
 

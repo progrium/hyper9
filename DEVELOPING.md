@@ -292,16 +292,19 @@ The library looks for the device at `$H9_GPU`, `/dev/gpu`, then
 the ones a program can wait on (submits, `Async` calls, `ProcessEvents`,
 and `WaitAny`). `H9_GPU_DEBUG=2` also logs every call by name, and how long each
 `WaitAny` took. A queue's `OnSubmittedWorkDone` is answered in the guest,
-without a round trip, while no submit is outstanding;
+without a round trip, while no submit is outstanding (the library asks
+for each submit's work done as it sends it, so it knows);
 `H9_GPU_LOCAL_DONE=0` sends every one to the server.
 
 `H9_GPU_PROFILE=1` prints a profile every three seconds. Set in h9's own
 environment, the server prints its time decoding and running commands
 (with submits, command buffers, bind groups, and buffer writes broken
-out), its time in `ProcessEvents`, how busy the GPU's queue was, and how
-long a submit took to finish. Set in the guest's (`--env
+out), its time in `ProcessEvents`, how busy the GPU's queue was, how
+long a submit took to finish, and how long the queue sat empty before
+a submit. Set in the guest's (`--env
 H9_GPU_PROFILE=1`), the library prints its time in calls, writing to the
-device, and waiting. On lavapipe, for example, llama.cpp's generation
+device, and waiting, and the time from a wait's end to the next submit.
+On lavapipe, for example, llama.cpp's generation
 shows the GPU busy 92% of the time and the server's own work at 2%.
 `H9_GPU_UNSAFE=1`, also in h9's environment and for measuring only,
 gives devices the toggles llama.cpp asks for natively

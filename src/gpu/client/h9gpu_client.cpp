@@ -67,6 +67,9 @@ uint64_t NowNs() {
 // spent waiting for the server.
 struct Profile {
     uint64_t since = 0, calls = 0, ncalls = 0, flush = 0, frames = 0, bytes = 0, wait = 0, waits = 0;
+    // From the end of a wait to the next submit: the program's own work
+    // between a result and the GPU's next job, which leaves the GPU idle.
+    uint64_t waited = 0, tosubmit = 0, tosubmits = 0;
 } gProf;
 
 void ProfileReport() {
@@ -80,10 +83,10 @@ void ProfileReport() {
     double sw = double(wall) / 1e9;
     fprintf(stderr,
             "libwebgpu_h9 profile: %.1f s: in calls %.1f ms/s (%llu calls; writing wire %.1f ms/s, %llu frames, "
-            "%.0f KB/s); waiting %.1f ms/s (%llu waits)\n",
+            "%.0f KB/s); waiting %.1f ms/s (%llu waits); from a wait to the next submit %.1f ms/s (%llu)\n",
             sw, double(gProf.calls) / 1e6 / sw, (unsigned long long)gProf.ncalls, double(gProf.flush) / 1e6 / sw,
             (unsigned long long)gProf.frames, double(gProf.bytes) / 1024 / sw, double(gProf.wait) / 1e6 / sw,
-            (unsigned long long)gProf.waits);
+            (unsigned long long)gProf.waits, double(gProf.tosubmit) / 1e6 / sw, (unsigned long long)gProf.tosubmits);
     gProf = {};
     gProf.since = now;
 }  // H9_GPU_LOCAL_DONE=0: every work-done goes to the server  // H9_GPU_DEBUG=2: every call, by name
@@ -624,7 +627,22 @@ void OnRemoteDone(WGPUQueueWorkDoneStatus status, WGPUStringView message, void* 
 void QueueSubmit(WGPUQueue queue, size_t count, const WGPUCommandBuffer* commands) {
     Api g(true);
     StateOf(queue).submitted++;
+    if (gProfile && gProf.waited != 0) {
+        gProf.tosubmit += NowNs() - gProf.waited;
+        gProf.tosubmits++;
+        gProf.waited = 0;
+    }
     gClient.queueSubmit(queue, count, commands);
+    if (gRemoteDone) return;
+    // Track this submit's work done in the same frame, with no callback of
+    // the program's own, so a later OnSubmittedWorkDone, such as
+    // ggml's wait after reading a result back, finds it done already
+    // rather than costing another round trip.
+    WGPUQueueWorkDoneCallbackInfo w = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
+    w.mode = WGPUCallbackMode_AllowSpontaneous;
+    w.callback = OnRemoteDone;
+    w.userdata1 = new RemoteDone{queue, StateOf(queue).submitted, WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT};
+    gClient.queueOnSubmittedWorkDone(queue, w);
 }
 
 WGPUFuture QueueOnSubmittedWorkDone(WGPUQueue queue, WGPUQueueWorkDoneCallbackInfo info) {
@@ -690,8 +708,10 @@ WGPUWaitStatus InstanceWaitAny(WGPUInstance inst, size_t count, WGPUFutureWaitIn
     uint64_t t0 = NowNs();
     WGPUWaitStatus st = WaitAnyRemote(inst, count, futures, timeoutNS);
     std::lock_guard<std::recursive_mutex> l(G().mu);
-    gProf.wait += NowNs() - t0;
+    uint64_t now = NowNs();
+    gProf.wait += now - t0;
     gProf.waits++;
+    gProf.waited = now;
     return st;
 }
 

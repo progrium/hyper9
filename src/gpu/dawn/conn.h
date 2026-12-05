@@ -26,6 +26,10 @@
 // The connection's return frames, handed to cfg.out only from inside a
 // conn call on the kproc. Dawn can serialize a callback from another
 // thread (an AllowSpontaneous callback on a worker), so it's locked.
+struct Out;
+// The Out of the conn call this thread is in, if any (Scope sets it).
+inline thread_local const Out* tlsOut = nullptr;
+
 struct Out final : dawn::wire::CommandSerializer {
     // Return frames, handed to cfg.out only from inside a conn call on
     // the kproc. Dawn can serialize a callback from another thread (an
@@ -47,9 +51,25 @@ struct Out final : dawn::wire::CommandSerializer {
         return std::span<volatile std::byte>(cur.data() + off, size);
     }
 
+    // Wakes #G's kproc when frames become ready on another thread, as
+    // the wire server's spontaneous callbacks flush them. Cleared before
+    // the connection goes.
+    void (*wake)(void*) = nullptr;
+    void* wakectx = nullptr;
+
     bool Flush() override {
-        std::lock_guard<std::mutex> l(mu);
-        flushLocked();
+        void (*w)(void*) = nullptr;
+        void* ctx = nullptr;
+        {
+            std::lock_guard<std::mutex> l(mu);
+            flushLocked();
+            if (!ready.empty() && tlsOut != this) {
+                w = wake;
+                ctx = wakectx;
+            }
+            // Under the lock, so a wake can't outlive clearing it.
+            if (w != nullptr) w(ctx);
+        }
         return true;
     }
 
@@ -101,6 +121,8 @@ struct h9gpu_conn {
         uint64_t tick = 0, ticks = 0;  // ns in InstanceProcessEvents
         uint64_t gpu = 0, gpudone = 0;  // ns from submit to its work done, and how many
         uint64_t busy = 0, lastdone = 0;  // ns the queue was busy, and when it last finished
+        uint64_t outstanding = 0;         // submits not yet done
+        uint64_t idle = 0, longidle = 0, longidles = 0;  // ns the queue sat empty before a submit
     } prof;
 
     // The last ctl command's reply (h9gpu_conn_reply), such as an export's

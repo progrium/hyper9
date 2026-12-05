@@ -83,8 +83,15 @@ namespace {
 
 struct Scope {
     h9gpu_conn* prev;
-    explicit Scope(h9gpu_conn* c) : prev(tlsConn) { tlsConn = c; }
-    ~Scope() { tlsConn = prev; }
+    const Out* prevOut;
+    explicit Scope(h9gpu_conn* c) : prev(tlsConn), prevOut(tlsOut) {
+        tlsConn = c;
+        tlsOut = c != nullptr ? &c->out : nullptr;
+    }
+    ~Scope() {
+        tlsConn = prev;
+        tlsOut = prevOut;
+    }
 };
 
 // ---- H9_GPU_PROFILE ---------------------------------------------------
@@ -131,15 +138,17 @@ void profileReport(h9gpu_conn* c) {
     fprintf(stderr,
             "h9 gpu profile: %.1f s: %llu frames (%.0f KB/s); handle %.1f ms/s (submit %.1f, finish %.1f, "
             "bind groups %.1f, writes %.1f), tick %.1f ms/s (%llu ticks); %llu submits, %llu bind groups, "
-            "%llu writes; GPU busy %.1f ms/s, submit to GPU done %.0f us on average\n",
+            "%llu writes; GPU busy %.1f ms/s, submit to GPU done %.0f us on average; GPU idle %.1f ms/s, %.1f ms/s of it in %llu gaps of 1 ms or more\n",
             sw, (unsigned long long)p.frames, double(p.bytes) / 1024 / sw, ms(p.handle) / sw, ms(p.submit) / sw,
             ms(p.finish) / sw, ms(p.bindgroup) / sw, ms(p.write) / sw, ms(p.tick) / sw,
             (unsigned long long)p.ticks, (unsigned long long)p.submits, (unsigned long long)p.bindgroups,
-            (unsigned long long)p.writes, ms(p.busy) / sw, p.gpudone ? double(p.gpu) / 1e3 / double(p.gpudone) : 0.0);
-    uint64_t last = p.lastdone;
+            (unsigned long long)p.writes, ms(p.busy) / sw, p.gpudone ? double(p.gpu) / 1e3 / double(p.gpudone) : 0.0, ms(p.idle) / sw, ms(p.longidle) / sw,
+            (unsigned long long)p.longidles);
+    uint64_t last = p.lastdone, out = p.outstanding;
     p = {};
     p.since = now;
     p.lastdone = last;
+    p.outstanding = out;
 }
 
 // ---- sizes, for the accounting --------------------------------------
@@ -522,9 +531,22 @@ void wQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer* cbs) {
         // this submit and the one before it finishing.
         p.busy += now - std::max(start, std::min(p.lastdone, now));
         p.lastdone = now;
+        if (p.outstanding > 0) p.outstanding--;
     };
     info.userdata1 = tlsConn;
-    info.userdata2 = reinterpret_cast<void*>(uintptr_t(nowNs()));
+    uint64_t now = nowNs();
+    auto& p = tlsConn->prof;
+    // Idle: the queue had finished everything before this submit.
+    if (p.lastdone != 0 && p.outstanding == 0 && now > p.lastdone) {
+        uint64_t gap = now - p.lastdone;
+        p.idle += gap;
+        if (gap >= 1000000) {
+            p.longidle += gap;
+            p.longidles++;
+        }
+    }
+    p.outstanding++;
+    info.userdata2 = reinterpret_cast<void*>(uintptr_t(now));
     g.native.queueOnSubmittedWorkDone(q, info);
 }
 
@@ -709,7 +731,18 @@ h9gpu_conn* h9gpu_conn_new(const h9gpu_conn_config* cfg, char* err, size_t nerr)
     dawn::wire::WireServerDescriptor d;
     d.procs = &g.wrapped;
     d.serializer = &c->out;
+    // Callbacks run when Dawn has the result, on its own thread where the
+    // backend completes work spontaneously (Metal), rather than at #G's
+    // next tick; out wakes the kproc to send their frames. Vulkan
+    // completes work only in ProcessEvents, where spontaneous callbacks
+    // only cost each one a flush of its own.
+#if defined(__APPLE__)
+    d.useSpontaneousCallbacks = true;
+#else
     d.useSpontaneousCallbacks = false;
+#endif
+    c->out.wake = c->cfg.wake;
+    c->out.wakectx = c->cfg.ctx;
     c->server = std::make_unique<dawn::wire::WireServer>(d);
     return c.release();
 }
@@ -834,6 +867,10 @@ const char* h9gpu_conn_lost(h9gpu_conn* c) {
 
 void h9gpu_conn_free(h9gpu_conn* c) {
     if (c == nullptr) return;
+    {
+        std::lock_guard<std::mutex> l(c->out.mu);
+        c->out.wake = nullptr;
+    }
     {
         Scope s(c);
         // Shared textures end their access while their devices live.
