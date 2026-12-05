@@ -82,10 +82,156 @@ index 490cc8af8..67537e792 100644
                  // Load instructions are OK.
              } else if (auto* let = inst->As<core::ir::Let>()) {
 diff --git a/src/tint/lang/spirv/reader/parser/parser.cc b/src/tint/lang/spirv/reader/parser/parser.cc
-index bc9906357..6590d38ae 100644
+index bc9906357..755ed0639 100644
 --- a/src/tint/lang/spirv/reader/parser/parser.cc
 +++ b/src/tint/lang/spirv/reader/parser/parser.cc
-@@ -4864,6 +4864,7 @@ class Parser {
+@@ -3642,6 +3642,11 @@ class Parser {
+         // textures can only be read with textureLoad or textureGather.
+         const core::type::Type* elem = Type(inst.type_id())->DeepestElement();
+         if (!elem->Is<core::type::F32>()) {
++            // h9: Vulkan samples integer textures only with nearest filtering, so the sample
++            // is the texel the coordinates fall in, which textureLoad can read.
++            if (EmitIntegerSample(inst, fn)) {
++                return Success;
++            }
+             return Failure(std::string(spv::OpToString(inst.opcode())) +
+                            " on a texture with sampled type " + elem->FriendlyName() +
+                            " is not supported");
+@@ -3662,6 +3667,133 @@ class Parser {
+         return Success;
+     }
+ 
++    /// h9: emits an integer texture's sample as a fetch of the texel its coordinates fall in,
++    /// clamped to the edge, at the sample's level of detail rounded (0 for implicit ones).
++    /// @returns false if the sample's form isn't handled
++    bool EmitIntegerSample(const spvtools::opt::Instruction& inst, spirv::BuiltinFn fn) {
++        auto* si = Value(inst.GetSingleWordInOperand(0));
++        auto* si_ty = si->Type()->As<spirv::type::SampledImage>();
++        if (!si_ty) {
++            return false;
++        }
++        auto* img_ty = si_ty->Image()->As<spirv::type::Image>();
++        if (!img_ty) {
++            return false;
++        }
++        uint32_t dims = 0;
++        switch (img_ty->GetDim()) {
++            case spirv::type::Dim::kD1:
++                dims = 1;
++                break;
++            case spirv::type::Dim::kD2:
++                dims = 2;
++                break;
++            case spirv::type::Dim::kD3:
++                dims = 3;
++                break;
++            default:
++                return false;
++        }
++        bool arrayed = img_ty->GetArrayed() == spirv::type::Arrayed::kArrayed;
++        bool proj = fn == spirv::BuiltinFn::kImageSampleProjImplicitLod ||
++                    fn == spirv::BuiltinFn::kImageSampleProjExplicitLod;
++        if (proj && arrayed) {
++            return false;
++        }
++
++        uint32_t mask = inst.NumInOperands() > 2 ? inst.GetSingleWordInOperand(2) : 0u;
++        const uint32_t kBias = 0x1, kLod = 0x2, kGrad = 0x4, kConstOffset = 0x8, kMinLod = 0x80;
++        if (mask & ~(kBias | kLod | kGrad | kConstOffset | kMinLod)) {
++            return false;
++        }
++        uint32_t next = 3;
++        core::ir::Value* lod_f = nullptr;
++        core::ir::Value* offset = nullptr;
++        if (mask & kBias) {
++            next++;
++        }
++        if (mask & kLod) {
++            lod_f = Value(inst.GetSingleWordInOperand(next++));
++        }
++        if (mask & kGrad) {
++            next += 2;
++        }
++        if (mask & kConstOffset) {
++            offset = Value(inst.GetSingleWordInOperand(next++));
++        }
++
++        auto E = [&](auto* x) -> core::ir::Value* {
++            core::ir::Value* v;
++            if constexpr (std::is_base_of_v<core::ir::Instruction,
++                                            std::remove_pointer_t<decltype(x)>>) {
++                v = x->Result();
++            } else {
++                v = x;
++            }
++            EmitWithoutSpvResult(v);
++            return v;
++        };
++        auto* f32 = ty_.f32();
++        auto* i32 = ty_.i32();
++        auto comp = [&](core::ir::Value* v, uint32_t i) -> core::ir::Value* {
++            if (v->Type()->IsScalar()) {
++                return v;
++            }
++            return E(b_.Access(v->Type()->DeepestElement(), v, b_.Constant(core::u32(i))));
++        };
++
++        core::ir::Value* lod = b_.Constant(core::i32(0));
++        if (lod_f) {
++            auto* r = E(b_.Add(lod_f, b_.Constant(core::f32(0.5f))));
++            r = E(b_.Call(f32, core::BuiltinFn::kFloor, r));
++            lod = E(b_.Convert(i32, r));
++            lod = E(b_.Call(i32, core::BuiltinFn::kMax, lod, b_.Constant(core::i32(0))));
++        }
++
++        auto* image = E(b_.CallExplicit<spirv::ir::BuiltinCall>(
++            img_ty, spirv::BuiltinFn::kOpImage, Vector<core::ir::TemplateParameter, 1>{img_ty},
++            si));
++        uint32_t n = dims + (arrayed ? 1 : 0);
++        const core::type::Type* size_ty = n == 1 ? static_cast<const core::type::Type*>(i32)
++                                                 : ty_.vec(i32, n);
++        auto* size = E(b_.CallExplicit<spirv::ir::BuiltinCall>(
++            size_ty, spirv::BuiltinFn::kImageQuerySizeLod,
++            Vector<core::ir::TemplateParameter, 1>{i32}, image, lod));
++
++        auto* coord = Value(inst.GetSingleWordInOperand(1));
++        core::ir::Value* q = proj ? comp(coord, coord->Type()->As<core::type::Vector>()->Width() - 1)
++                                  : nullptr;
++        Vector<core::ir::Value*, 4> ic;
++        for (uint32_t i = 0; i < n; i++) {
++            auto* c = comp(coord, i);
++            auto* sz = comp(size, i);
++            core::ir::Value* t;
++            if (arrayed && i == dims) {
++                auto* r = E(b_.Add(c, b_.Constant(core::f32(0.5f))));
++                t = E(b_.Convert(i32, E(b_.Call(f32, core::BuiltinFn::kFloor, r))));
++            } else {
++                if (q) {
++                    c = E(b_.Divide(c, q));
++                }
++                auto* x = E(b_.Multiply(c, E(b_.Convert(f32, sz))));
++                t = E(b_.Convert(i32, E(b_.Call(f32, core::BuiltinFn::kFloor, x))));
++                if (offset) {
++                    t = E(b_.Add(t, comp(offset, i)));
++                }
++            }
++            auto* hi = E(b_.Subtract(sz, b_.Constant(core::i32(1))));
++            t = E(b_.Call(i32, core::BuiltinFn::kClamp, t, b_.Constant(core::i32(0)), hi));
++            ic.Push(t);
++        }
++        core::ir::Value* icoord = n == 1 ? ic[0] : E(b_.Construct(ty_.vec(i32, n), ic));
++
++        Vector<core::ir::Value*, 4> args = {image, icoord, Literal(kLod), lod};
++        Emit(b_.Call<spirv::ir::BuiltinCall>(Type(inst.type_id()), spirv::BuiltinFn::kImageFetch,
++                                             args),
++             inst.result_id());
++        return true;
++    }
++
+     bool HasLod(uint32_t mask) {
+         return (mask & static_cast<uint32_t>(spv::ImageOperandsMask::Lod)) != 0;
+     }
+@@ -4864,6 +4996,7 @@ class Parser {
          std::optional<uint32_t> binding;
          core::Access access_mode = core::Access::kUndefined;
          core::IOAttributes io_attributes;
@@ -93,7 +239,7 @@ index bc9906357..6590d38ae 100644
          auto interpolation = [&]() -> core::Interpolation& {
              // Create the interpolation field with the default values on first call.
              if (!io_attributes.interpolation.has_value()) {
-@@ -4904,6 +4905,11 @@ class Parser {
+@@ -4904,6 +5037,11 @@ class Parser {
                  case spv::Decoration::Location:
                      io_attributes.location = deco->GetSingleWordOperand(2);
                      break;
@@ -105,7 +251,7 @@ index bc9906357..6590d38ae 100644
                  case spv::Decoration::NoPerspective:
                      interpolation().type = core::InterpolationType::kLinear;
                      break;
-@@ -4931,6 +4937,10 @@ class Parser {
+@@ -4931,6 +5069,10 @@ class Parser {
              }
          }
  
