@@ -90,6 +90,19 @@ struct h9gpu_conn {
 
     std::unordered_set<WGPUDevice> devices;
 
+    // H9_GPU_PROFILE: where the kproc's time goes, reported every few
+    // seconds (server.cpp, profileReport).
+    struct Profile {
+        uint64_t since = 0;  // ns, the window's start
+        uint64_t frames = 0, bytes = 0;
+        uint64_t handle = 0;  // ns in HandleCommands, all of it
+        uint64_t submit = 0, finish = 0, bindgroup = 0, write = 0;  // ns, parts of handle
+        uint64_t submits = 0, bindgroups = 0, writes = 0;
+        uint64_t tick = 0, ticks = 0;  // ns in InstanceProcessEvents
+        uint64_t gpu = 0, gpudone = 0;  // ns from submit to its work done, and how many
+        uint64_t busy = 0, lastdone = 0;  // ns the queue was busy, and when it last finished
+    } prof;
+
     // The last ctl command's reply (h9gpu_conn_reply), such as an export's
     // token.
     std::string reply;

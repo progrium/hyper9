@@ -107,8 +107,15 @@ const Maxconv = 128;
 const Inmax = 4 << 20;
 /// The output queue's: the kproc takes no frame while this much is.
 const Outmax = 4 << 20;
-/// How often the kproc ticks the backend while it has work outstanding.
-const Tickms = 2;
+/// How often the kproc ticks the backend while it has work outstanding:
+/// every Tickmin ns at first after a frame, which is when a guest is most
+/// likely waiting on what it sent (a queue's work done, a buffer mapped),
+/// then twice as long each tick nothing changes, up to Tickmax. With a
+/// fixed 2 ms tick, work the GPU finished just after a tick waited the
+/// rest of it to be seen, and a guest that waits on its queue every token
+/// (llama.cpp) waited that long each time.
+const Tickmin: u64 = 50 * std.time.ns_per_us;
+const Tickmax: u64 = 2 * std.time.ns_per_ms;
 /// The default cap on a machine's GPU memory, when its plan names none
 /// and the backend reports no adapter memory.
 pub const default_memory: u64 = 1 << 30;
@@ -524,9 +531,10 @@ fn kprocmain(a: ?*anyopaque) callconv(.c) void {
     } else lose(cv, strz(&err));
     sync.qunlock(&cv.ql);
 
+    var tick: u64 = Tickmin;
     while (!closing(cv)) {
         const sl = if (vol(bool, &cv.ticking))
-            tsleep.tsleep(&cv.kr, &haswork, cv, Tickms)
+            tsleep.tsleepNs(&cv.kr, &haswork, cv, tick)
         else
             sync.sleep(&cv.kr, &haswork, cv);
         sl catch {
@@ -561,6 +569,8 @@ fn kprocmain(a: ?*anyopaque) callconv(.c) void {
         sync.qunlock(&cv.ql);
 
         if (unclaim) letgo(cv);
+        // Back to fast ticks after work, slower while there's none.
+        tick = if (it != null or take != null) Tickmin else @min(tick * 2, Tickmax);
         if (it) |item| runitem(cv, item) else if (take) |n| {
             err[0] = 0;
             if (be.h9gpu_conn_handle(cv.cn.?, frame.ptr, n, &err, err.len) < 0) {
