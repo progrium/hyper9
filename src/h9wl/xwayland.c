@@ -62,7 +62,9 @@ static void start(void) {
 		close(sv[1]);
 		return;
 	}
-	char disp[16];
+	char disp[16], geom[32];
+	// Fullscreen alone keeps a 640x480 root and scales it to the output.
+	snprintf(geom, sizeof geom, "%dx%d", server.mode.w, server.mode.h);
 	snprintf(disp, sizeof disp, ":%d", dispno);
 	pid_t pid = fork();
 	if (pid == 0) {
@@ -84,6 +86,10 @@ static void start(void) {
 		argv[a++] = "Xwayland";
 		argv[a++] = disp;
 		argv[a++] = "-fullscreen";
+		argv[a++] = "-geometry";
+		argv[a++] = geom;
+		// h9wl takes wl_shm buffers, and the guest has no GL driver.
+		argv[a++] = "-shm";
 		argv[a++] = "-noreset";
 		argv[a++] = "-nolisten";
 		argv[a++] = "tcp";

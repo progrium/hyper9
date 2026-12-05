@@ -3021,10 +3021,15 @@ fn h9wlPaths(buf: *[2][std.fs.max_path_bytes]u8) !?[2][]const u8 {
     return .{ d, r };
 }
 
-/// Starts h9wl in a Linux machine on the headless screen with `prog`.
+/// Starts h9wl in a Linux machine on the headless screen with `prog`,
+/// with h9wl's `flags`.
 fn startH9wl(g: *GfxRun, paths: [2][]const u8, prog: []const u8) !bool {
+    return startH9wlWith(g, paths, "", prog);
+}
+
+fn startH9wlWith(g: *GfxRun, paths: [2][]const u8, flags: []const u8, prog: []const u8) !bool {
     var sb: [512]u8 = undefined;
-    const script = try std.fmt.bufPrint(&sb, "export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR; cd /mnt/term/cwd && exec ./h9wl -- {s}", .{prog});
+    const script = try std.fmt.bufPrint(&sb, "export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR; cd /mnt/term/cwd && exec ./h9wl {s} -- {s}", .{ flags, prog });
     g.script_buf = sb;
     g.script_argv = .{ "sh", "-c", g.script_buf[0..script.len] };
     return g.start(.sud, .{ .guest = "/bin/sh", .argv = &g.script_argv, .linux_root = paths[1], .cwd = paths[0], .arch = .amd64, .gpu = true, .timeout_s = 60 });
@@ -3065,6 +3070,20 @@ test "a wl_shm client's window shows in the headless screen through h9wl [waylan
     // h9wl places its first window at 32, 32; wlfill's is 200x150.
     try std.testing.expect(try waitPixel(100, 100, 0x20c040, 5000));
     try std.testing.expect(!try waitPixel(250, 250, 0x20c040, 100));
+}
+
+test "an X11 program's window shows through Xwayland [wayland-compositor]" {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    var g: GfxRun = .{};
+    defer g.deinit();
+    // Xwayland is rootful and fullscreen, so the X11 window is where X
+    // puts it; xterm's background fills it.
+    if (!try startH9wlWith(&g, paths, "--xwayland", "sh -c 'xterm -geometry 40x10+100+100 -bg \"#2040c0\" & sleep 15; kill $!'")) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    try std.testing.expect(try waitPixel(150, 130, 0x2040c0, 30000));
+    // Xwayland's root, around it, is black.
+    try std.testing.expect(try waitPixel(10, 10, 0x000000, 1000));
 }
 
 test "a key and a click injected by the headless hooks reach a Wayland client [wayland-compositor]" {

@@ -66,7 +66,7 @@ static struct {
 	WGPUTexture off;
 	WGPUTextureView offview;
 	WGPUBuffer readback;
-	bool mapping;
+	bool mapping, missed;
 	const char *dump;
 
 	// Scanout.
@@ -497,6 +497,11 @@ static void on_mapped(WGPUMapAsyncStatus st, WGPUStringView msg, void *u1, void 
 	}
 	wgpuBufferRelease(b);
 	frame_done(0);
+	// A frame drawn while this one was being read wasn't written out.
+	if (R.missed) {
+		R.missed = false;
+		schedule_repaint();
+	}
 }
 
 static void on_done(WGPUQueueWorkDoneStatus st, WGPUStringView msg, void *u1, void *u2) { frame_done(0); }
@@ -544,6 +549,7 @@ void render_end(struct box damage) {
 	wgpuRenderPassEncoderRelease(pass);
 
 	bool readback = !R.scanout && R.readback && !R.mapping;
+	if (!R.scanout && R.readback && R.mapping) R.missed = true;
 	if (readback) {
 		WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
 		src.texture = R.off;

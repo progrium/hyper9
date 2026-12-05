@@ -1,6 +1,7 @@
 // h9wl's display, surfaces, shells, and outputs (design/wayland-compositor.md).
 #define _GNU_SOURCE
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -151,6 +152,7 @@ static void upload(struct surface *s, struct wl_resource *buf) {
 		dmg = (struct box){0, 0, w, h};
 	}
 	dmg = box_intersect(dmg, (struct box){0, 0, w, h});
+	if (getenv("H9WL_DEBUG")) fprintf(stderr, "h9wl: upload %dx%d format %u, %d,%d %dx%d\n", w, h, fmt, dmg.x, dmg.y, dmg.w, dmg.h);
 	if (!box_empty(dmg) && s->tex) {
 		wl_shm_buffer_begin_access(shm);
 		const uint8_t *p = wl_shm_buffer_get_data(shm);
@@ -385,12 +387,27 @@ static void bind_subcompositor(struct wl_client *c, void *data, uint32_t version
 static struct xdgsurf *xdg_from(struct wl_resource *r) { return wl_resource_get_user_data(r); }
 
 static void send_configure(struct xdgsurf *x, int w, int h) {
+	if (x->fullscreen) {
+		w = server.mode.w;
+		h = server.mode.h;
+	} else if (x->maximized) {
+		w = server.mode.w;
+		h = server.mode.h - (x->ssd ? TITLE_H : 0);
+	}
 	if (x->role == XDG_TOPLEVEL && x->role_res) {
 		struct wl_array states;
 		wl_array_init(&states);
 		if (server.kbd_focus && server.kbd_focus->xdg == x) {
 			uint32_t *st = wl_array_add(&states, sizeof *st);
 			*st = XDG_TOPLEVEL_STATE_ACTIVATED;
+		}
+		if (x->fullscreen) {
+			uint32_t *st = wl_array_add(&states, sizeof *st);
+			*st = XDG_TOPLEVEL_STATE_FULLSCREEN;
+		}
+		if (x->maximized) {
+			uint32_t *st = wl_array_add(&states, sizeof *st);
+			*st = XDG_TOPLEVEL_STATE_MAXIMIZED;
 		}
 		xdg_toplevel_send_configure(x->role_res, w, h, &states);
 		wl_array_release(&states);
@@ -445,7 +462,9 @@ static void xdg_commit(struct xdgsurf *x) {
 		x->configured = true;
 		if (x->role == XDG_TOPLEVEL) {
 			if (x->deco) zxdg_toplevel_decoration_v1_send_configure(x->deco, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-			send_configure(x, 0, 0);
+			if (x->fullscreen) send_configure(x, server.mode.w, server.mode.h);
+			else if (x->maximized) send_configure(x, server.mode.w, server.mode.h - (x->ssd ? TITLE_H : 0));
+			else send_configure(x, 0, 0);
 		} else if (x->role == XDG_POPUP) {
 			place_popup(x);
 			send_configure(x, 0, 0);
@@ -457,12 +476,17 @@ static void xdg_commit(struct xdgsurf *x) {
 		if (x->role == XDG_TOPLEVEL) {
 			int gw = x->geom_set ? x->geom.w : s->w;
 			int gh = x->geom_set ? x->geom.h : s->h;
-			int top = x->ssd ? TITLE_H : 0;
-			x->x = 32 + server.cascade * 24;
-			x->y = 32 + top + server.cascade * 24;
-			server.cascade = (server.cascade + 1) % 8;
-			if (x->x + gw > server.mode.w) x->x = server.mode.w > gw ? (server.mode.w - gw) / 2 : 0;
-			if (x->y + gh > server.mode.h) x->y = server.mode.h > gh + top ? (server.mode.h - gh + top) / 2 : top;
+			int top = x->ssd && !x->fullscreen ? TITLE_H : 0;
+			if (x->fullscreen || x->maximized) {
+				x->x = 0;
+				x->y = top;
+			} else {
+				x->x = 32 + server.cascade * 24;
+				x->y = 32 + top + server.cascade * 24;
+				server.cascade = (server.cascade + 1) % 8;
+				if (x->x + gw > server.mode.w) x->x = server.mode.w > gw ? (server.mode.w - gw) / 2 : 0;
+				if (x->y + gh > server.mode.h) x->y = server.mode.h > gh + top ? (server.mode.h - gh + top) / 2 : top;
+			}
 			focus_toplevel(x);
 		}
 	} else if (s && !s->mapped && x->mapped) {
@@ -502,17 +526,24 @@ static void toplevel_set_size(struct wl_client *c, struct wl_resource *r, int32_
 static void toplevel_set_maximized(struct wl_client *c, struct wl_resource *r) {
 	struct xdgsurf *x = xdg_from(r);
 	int top = x->ssd ? TITLE_H : 0;
+	x->maximized = true;
 	x->x = 0;
 	x->y = top;
-	send_configure(x, server.mode.w, server.mode.h - top);
+	// Before the first commit, its configure answers that.
+	if (x->configured) send_configure(x, server.mode.w, server.mode.h - top);
 }
 
-static void toplevel_unset(struct wl_client *c, struct wl_resource *r) { send_configure(xdg_from(r), 0, 0); }
+static void toplevel_unset(struct wl_client *c, struct wl_resource *r) {
+	struct xdgsurf *x = xdg_from(r);
+	x->maximized = x->fullscreen = false;
+	if (x->configured) send_configure(x, 0, 0);
+}
 
 static void toplevel_set_fullscreen(struct wl_client *c, struct wl_resource *r, struct wl_resource *out) {
 	struct xdgsurf *x = xdg_from(r);
+	x->fullscreen = true;
 	x->x = x->y = 0;
-	send_configure(x, server.mode.w, server.mode.h);
+	if (x->configured) send_configure(x, server.mode.w, server.mode.h);
 }
 
 static void toplevel_set_minimized(struct wl_client *c, struct wl_resource *r) {}
@@ -922,7 +953,7 @@ static void repaint(void) {
 		if (!x->mapped || !s) continue;
 		int gx = x->geom_set ? x->geom.x : 0, gy = x->geom_set ? x->geom.y : 0;
 		int gw = x->geom_set ? x->geom.w : s->w, gh = x->geom_set ? x->geom.h : s->h;
-		if (x->ssd) {
+		if (x->ssd && !x->fullscreen) {
 			fill((struct box){x->x - BORDER, x->y - TITLE_H, gw + 2 * BORDER, gh + TITLE_H + BORDER}, border_col);
 			fill((struct box){x->x, x->y - TITLE_H + BORDER, gw, TITLE_H - BORDER}, server.kbd_focus == s ? bar_focus : bar_other);
 		}
@@ -1102,6 +1133,14 @@ int main(int argc, char **argv) {
 		}
 	}
 	signal(SIGPIPE, SIG_IGN);
+	// The event loop takes these through signalfd, so every thread must
+	// block them, and libwebgpu_h9 starts a thread in render_init.
+	sigset_t sigs;
+	sigemptyset(&sigs);
+	sigaddset(&sigs, SIGCHLD);
+	sigaddset(&sigs, SIGTERM);
+	sigaddset(&sigs, SIGINT);
+	pthread_sigmask(SIG_BLOCK, &sigs, NULL);
 
 	wl_list_init(&server.surfaces);
 	wl_list_init(&server.toplevels);

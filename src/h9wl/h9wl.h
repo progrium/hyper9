@@ -81,6 +81,7 @@ struct xdgsurf {
 	int x, y;  // where the window geometry's origin is, in output coords
 	char *title, *app_id;
 	bool ssd;  // server-side decoration
+	bool fullscreen, maximized;
 	struct xdgsurf *parent;  // popups: the parent's xdg surface
 	struct box anchor;  // popup positioner
 	int pw, ph, ox, oy;
