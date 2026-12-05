@@ -113,6 +113,74 @@ main simdjson-3.12.0-r0.apk e051fefd290e6b3658e5510a09785df6db2a2b2291f69f6ddfce
 main simdutf-7.2.1-r0.apk a29bb33167c1e2d478dab9e83172a8a455db41d62dcdfe34f680c4f18572bea0
 community npm-11.6.4-r0.apk d99a0e253f190f513fb80c1dfb7032dbb0a423f37c43b1e7fc333f2b29ddab1c
 "
+# h9wl's Linux root (design/wayland-compositor.md): Wayland's and
+# xkbcommon's libraries and headers, Xwayland, and xterm with a font, over
+# the amd64 Alpine root. Resolved against v3.22's indexes, leaving out what
+# the base root has.
+GUI_AMD64_PKGS="
+main wayland-libs-server-1.23.1-r3.apk 4e799eaec00a74f5a268e36b8985353fbb6be17442d5fecf825b2e7fb0ac2e4a
+main libffi-3.8.2-r0.apk 182529c1b7bac25527fcc1ac2f74209ededa60c37b508328426a9f746faebcfe
+main wayland-libs-client-1.23.1-r3.apk 1772469c9f58e9ae06c03905a42844fb87cc060c16555c6182c4015fd19c46fa
+main libxkbcommon-1.8.1-r2.apk 8b7424f706e47e9e1123acb625323816191499334fcfc2ecae2d1a03805866b7
+main xkeyboard-config-2.43-r0.apk ada308f15e725bca0fe8c75f64cf088c0be4df844d8d07ebad416ddfcaddaf40
+main libxml2-2.13.9-r2.apk 860fee4cdcb0e6c0ce44fcb12e1bf7f9ff0159bc23a48be96223d7c4495204f6
+main xz-libs-5.8.4-r0.apk 37e169b7b400304fa7027cab79f9c1c7a280e83acf6c95463384b8abb7ebb254
+community xwayland-24.1.9-r0.apk fe26872fb4721d5fb103b325285d461436d7c59acc2aa99e4c66172f8ca235fd
+community xorg-server-common-21.1.19-r0.apk 83625fc6833f33f7622613f11a0d391d112c22dcebbc56445e822b95db9dc5f6
+main xkbcomp-1.5.0-r0.apk 8558dc0e7f09516fce73c575da3c3c2bdec4019fe8537f7a91d642aebdb2444f
+main libx11-1.8.11-r0.apk 97663f719b7e182d628eb08af97d885b83c7b2cdda073f2afe1eb999641f8398
+main libxcb-1.17.0-r0.apk b46b8cbf0098fc320ebb6d29ed3df47516b5b45c06a5aeee363078c5b7781447
+main libxau-1.0.12-r0.apk cc1cb2d10587aa1ab850ac881f3223574555bf7acf7bce5e3c46d2c95534e95c
+main libxdmcp-1.1.5-r1.apk 2d26da8177d27a870067eba372ef0c01b0229e10a084b5d58449f094068255e7
+main libbsd-0.12.2-r0.apk 22f0a114fb8cbe8d828f48b9fe44f0119d7131fcfa5370c9841b017f2f678137
+main libmd-1.1.0-r0.apk 47294e0d7bf7763ae4e22f49b1bd6ee8fc3cd0af1b86e1cc8a5a352abd4e8d08
+main libxkbfile-1.1.3-r0.apk 910e378a2d57e4b7bbe8cb9837e344871726d2df401f96d84d301d415c35fdf7
+main mesa-gl-25.1.9-r0.apk b7167582a31a98926923d2d139cde5fd4732dd04842c67ac3124786990198b64
+main mesa-25.1.9-r0.apk aa23ac67f7ba4d0d0330246e9313992c057fe33905072b32f4eb6bf9326cb7a3
+main llvm20-libs-20.1.8-r0.apk d0926e20a9e2e65f03f673c1d9d2e69f807e5858920146a0eaedaa68b30fe443
+main libgcc-14.2.0-r6.apk 04f3467bc967e705221a843fe4d3de5850db826e571686e0c0ed453d38cb5c59
+main libstdc++-14.2.0-r6.apk 939f7c99898f3e8154207a17f4acbe8bc40437e1bb1b43f5525620ca9e452a2e
+main zstd-libs-1.6.0-r1.apk 104620bbdad7095d3849b79c6b3acdff656c4699b83a6fba79adbe26e1cc65b6
+main spirv-tools-1.4.313.0-r0.apk aee0231895638719480f05cc328b45d132afb09030f8957d5ba3a930cc06b9c2
+main libdrm-2.4.124-r0.apk ca2beab3bf4cc373f2e1e3e24d9897326b6859cdc7dfa747c9278076c1be38da
+main libpciaccess-0.18.1-r0.apk cc1f2697e70ee0eedc57f7de863a21b605445ef82412975d84c6a404a2f5b59c
+main hwdata-pci-0.395-r0.apk 601438d3bf344a8ba1b44f9b9ee71db83e8bed182692a04b1d5a4e1aa0a16df7
+main libelf-0.193-r0.apk b8df03bd86f172aa1741790592056e6d6588247ddf6473920fa32cd7cc681f6a
+main libexpat-2.11.0-r0.apk 58198ddd87e8689edb21ebae5ac4d11034b2ad0bf032befea9740be13c61d872
+main libxshmfence-1.3.3-r0.apk e918449bbfbc52585f29341d1dafeb217507e48ee02a0ec9080da954d5b8cd0e
+main libxext-1.3.6-r2.apk a810d2fe785927bdee31c2b2610920925ebb9a6480f0f5e397b959695296a819
+main libxxf86vm-1.1.7-r0.apk 1c2667811094b57a2e2e81d068f207071695559163d2e955027c72a26db53385
+community libxfont2-2.0.7-r0.apk 1cb9580200ac775f07b3dc31567cc448a3cce4ebfb136896234d0aa55e86a8f7
+main libfontenc-1.1.10-r0.apk 233dee64409f1c41fd5178d7abf9859056127a9b477c54ebc4d928f3603c9be7
+main freetype-2.13.3-r0.apk 82cf77ed8ad409f41e2234e66dfcf6fb520906dec4a46ab2ad952b1a4001fa03
+main brotli-libs-1.1.1-r0.apk 9e52618457762f65bf273f42d71db8084633a1e9d938ff2611015ba20d44a8cf
+main libbz2-1.0.8-r6.apk 0c98810f9332bf1bb1b0acc64eaac4b101036689bffba9ea621416b4b3c190cd
+main libpng-1.6.59-r0.apk b1edbc6f993b91dce6097dec1aab3b37f081ec70454de69dd573cf53e784f096
+main libepoxy-1.5.10-r1.apk 8fca3a5186fce76a4e037a4ec97f03fc7d93cd8f342d045e50d2d5730f97e3e2
+main mesa-gbm-25.1.9-r0.apk 73b3d187298e6f11e76bb0d63420604a9647d8620ff8306257b02545b68ae85f
+main pixman-0.46.4-r0.apk f6f096fe91b7cb1fdf05a662173a1eaa4cd556e41b7d09fc0ebde29a8f876407
+main libtirpc-nokrb-1.3.5-r0.apk f9bed85076608e765fdbaddf793626194f71e1c95bd8ba491df4ade02aead68e
+main libtirpc-conf-1.3.5-r0.apk 143b8b7cf7473ab1e22b768378eb6a9c84d63cec5c182a49d34ea54a1f00d985
+community libxcvt-0.1.3-r0.apk 16fb87c3f810f8b4b8031218f5032c683d997d143c907d73cc3231cacc72159f
+community xterm-399-r0.apk c25fcfd0385e0552f74a0e61add472039e9992b4d32e1b922a31aa2e7b3b5338
+main ncurses-terminfo-base-6.5_p20250503-r0.apk 0815a5f0403974bb9c34d456e71dc9c0222cb5455d393bc63c44b573da3d7fe0
+main libice-1.1.2-r0.apk 879841530ebf62774229e10207aaff5bec9827af5395de9a0e3dbf95b70850a6
+main libxaw-1.0.16-r1.apk 2d0a062982b0c71ce03508d5135b5053f34dac1b28bded4687929a6b81bd94dd
+main libxmu-1.2.1-r0.apk 40573b2ad3deaabcfa1957958406d3ba445277932545a0da7c35797a1f38458f
+main libxt-1.3.1-r0.apk 3d5ed8776f91e3cd964e71796452f209e73407caeecd74c43b232ffb76349de2
+main libsm-1.2.5-r0.apk 50da150719c6f641ab47ed2bc0cf907574cd80acd076ca22934a5f66ce8feeb1
+main libuuid-2.41.6-r1.apk eb8fa9e042b51443a6ac8c9fa4d1dca5a1a458c5f3980bffa5167f005f47a504
+main libxpm-3.5.19-r0.apk 8307797f83c34319238a039068dcc8d185a4a730d351a0bb304abc113fa000d8
+main libxft-2.3.8-r3.apk e3c5353845bcaf1890f2d9153a0d58565e71216ad7aa4c17a76ca7b3375275cf
+main libxrender-0.9.12-r0.apk f3f8b79c792c27301ec0059ae13e9043c6d829e81bc1466c68c10c39a6a61490
+main fontconfig-2.15.0-r3.apk 4965295a16e09af6e3a8d6898da50883fc604fabddde8157e6c3e5f8e789f3fb
+main libncursesw-6.5_p20250503-r0.apk aeafdfca68147b014705b4e2564639ade6345198debb522f2c6c51d32e417651
+main font-dejavu-2.37-r6.apk e28077cd39ee9b24c270b88e07604b68cfdf85910a2d1b439c2123f9a63ff48c
+main encodings-1.0.7-r1.apk 1a408c852aad9058d0f51be7fca11dafe09f2579a5ecf1c92a8ab42ac80021ee
+main mkfontscale-1.2.3-r1.apk 04ed90a420ea1ce77fc2ea0c7f883c8b33128c4dbcac3a0aece0e69b018ff1f5
+main wayland-dev-1.23.1-r3.apk f1c36a2b5293f9cfac82e43b7f8379b26bec3261b97b34796e35be82832d45a0
+main libxkbcommon-dev-1.8.1-r2.apk 568648d7f0a85203a1e963e3351d9d044e4b2a1ed38d2e4d1e48fc2a69a26782
+"
 
 # diod, the 9P2000.L server the [dotl] cases run against (design/epoch-0/dotl.md),
 # from Ubuntu 24.04's packages with the libraries it links, so no build
