@@ -1152,6 +1152,16 @@ fn addH9Module(b: *std.Build, p: ModuleParts, gfx: Gfx, exported: bool) H9Module
     }
     // Everything that imports the h9 module links kern.
     mod.linkLibrary(kern);
+    // A static kern doesn't carry Dawn's archives, so the module that
+    // links it does (-Dgpu=dawn, src/gpu/dawn/build.zig).
+    if (p.gpu == .dawn and !web) switch (gpu_dawn.find(b, target.result)) {
+        .ok => |d| {
+            mod.link_libcpp = true;
+            mod.addObjectFile(b.path(b.pathJoin(&.{ d.lib, "libdawn_wire.a" })));
+            mod.addObjectFile(b.path(b.pathJoin(&.{ d.lib, "libwebgpu_dawn.a" })));
+        },
+        .missing => {},
+    };
 
     mod.addAnonymousImport("guest_tree", .{ .root_source_file = p.guest_tree });
     mod.addAnonymousImport("builtin_root", .{ .root_source_file = p.builtin_root });
