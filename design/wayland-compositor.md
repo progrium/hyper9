@@ -1,0 +1,87 @@
+---
+slug: wayland-compositor
+title: Linux windows through a guest Wayland compositor on the GPU device
+status: draft
+created: 2026-12-05
+authors: [progrium]
+depends: [gpu-screen, gpu-sharing]
+areas: [linux, gfx, build, tests]
+branch: []
+---
+
+# Proposal: Linux windows through a guest Wayland compositor on the GPU device
+
+[Sign here once you've reviewed the whole doc and take responsibility for it, by hand, with `zig build design -- sign wayland-compositor`, or with a `/sign wayland-compositor` comment on the PR, as described under Signature in README.md. Agents never sign.]
+
+## Abstract
+
+Graphical Linux programs get windows from `h9wl`, a small Wayland compositor that runs in the guest, with Xwayland for X11 programs. It renders with WebGPU over `#G` and shows its output in the `--gfx` window through scanout ([gpu-screen](gpu-screen.md)), so it composites on the host's GPU and its frames never pass through guest memory. Programs that draw on the CPU hand it `wl_shm` buffers, whose damaged rows it uploads; programs that render with WebGPU hand it shared textures ([gpu-sharing](gpu-sharing.md)) through a small protocol, `h9_gpu_buffer_v1`, with no copy. Input comes from `/dev/mouse` and `/dev/kbd`, and the clipboard is `/dev/snarf`.
+
+## Background
+
+- **Linux programs have no display.** A Linux root in h9 has no X or Wayland server, and h9 has no DRM, framebuffer, or input devices in the Linux view. [wine-draw](wine-draw.md) gives Wine a display driver over devdraw, but other toolkits (GTK, Qt, SDL, and so on) need X11 or Wayland.
+- **What gpu-screen gives a compositor.** A `#G` connection can claim the window, render into a ring of textures, and present them with damage, and it reads input from the window's Plan 9 files.
+- **How Linux programs draw.** Most Wayland clients draw on the CPU into `wl_shm` buffers, shared memory between two processes, which h9 supports with `MAP_SHARED` and memfds. GPU clients use EGL or Vulkan, which without a GPU driver in the root fall back to Mesa's llvmpipe and lavapipe, which present through `wl_shm` too.
+
+## Proposal
+
+### h9wl
+
+A compositor written in C on `libwayland-server`, with its renderer on `webgpu.h` through [gpu-device](gpu-device.md)'s `libwebgpu_h9.so`. It's built by `zig build h9wl` and shipped in the same kind of archive as the GPU client, a layer for Linux roots. At startup it opens a `#G` connection, claims scanout, makes its ring, and listens on `$XDG_RUNTIME_DIR/wayland-0`. It starts Xwayland on demand, when an X11 client connects to `:0`.
+
+It offers `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat`, `wl_output`, `wl_data_device_manager`, `xdg_wm_base`, `xdg-decoration` (server-side decorations), `wp_viewporter`, `wp_presentation`, and `h9_gpu_buffer_v1`. Each frame it composites the surfaces that changed into the next ring texture, with a render pass, and presents it with the damage. `wl_output`'s mode and scale follow scanout's `size` events, and `wl_surface.frame` callbacks and `wp_presentation` feedback follow its `frame` events.
+
+Windows float, with a title bar each, and the pointer focuses the window it clicks, as rio does. A Linux program run under rio sees h9wl only when h9wl holds the window, so in practice a machine runs h9wl or rio, not both.
+
+### `wl_shm` clients
+
+h9wl keeps a texture per surface. On commit, it uploads the damaged rows of the client's buffer with `queue.writeTexture`, which Dawn Wire carries in the command stream: one copy through a `#G` write, proportional to damage, and the buffer is released at once. A blinking cursor costs a few kilobytes; a full 1080p frame from a software-rendered video, about 8 MB, is the worst case.
+
+### WebGPU clients: `h9_gpu_buffer_v1`
+
+A guest program rendering with WebGPU exports its texture with [gpu-sharing](gpu-sharing.md) and makes a `wl_buffer` from the token with `h9_gpu_buffer_v1.create_buffer(token, width, height, format)`. Before committing a buffer it writes `end` for it; h9wl imports the token once, writes `begin` before compositing it, and `end` before sending `wl_buffer.release`, after which the client writes `begin` and draws again. The protocol's XML ships with the client library, for toolkits and programs to use.
+
+### Input and the clipboard
+
+h9wl reads `/9/dev/mouse` and `/9/dev/kbd` and delivers them through `wl_seat`: absolute pointer motion, buttons, scroll from buttons 4 and 5, and keys through xkbcommon with a US keymap, each of `kbd`'s runes mapped to the key that types it on that layout, as [wine-draw](wine-draw.md)'s driver does. `/9/dev/snarf` is the clipboard, offered as `text/plain;charset=utf-8` and read on selection changes. The cursor is the host's, through `/9/dev/cursor`, for the shapes Plan 9's cursor format can hold.
+
+### Vulkan and OpenGL programs
+
+They run on Mesa's llvmpipe and lavapipe, which present through `wl_shm`. A Vulkan or GL driver over `#G` would let them render on the host's GPU, but WebGPU isn't a superset of either, and no such driver exists in usable form; it would be its own proposal.
+
+## Rationale
+
+- **A compositor in the guest rather than in h9.** Wayland is a Linux protocol between Linux processes, over a Unix socket and shared memory that h9 already serves. Keeping it in the guest keeps h9's boundary at `#G`, and the compositor can be replaced by another one that speaks the same files.
+- **A small compositor rather than wlroots or Weston.** Both render through EGL or Vulkan on a DRM device. h9wl renders through `webgpu.h`, which neither has a backend for, and needs only the protocols above.
+- **Wine.** It can keep `winedraw.drv` on devdraw ([wine-draw](wine-draw.md)), or run as a Wayland client through `winewayland.drv`; that's for wine-draw to decide, and both can exist.
+
+## Compatibility
+
+Nothing in h9 changes: h9wl is a guest program on [gpu-screen](gpu-screen.md) and [gpu-sharing](gpu-sharing.md). The build gains `zig build h9wl` and its archive.
+
+## Security
+
+None beyond its dependencies: h9wl is an ordinary guest program, and reaches only what `--gfx` and `--gpu` already grant the machine.
+
+## Done criteria
+
+- [ ] Integration: "a wl_shm client's window shows in the headless screen through h9wl".
+- [ ] Integration: "an X11 program's window shows through Xwayland".
+- [ ] Integration: "a WebGPU client's frames reach h9wl through h9_gpu_buffer_v1, with no upload".
+- [ ] Integration: "a key and a click injected by the headless hooks reach a Wayland client".
+- [ ] Integration: "the clipboard passes between a Wayland client and /dev/snarf".
+- [ ] By hand: a GTK 4 program and an SDL game on llvmpipe in the window on macOS, Windows, and Linux.
+
+## Implementation
+
+1. h9wl's core: the globals, `wl_shm` uploads, scanout, and the frame loop.
+2. Input, the cursor, and the clipboard.
+3. Xwayland.
+4. `h9_gpu_buffer_v1`.
+5. `zig build h9wl`, its archive, and the cases.
+
+## Open issues
+
+- **The language.** C on libwayland-server is the default; Zig, as the rest of h9 is, needs bindings for libwayland-server and the protocols.
+- **Window management.** Floating windows with server-side decorations is the minimum. Whether h9wl should follow rio's look and mouse chords, or a desktop's.
+- **Running h9wl automatically**, from a plan line or a flag, when a Linux program asks for a display.
