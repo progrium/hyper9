@@ -334,6 +334,11 @@ h9_get_features(const struct h9_physical_device *pdev, struct vk_features *f)
        * the draw's indices (h9_rewrite_indices). */
       .provokingVertexLast = true,
       .transformFeedbackPreservesProvokingVertex = false,
+
+      /* VK_EXT_transform_feedback: vertex shaders captured as compute
+       * shaders (h9_xfb.c), one stream. */
+      .transformFeedback = true,
+      .geometryStreams = false,
    };
 }
 
@@ -361,6 +366,16 @@ h9_get_properties(const struct h9_physical_device *pdev, struct vk_properties *p
       .maxPushConstantsSize = H9_MAX_PUSH,
       .provokingVertexModePerPipeline = true,
       .transformFeedbackPreservesTriangleFanProvokingVertex = false,
+      .maxTransformFeedbackStreams = 1,
+      .maxTransformFeedbackBuffers = 4,
+      .maxTransformFeedbackBufferSize = MIN2(l->maxStorageBufferBindingSize, UINT32_MAX),
+      .maxTransformFeedbackStreamDataSize = 512,
+      .maxTransformFeedbackBufferDataSize = 512,
+      .maxTransformFeedbackBufferDataStride = 512,
+      .transformFeedbackQueries = false,
+      .transformFeedbackStreamsLinesTriangles = false,
+      .transformFeedbackRasterizationStreamSelect = false,
+      .transformFeedbackDraw = false,
       .maxMemoryAllocationCount = 4096,
       .maxSamplerAllocationCount = 4000,
       .bufferImageGranularity = 1,
@@ -587,6 +602,7 @@ h9_physical_device_try_create(struct h9_instance *instance)
       .EXT_private_data = true,
       .EXT_host_query_reset = true,
       .EXT_provoking_vertex = true,
+      .EXT_transform_feedback = true,
    };
 
    h9_get_features(pdev, &pdev->vk.supported_features);
@@ -827,6 +843,8 @@ h9_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       wgpuComputePipelineRelease(dev->rewrite_pipeline);
       wgpuBindGroupLayoutRelease(dev->rewrite_bgl);
    }
+   if (dev->xfb_advance)
+      wgpuComputePipelineRelease(dev->xfb_advance);
    wgpuBufferRelease(dev->dummy_buffer);
    wgpuQueueRelease(dev->q);
    wgpuDeviceDestroy(dev->dev);

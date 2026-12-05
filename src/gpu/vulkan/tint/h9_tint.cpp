@@ -23,6 +23,8 @@
 
 using namespace tint;
 
+std::vector<uint32_t> h9_xfb_strip(const uint32_t* words, size_t word_count);  // h9_xfb.cpp
+
 namespace {
 
 char* Dup(const std::string& s) {
@@ -198,7 +200,8 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(cons
         BindingPoint smp{samplers[2 * i], samplers[2 * i + 1] + H9_TINT_SAMPLER_OFFSET};
         ropts.sampler_mappings[tex] = smp;
     }
-    std::vector<uint32_t> spv(words, words + word_count);
+    // Transform feedback is h9_xfb.cpp's: the graphics shader drops it.
+    std::vector<uint32_t> spv = h9_xfb_strip(words, word_count);
     auto ir = spirv::reader::ReadIR(spv, ropts);
     if (ir != Success) {
         out->error = Dup("spirv: " + ir.Failure().reason);

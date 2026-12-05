@@ -3,6 +3,7 @@
  * encoded into WebGPU at vkQueueSubmit.
  */
 #include "h9_private.h"
+#include "h9_xfb_exec.h"
 
 #include <float.h>
 #include <math.h>
@@ -84,6 +85,7 @@ h9_add_enqueue_cmd_entrypoints(struct vk_device_dispatch_table *disp)
    E(CmdEndQuery) E(CmdWriteTimestamp) E(CmdWriteTimestamp2) E(CmdCopyQueryPoolResults)
    E(CmdExecuteCommands) E(CmdSetEvent) E(CmdResetEvent) E(CmdWaitEvents) E(CmdSetEvent2)
    E(CmdResetEvent2) E(CmdWaitEvents2)
+   E(CmdBindTransformFeedbackBuffersEXT) E(CmdBeginTransformFeedbackEXT) E(CmdEndTransformFeedbackEXT)
 #undef E
 }
 
@@ -227,6 +229,8 @@ struct h9_exec {
    uint32_t active_q;
    struct util_dynarray ended;    /* struct h9_query_ref */
    bool warned_neg_viewport;
+
+   struct h9_xfb_state xfb;  /* transform feedback (h9_xfb.c) */
 };
 
 /* WebGPU refuses NaN and infinite clear colors: NaN clears to 0, and
@@ -1563,6 +1567,52 @@ h9_clear_rects(struct h9_exec *x, const struct vk_cmd_clear_attachments *ca)
 
 static void h9_execute(struct h9_exec *x, struct vk_command_buffer *cmd);
 
+/* Transform feedback runs outside the render pass: end it, do the work,
+ * and restart it, loading what it drew. */
+static bool
+h9_xfb_leave_pass(struct h9_exec *x)
+{
+   bool in_pass = x->rp != NULL;
+   h9_end_passes(x);
+   return in_pass;
+}
+
+static void
+h9_xfb_reenter_pass(struct h9_exec *x, bool in_pass)
+{
+   if (in_pass && x->rendering)
+      h9_begin_pass(x, x->rendering, 0, NULL, 0);
+}
+
+/* A direct draw while a capture is active: capture its vertices first. */
+static void
+h9_xfb_draw(struct h9_exec *x, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
+            int32_t vertex_offset, uint32_t first_instance)
+{
+   if (!x->xfb.active || !x->pipeline[0])
+      return;
+   bool in_pass = h9_xfb_leave_pass(x);
+   struct h9_xfb_draw d = {
+      .pipeline = x->pipeline[0], .sets = x->sets[0], .dyn = x->dyn_offsets[0],
+      .vbuf = x->vbuf, .vbuf_offset = x->vbuf_offset,
+      .ibuf = x->ibuf, .ibuf_offset = x->ibuf_offset, .itype = x->itype,
+      .push = x->push, .indexed = indexed, .count = count, .instances = instances,
+      .first = first, .vertex_offset = vertex_offset, .first_instance = first_instance,
+   };
+   uint32_t written = h9_xfb_capture(x->dev, &x->xfb, x->enc, &d);
+   for (uint32_t b = 0; b < H9_XFB_BUFFERS; b++)
+      if (written & (1u << b))
+         h9_written(x, x->xfb.buf[b]);
+   h9_xfb_reenter_pass(x, in_pass);
+}
+
+static void
+h9_xfb_counters_written(struct h9_exec *x, uint32_t count, const VkBuffer *counters)
+{
+   for (uint32_t i = 0; counters && i < count; i++)
+      h9_written(x, h9_buffer_from_handle(counters[i]));
+}
+
 static void
 h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
 {
@@ -1698,7 +1748,31 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
       }
       break;
    }
+   case VK_CMD_BIND_TRANSFORM_FEEDBACK_BUFFERS_EXT: {
+      struct vk_cmd_bind_transform_feedback_buffers_ext *b = &c->u.bind_transform_feedback_buffers_ext;
+      h9_xfb_bind(&x->xfb, b->first_binding, b->binding_count, b->buffers, b->offsets, b->sizes);
+      break;
+   }
+   case VK_CMD_BEGIN_TRANSFORM_FEEDBACK_EXT: {
+      struct vk_cmd_begin_transform_feedback_ext *b = &c->u.begin_transform_feedback_ext;
+      bool in_pass = b->counter_buffer_count && h9_xfb_leave_pass(x);
+      h9_xfb_begin(x->dev, &x->xfb, x->enc, b->first_counter_buffer, b->counter_buffer_count,
+                   b->counter_buffers, b->counter_buffer_offsets);
+      h9_xfb_reenter_pass(x, in_pass);
+      break;
+   }
+   case VK_CMD_END_TRANSFORM_FEEDBACK_EXT: {
+      struct vk_cmd_end_transform_feedback_ext *e = &c->u.end_transform_feedback_ext;
+      bool in_pass = e->counter_buffer_count && h9_xfb_leave_pass(x);
+      h9_xfb_end(x->dev, &x->xfb, x->enc, e->first_counter_buffer, e->counter_buffer_count,
+                 e->counter_buffers, e->counter_buffer_offsets);
+      h9_xfb_counters_written(x, e->counter_buffer_count, e->counter_buffers);
+      h9_xfb_reenter_pass(x, in_pass);
+      break;
+   }
    case VK_CMD_DRAW:
+      h9_xfb_draw(x, false, c->u.draw.vertex_count, c->u.draw.instance_count,
+                  c->u.draw.first_vertex, 0, c->u.draw.first_instance);
       if (x->pipeline[0] && x->pipeline[0]->rewrite && x->rp)
          h9_rewrite_draw(x, false, c->u.draw.vertex_count, c->u.draw.instance_count,
                          c->u.draw.first_vertex, 0, c->u.draw.first_instance);
@@ -1707,6 +1781,9 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
                                    c->u.draw.first_vertex, c->u.draw.first_instance);
       break;
    case VK_CMD_DRAW_INDEXED:
+      h9_xfb_draw(x, true, c->u.draw_indexed.index_count, c->u.draw_indexed.instance_count,
+                  c->u.draw_indexed.first_index, c->u.draw_indexed.vertex_offset,
+                  c->u.draw_indexed.first_instance);
       if (x->pipeline[0] && x->pipeline[0]->rewrite && x->rp)
          h9_rewrite_draw(x, true, c->u.draw_indexed.index_count, c->u.draw_indexed.instance_count,
                          c->u.draw_indexed.first_index, c->u.draw_indexed.vertex_offset,
@@ -2075,6 +2152,7 @@ h9_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
       h9_readback(dev, &x.written);
       util_dynarray_fini(&x.written);
+      h9_xfb_state_finish(&x.xfb);
       h9_readback_images(dev);
       h9_readback_queries(&x);
       util_dynarray_fini(&x.ended);

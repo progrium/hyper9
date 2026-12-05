@@ -2,6 +2,7 @@
  * Descriptors, shaders, and pipelines.
  */
 #include "h9_private.h"
+#include "h9_xfb_exec.h"
 
 #include "util/hash_table.h"
 #include "vk_descriptor_update_template.h"
@@ -678,6 +679,7 @@ h9_pipeline_free(struct h9_device *dev, struct h9_pipeline *p, const VkAllocatio
       wgpuPipelineLayoutRelease(p->wlayout);
    if (p->compute)
       wgpuComputePipelineRelease(p->compute);
+   h9_xfb_pipeline_free(p);
    for (uint32_t i = 0; i < p->variant_count; i++)
       if (p->variants[i].pipeline)
          wgpuRenderPipelineRelease(p->variants[i].pipeline);
@@ -1079,6 +1081,10 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
       if (rs->polygonMode != VK_POLYGON_MODE_FILL)
          fprintf(stderr, "h9vk: polygon mode %d drawn as fill\n", rs->polygonMode);
    }
+   /* Rasterization discarded draws nothing; transform feedback still
+    * captures (h9_xfb.c). WebGPU has no pipeline without attachments. */
+   if (discard)
+      p->cull_all = true;
 
    /* Attachments */
    const VkPipelineRenderingCreateInfo *ri = vk_get_pipeline_rendering_create_info(ci);
@@ -1201,7 +1207,7 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
    /* Build the common variant now, so errors surface at creation. */
    uint32_t masks[4] = { p->ds.stencilReadMask, p->ds.stencilWriteMask, 0, 0 };
    float bias[3] = { p->ds.depthBias, p->ds.depthBiasSlopeScale, p->ds.depthBiasClamp };
-   if (!p->dynamic)
+   if (!p->dynamic && !p->cull_all)
       h9_pipeline_variant(dev, p, 0, masks, bias);
 
    *out = h9_pipeline_to_handle(p);

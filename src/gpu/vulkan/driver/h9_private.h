@@ -126,6 +126,7 @@ struct h9_device {
    WGPUComputePipeline repack_pipeline;
    WGPUBindGroupLayout repack_bgl;
    WGPUBindGroupLayout rewrite_bgl;
+   WGPUComputePipeline xfb_advance;  /* h9_xfb.c's */
    bool lost;
 };
 VK_DEFINE_HANDLE_CASTS(h9_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -325,6 +326,9 @@ struct h9_pipeline {
    bool static_stencil_ref;
    uint32_t variant_count;
    struct h9_variant variants[8];
+   /* The vertex shader as a transform feedback capture (h9_xfb.c),
+    * made at the first draw that captures. */
+   struct h9_xfb_pipeline *xfb;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_pipeline, base, VkPipeline, VK_OBJECT_TYPE_PIPELINE)
 

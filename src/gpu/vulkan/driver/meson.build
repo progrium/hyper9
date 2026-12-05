@@ -25,6 +25,7 @@ endif
 libvulkan_h9 = shared_library(
   'vulkan_h9',
   ['h9_device.c', 'h9_formats.c', 'h9_pipeline.c', 'h9_cmd.c',
+   'h9_xfb.c',
    h9_entrypoints, sha1_h],
   include_directories : [inc_include, inc_src],
   dependencies : h9_deps,
