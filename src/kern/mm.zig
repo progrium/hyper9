@@ -750,6 +750,14 @@ pub const Mm = struct {
     }
 
     /// Whether [start, end) is free of VMAs.
+    /// The pages of the chunk holding `va`, if one is allocated.
+    pub fn chunkPages(m: *Mm, va: u64) ?*Pages {
+        m.lockSpin();
+        defer m.lock.unlock();
+        const ch = m.chunks.get(va / chunk_size) orelse return null;
+        return ch.pages;
+    }
+
     pub fn isFree(m: *const Mm, start: u64, end: u64) bool {
         const i = m.indexAfter(start);
         if (i > 0 and m.vmas.items[i - 1].end > start) return false;

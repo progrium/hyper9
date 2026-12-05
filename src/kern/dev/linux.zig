@@ -109,6 +109,7 @@ const Q = enum(u8) {
     comm,
     pmounts,
     task,
+    oomadj,
     fdent,
 };
 
@@ -214,6 +215,7 @@ const tab: [Nq]Lent = blk: {
     e(&t, .comm, "comm", .pid, 0o444, false);
     e(&t, .pmounts, "mounts", .pid, 0o444, false);
     e(&t, .task, "task", .pid, D | 0o555, false);
+    e(&t, .oomadj, "oom_score_adj", .pid, 0o644, false);
     e(&t, .fdent, "", .pfd, 0o777, false);
     break :blk t;
 };
@@ -486,6 +488,23 @@ fn linuxstat(ch: *Chan, db: [*]u8, n_: c_int) Error!c_int {
     return @intCast(n);
 }
 
+/// A task directory's link count is 2 plus its threads, as on Linux:
+/// Chromium's zygote (sandbox::ThreadHelpers::IsSingleThreaded) checks
+/// that /proc/self/task has exactly 3 before it forks a child.
+fn linuxgetattr(ch: *Chan, mask: u64, a: *c.Attr) Error!void {
+    _ = mask;
+    try dev.getattrdefault(ch, a);
+    if (QFILE(ch.qid.path) != q_(.task))
+        return;
+    var pids: [Npids]c_uint = undefined;
+    a.nlink = 2 + try procpids(QPID(ch.qid.path), &pids);
+    a.valid |= c.Anlink;
+}
+
+fn linuxhasattr(ch: *Chan) bool {
+    return QFILE(ch.qid.path) == q_(.task);
+}
+
 /// A file's text, made at open.
 const Text = extern struct {
     n: c_int,
@@ -625,6 +644,7 @@ fn linuxopen(ch: *Chan, omode: c_int) Error!*Chan {
             .overcommit => n = c.snprint(buf, Ntext, @constCast("0\n")),
             .ostype => n = c.snprint(buf, Ntext, @constCast("Linux\n")),
             .pidmax => n = c.snprint(buf, Ntext, @constCast("32768\n")),
+            .oomadj => n = c.snprint(buf, Ntext, @constCast("0\n")),
             else => {
                 if (q >= Qfirstpid) {
                     const h = try pidlookup(pid) orelse return port.kerror(&port.Eprocdied);
@@ -688,6 +708,9 @@ fn linuxwrite(ch: *Chan, va: ?*const anyopaque, n: c_int, off: i64) Error!c_int 
     _ = .{ va, off };
     switch (QFILE(ch.qid.path)) {
         q_(.null), q_(.zero), q_(.random), q_(.urandom) => return n,
+        // There's no OOM killer to steer: Chromium sets each renderer's
+        // score, and logs an error for each one it can't.
+        q_(.oomadj) => return n,
         q_(.full) => return port.kerror("no space left on device"),
         else => {},
     }
@@ -715,6 +738,8 @@ pub const Device = dev.Native(Devc, "linux", .{
     .write = linuxwrite,
     .remove = linuxremove,
     .wstat = linuxwstat,
+    .getattr = linuxgetattr,
+    .hasattr = linuxhasattr,
     .egens = &.{linuxgenE},
 });
 
