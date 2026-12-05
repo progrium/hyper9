@@ -1,4 +1,5 @@
 const std = @import("std");
+const gpu_dawn = @import("src/gpu/dawn/build.zig");
 const frontmatter = @import("tools/frontmatter.zig");
 const guesttree = @import("tools/guesttree.zig");
 
@@ -1249,8 +1250,12 @@ pub fn build(b: *std.Build) void {
 
     const gfx_opt = b.option(Gfx, "gfx", "GUI backend for --gfx (design/epoch-0/gfx.md): cocoa, win32, x11, web, headless (only --gfx=headless) or none (default: cocoa on macOS, win32 on Windows, web for zig build web, headless elsewhere); the window backends also link the headless screen");
     const gfx = gfx_opt orelse Gfx.default(target.result);
-    if (b.option(bool, "present-dawn", "Spike: link the presenter's Dawn device from .local/dawn/<target> (design/gpu-screen.md)") orelse false)
-        present_dawn = pathFromRoot(b, b.fmt(".local/dawn/{s}-{s}-{s}", .{ @tagName(target.result.cpu.arch), @tagName(target.result.os.tag), @tagName(target.result.abi) }));
+    if (b.option(bool, "present-dawn", "Spike: link the presenter's Dawn device from .local/dawn/<target> (design/gpu-screen.md)") orelse false) {
+        switch (gpu_dawn.find(b, target.result)) {
+            .ok => |d| present_dawn = pathFromRoot(b, std.fs.path.dirname(d.lib).?),
+            .missing => |why| b.getInstallStep().dependOn(&b.addFail(b.fmt("-Dpresent-dawn: {s}", .{why})).step),
+        }
+    }
     // zig build web's: web, the web host's only GUI backend, unless
     // -Dgfx=none leaves graphics out (design/epoch-0/browser-gfx.md).
     const web_gfx: Gfx = if (gfx_opt == .none) .none else .web;
@@ -2048,6 +2053,27 @@ pub fn build(b: *std.Build) void {
         const bin = b.addObjCopy(obj.getEmittedBin(), .{ .format = .binary, .only_section = ".text" });
         engine_tests.root_module.addAnonymousImport(b.fmt("{s}_{s}", .{ set.prefix, name }), .{ .root_source_file = bin.getOutput() });
     };
+    // The GPU device's Dawn server, tested on the host with Dawn's wire
+    // client in the same process (design/gpu-device.md). Needs Dawn in
+    // .local/dawn (scripts/fetch.sh dawn), and a Vulkan driver on Linux:
+    // VK_ICD_FILENAMES picks lavapipe or SwiftShader, H9_GPU_BACKEND=vulkan
+    // or null an adapter.
+    {
+        const host = b.graph.host.result;
+        const gpu_target = if (host.os.tag == .linux)
+            b.resolveTargetQuery(.{ .cpu_arch = host.cpu.arch, .os_tag = .linux, .abi = .gnu, .glibc_version = .{ .major = 2, .minor = 31, .patch = 0 } })
+        else
+            b.graph.host;
+        const step = b.step("gpu-dawn-test", "Run the Dawn GPU server's host tests (needs scripts/fetch.sh dawn)");
+        switch (gpu_dawn.find(b, gpu_target.result)) {
+            .ok => |d| {
+                const run = b.addRunArtifact(gpu_dawn.addTest(b, gpu_target, d));
+                run.addPassthruArgs();
+                step.dependOn(&run.step);
+            },
+            .missing => |why| step.dependOn(&b.addFail(why).step),
+        }
+    }
     const test_step = b.step("test", "Run unit tests and the engine tests (not the integration cases)");
     test_step.dependOn(&b.addRunArtifact(mod_tests).step);
     // The kernel's Zig's own cases (design/kernel-port.md).

@@ -10,7 +10,7 @@
 #                                 alpine alpine-arm64 alpine-amd64
 #                                 alpine-386 iso386 isoamd64
 #                                 alpinearm64web workloads diod zerofs
-#                                 binaryen;
+#                                 binaryen dawn;
 #                                 default src, image, unicorn, and
 #                                 alpine)
 #
@@ -24,7 +24,7 @@ mkdir -p "$H9_LOCAL"/{bin,src,cache,9front,unicorn}
 
 parts=" ${*:-src image unicorn alpine} "
 for p in $parts; do
-	case $p in src|image|unicorn|alpine|alpine-arm64|alpine-amd64|alpine-386|iso386|isoamd64|alpinearm64web|workloads|diod|zerofs|binaryen) ;;
+	case $p in src|image|unicorn|alpine|alpine-arm64|alpine-amd64|alpine-386|iso386|isoamd64|alpinearm64web|workloads|diod|zerofs|binaryen|dawn) ;;
 	*) echo "fetch: unknown part '$p'" >&2; exit 2 ;; esac
 done
 want() { [[ $parts == *" $1 "* ]]; }
@@ -225,4 +225,34 @@ if [ "$(cat "$H9_LOCAL/binaryen/.h9-stamp" 2>/dev/null || true)" != "$BINARYEN_V
 	echo "$BINARYEN_VERSION" >"$H9_LOCAL/binaryen/.h9-stamp"
 fi
 echo "binaryen: $("$H9_LOCAL/binaryen/node_modules/.bin/wasm-opt" --version)"
+fi
+
+# Dawn at the pin (DAWN_REV): its source with the DEPS its CMake build
+# needs in .local/src/dawn (a git checkout, which Dawn's version
+# generator reads), and the host's prebuilt libraries from
+# scripts/dawn-build.sh in .local/dawn/<target>/{include,lib}, unpacked
+# from $H9_DAWN_DIST when it has them.
+if want dawn; then
+clone "$DAWN_REPO" dawn "$DAWN_REV"
+if [ "$(cat "$H9_LOCAL/src/dawn/.h9-deps" 2>/dev/null || true)" != "$DAWN_REV" ]; then
+	(cd "$H9_LOCAL/src/dawn" && python3 tools/fetch_dawn_dependencies.py >/dev/null)
+	echo "$DAWN_REV" >"$H9_LOCAL/src/dawn/.h9-deps"
+fi
+case "$(uname -s)-$(uname -m)" in
+Linux-x86_64) dawn_target=x86_64-linux-gnu ;;
+Linux-aarch64) dawn_target=aarch64-linux-gnu ;;
+Darwin-arm64) dawn_target=aarch64-macos ;;
+*) dawn_target= ;;
+esac
+dist=${H9_DAWN_DIST:-/mnt/project-files/gpu-spike}
+tarball="$dist/dawn-$DAWN_REV-$dawn_target.tar.gz"
+if [ -n "$dawn_target" ] && [ -f "$tarball" ]; then
+	if [ "$(cat "$H9_LOCAL/dawn/$dawn_target/REVISION" 2>/dev/null || true)" != "$DAWN_REV" ]; then
+		rm -rf "$H9_LOCAL/dawn/$dawn_target" && mkdir -p "$H9_LOCAL/dawn/$dawn_target"
+		tar xzf "$tarball" -C "$H9_LOCAL/dawn/$dawn_target" --strip-components 1
+	fi
+	echo "dawn: $DAWN_REV ($dawn_target, prebuilt)"
+else
+	echo "dawn: $DAWN_REV (source only; scripts/dawn-build.sh builds $dawn_target)"
+fi
 fi
