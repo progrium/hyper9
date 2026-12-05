@@ -292,6 +292,9 @@ h9_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    }
    if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   /* WebGPU's depth and stencil textures are 2D only. */
+   if (info->type == VK_IMAGE_TYPE_3D && vk_format_is_depth_or_stencil(info->format))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if ((info->usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(feats & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if ((info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(feats & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT))

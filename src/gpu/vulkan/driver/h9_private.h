@@ -132,6 +132,7 @@ struct h9_device {
    WGPUBuffer dummy_buffer;
    /* Built-in shaders for clears and blits. */
    WGPUShaderModule blit_module;
+   WGPUShaderModule blit_kind_modules[10];
    struct hash_table *blit_pipelines;
    struct hash_table *clear_pipelines;  /* key string -> WGPURenderPipeline */
    /* h9_rewrite_indices's, made at first use. */
@@ -141,6 +142,8 @@ struct h9_device {
    WGPUComputePipeline repack_pipeline;
    WGPUBindGroupLayout repack_bgl;
    WGPUComputePipeline pack16_pipeline;
+   WGPUComputePipeline depth_read_pipeline;
+   WGPUBindGroupLayout depth_read_bgl;
    WGPUBindGroupLayout rewrite_bgl;
    WGPUComputePipeline xfb_advance;  /* h9_xfb.c's */
    bool lost;

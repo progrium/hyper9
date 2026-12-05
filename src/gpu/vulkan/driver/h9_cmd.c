@@ -369,6 +369,12 @@ h9_begin_pass(struct h9_exec *x, const VkRenderingInfo *ri, uint32_t clear_mask,
       colors[i].view = h9_attachment_view(a->imageView);
       if (!colors[i].view)
          continue;
+      {
+         VK_FROM_HANDLE(h9_image_view, v3, a->imageView);
+         /* A 2D view of a 3D image renders to its slice. */
+         if (v3->vk.image->image_type == VK_IMAGE_TYPE_3D)
+            colors[i].depthSlice = v3->vk.base_array_layer;
+      }
       if (x->pass_layer)
          colors[i].view = layer_views[nlayer_views++] = h9_layer_view(a->imageView, x->pass_layer);
       VK_FROM_HANDLE(h9_image_view, iv, a->imageView);
@@ -914,6 +920,93 @@ h9_pack16(struct h9_exec *x, bool pack, uint32_t layout, WGPUBuffer src, uint64_
    wgpuBindGroupRelease(bg);
 }
 
+/* WebGPU copies no depth24plus depth to buffers: a shader reads it and
+ * writes the 24-bit unorm values Vulkan's layout has, a word a texel. */
+static const char h9_depth_read_wgsl[] =
+   "struct P { base : u32, pitch : u32, ox : u32, oy : u32, w : u32, h : u32 }\n"
+   "var<immediate> p : P;\n"
+   "@group(0) @binding(0) var t : texture_depth_2d;\n"
+   "@group(0) @binding(1) var<storage, read_write> dst : array<u32>;\n"
+   "@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) g : vec3u) {\n"
+   "  if (g.x >= p.w || g.y >= p.h) { return; }\n"
+   "  let d = textureLoad(t, vec2u(p.ox + g.x, p.oy + g.y), 0);\n"
+   "  dst[p.base + g.y * p.pitch + g.x] = u32(round(clamp(d, 0.0, 1.0) * 16777215.0));\n"
+   "}\n";
+
+static void
+h9_read_depth24(struct h9_exec *x, struct h9_image *img, const VkBufferImageCopy2 *r, uint32_t layer,
+                struct h9_buffer *buf, uint64_t base, uint64_t pitch)
+{
+   struct h9_device *dev = x->dev;
+   if (!dev->depth_read_pipeline) {
+      WGPUShaderSourceWGSL ss = WGPU_SHADER_SOURCE_WGSL_INIT;
+      ss.code = h9_sv(h9_depth_read_wgsl);
+      WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+      md.nextInChain = &ss.chain;
+      WGPUShaderModule mod = wgpuDeviceCreateShaderModule(dev->dev, &md);
+      WGPUBindGroupLayoutEntry e[2] = { WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT };
+      e[0].binding = 0;
+      e[0].visibility = WGPUShaderStage_Compute;
+      e[0].texture.sampleType = WGPUTextureSampleType_Depth;
+      e[0].texture.viewDimension = WGPUTextureViewDimension_2D;
+      e[1].binding = 1;
+      e[1].visibility = WGPUShaderStage_Compute;
+      e[1].buffer.type = WGPUBufferBindingType_Storage;
+      WGPUBindGroupLayoutDescriptor bd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+      bd.entryCount = 2;
+      bd.entries = e;
+      dev->depth_read_bgl = wgpuDeviceCreateBindGroupLayout(dev->dev, &bd);
+      WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+      pld.bindGroupLayoutCount = 1;
+      pld.bindGroupLayouts = &dev->depth_read_bgl;
+      pld.immediateSize = 24;
+      WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(dev->dev, &pld);
+      WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+      cd.layout = pl;
+      cd.compute.module = mod;
+      cd.compute.entryPoint = h9_sv("main");
+      dev->depth_read_pipeline = wgpuDeviceCreateComputePipeline(dev->dev, &cd);
+      wgpuPipelineLayoutRelease(pl);
+      wgpuShaderModuleRelease(mod);
+   }
+   uint32_t level = r->imageSubresource.mipLevel;
+   uint32_t mw = MAX2(img->vk.extent.width >> level, 1), mh = MAX2(img->vk.extent.height >> level, 1);
+   uint32_t w = MIN2(r->imageExtent.width, mw - MIN2(r->imageOffset.x, mw));
+   uint32_t h = MIN2(r->imageExtent.height, mh - MIN2(r->imageOffset.y, mh));
+   if (!w || !h)
+      return;
+   WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+   vd.dimension = WGPUTextureViewDimension_2D;
+   vd.baseMipLevel = level;
+   vd.mipLevelCount = 1;
+   vd.baseArrayLayer = r->imageSubresource.baseArrayLayer + layer;
+   vd.arrayLayerCount = 1;
+   vd.aspect = WGPUTextureAspect_DepthOnly;
+   WGPUTextureView view = wgpuTextureCreateView(img->tex, &vd);
+   WGPUBindGroupEntry be[2] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
+   be[0].binding = 0;
+   be[0].textureView = view;
+   be[1].binding = 1;
+   be[1].buffer = buf->buf;
+   be[1].size = buf->wsize & ~3ull;
+   WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+   bgd.layout = dev->depth_read_bgl;
+   bgd.entryCount = 2;
+   bgd.entries = be;
+   WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev->dev, &bgd);
+   uint32_t imm[6] = { (uint32_t)(base / 4), (uint32_t)(pitch / 4), r->imageOffset.x, r->imageOffset.y, w, h };
+   WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+   WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(x->enc, &cpd);
+   wgpuComputePassEncoderSetPipeline(c, dev->depth_read_pipeline);
+   wgpuComputePassEncoderSetBindGroup(c, 0, bg, 0, NULL);
+   wgpuComputePassEncoderSetImmediates(c, 0, imm, sizeof(imm));
+   wgpuComputePassEncoderDispatchWorkgroups(c, DIV_ROUND_UP(w, 8), DIV_ROUND_UP(h, 8), 1);
+   wgpuComputePassEncoderEnd(c);
+   wgpuComputePassEncoderRelease(c);
+   wgpuBindGroupRelease(bg);
+   wgpuTextureViewRelease(view);
+}
+
 static void
 h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *img,
                      const VkBufferImageCopy2 *r, bool to_image)
@@ -946,6 +1039,12 @@ h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *
       if (to_image && (r->imageSubresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
           vk_format_has_depth(f) && f != VK_FORMAT_D16_UNORM) {
          h9_upload_depth(x, buf, img, r, layer, layer_off, bpr);
+         continue;
+      }
+      if (!to_image && (r->imageSubresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+          (img->wformat == WGPUTextureFormat_Depth24Plus ||
+           img->wformat == WGPUTextureFormat_Depth24PlusStencil8)) {
+         h9_read_depth24(x, img, r, layer, buf, layer_off, bpr);
          continue;
       }
       WGPUTexelCopyTextureInfo t = h9_tex_copy(img, &r->imageSubresource, off,
@@ -1020,6 +1119,11 @@ h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *
 }
 
 static void
+h9_blit_aspects(struct h9_exec *x, struct h9_image *src, const VkImageSubresourceLayers *ss,
+                const VkOffset3D so[2], struct h9_image *dst, const VkImageSubresourceLayers *ds,
+                const VkOffset3D dof[2], VkFilter filter);
+
+static void
 h9_copy_image(struct h9_exec *x, const VkCopyImageInfo2 *info)
 {
    VK_FROM_HANDLE(h9_image, src, info->srcImage);
@@ -1029,150 +1133,353 @@ h9_copy_image(struct h9_exec *x, const VkCopyImageInfo2 *info)
       uint32_t layers = src->vk.image_type == VK_IMAGE_TYPE_3D ? 1 : r->srcSubresource.layerCount;
       if (layers == VK_REMAINING_ARRAY_LAYERS)
          layers = src->vk.array_layers - r->srcSubresource.baseArrayLayer;
+      if (vk_format_is_depth_or_stencil(src->vk.format) && src->vk.image_type != VK_IMAGE_TYPE_3D) {
+         /* WebGPU copies depth and stencil only whole: draw parts. */
+         uint32_t mw = MAX2(src->vk.extent.width >> r->srcSubresource.mipLevel, 1);
+         uint32_t mh = MAX2(src->vk.extent.height >> r->srcSubresource.mipLevel, 1);
+         uint32_t dmw = MAX2(dst->vk.extent.width >> r->dstSubresource.mipLevel, 1);
+         uint32_t dmh = MAX2(dst->vk.extent.height >> r->dstSubresource.mipLevel, 1);
+         bool whole = !r->srcOffset.x && !r->srcOffset.y && !r->dstOffset.x && !r->dstOffset.y &&
+                      r->extent.width == mw && r->extent.height == mh && mw == dmw && mh == dmh;
+         if (!whole) {
+            VkOffset3D so[2] = { r->srcOffset, { r->srcOffset.x + r->extent.width,
+                                                 r->srcOffset.y + r->extent.height, 1 } };
+            VkOffset3D dof[2] = { r->dstOffset, { r->dstOffset.x + r->extent.width,
+                                                  r->dstOffset.y + r->extent.height, 1 } };
+            h9_blit_aspects(x, src, &r->srcSubresource, so, dst, &r->dstSubresource, dof,
+                            VK_FILTER_NEAREST);
+            continue;
+         }
+      }
       WGPUTexelCopyTextureInfo s = h9_tex_copy(src, &r->srcSubresource, r->srcOffset, 0);
       WGPUTexelCopyTextureInfo d = h9_tex_copy(dst, &r->dstSubresource, r->dstOffset, 0);
       WGPUExtent3D ext = { r->extent.width, r->extent.height,
                            src->vk.image_type == VK_IMAGE_TYPE_3D ? r->extent.depth : layers };
+      if (src->wformat != dst->wformat && !vk_format_is_depth_or_stencil(src->vk.format) &&
+          src->bpp == dst->bpp && !h9_format(src->vk.format)->pack16 &&
+          !h9_format(dst->vk.format)->pack16) {
+         /* Vulkan copies between formats of one texel size, WebGPU only
+          * within a format: go through a buffer. Compressed and plain
+          * formats match a block to a texel. */
+         uint32_t bx = DIV_ROUND_UP(ext.width, src->block_w), by = DIV_ROUND_UP(ext.height, src->block_h);
+         uint32_t smw = MAX2(src->vk.extent.width >> r->srcSubresource.mipLevel, 1);
+         uint32_t smh = MAX2(src->vk.extent.height >> r->srcSubresource.mipLevel, 1);
+         WGPUExtent3D sext = { MIN2(bx * src->block_w, align(smw, src->block_w) - r->srcOffset.x),
+                               MIN2(by * src->block_h, align(smh, src->block_h) - r->srcOffset.y),
+                               ext.depthOrArrayLayers };
+         uint32_t dmw = MAX2(dst->vk.extent.width >> r->dstSubresource.mipLevel, 1);
+         uint32_t dmh = MAX2(dst->vk.extent.height >> r->dstSubresource.mipLevel, 1);
+         WGPUExtent3D dext = { MIN2(bx * dst->block_w, align(dmw, dst->block_w) - r->dstOffset.x),
+                               MIN2(by * dst->block_h, align(dmh, dst->block_h) - r->dstOffset.y),
+                               ext.depthOrArrayLayers };
+         uint32_t pitch = align(bx * src->bpp, 256);
+         WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+         bd.size = (uint64_t)pitch * by * ext.depthOrArrayLayers;
+         bd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+         WGPUBuffer staging = wgpuDeviceCreateBuffer(x->dev->dev, &bd);
+         WGPUTexelCopyBufferInfo b = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+         b.buffer = staging;
+         b.layout.bytesPerRow = pitch;
+         b.layout.rowsPerImage = by;
+         wgpuCommandEncoderCopyTextureToBuffer(x->enc, &s, &b, &sext);
+         wgpuCommandEncoderCopyBufferToTexture(x->enc, &b, &d, &dext);
+         wgpuBufferRelease(staging);
+         continue;
+      }
       wgpuCommandEncoderCopyTextureToTexture(x->enc, &s, &d, &ext);
    }
 }
 
-/* Blits draw a textured rectangle into the destination. */
-static const char h9_blit_wgsl[] =
-   "struct P { r : vec4f, z : f32 }\n"
-   "@group(0) @binding(0) var t : texture_2d<f32>;\n"
-   "@group(0) @binding(1) var s : sampler;\n"
-   "@group(0) @binding(2) var<uniform> p : P;\n"
-   "struct V { @builtin(position) pos : vec4f, @location(0) uv : vec2f }\n"
-   "@vertex fn vs(@builtin(vertex_index) i : u32) -> V {\n"
-   "  let c = vec2f(f32(i & 1u), f32(i >> 1u));\n"
-   "  var o : V;\n"
-   "  o.pos = vec4f(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, 0.0, 1.0);\n"
-   "  o.uv = p.r.xy + c * p.r.zw;\n"
-   "  return o;\n"
-   "}\n"
-   "@fragment fn fs(v : V) -> @location(0) vec4f {\n"
-   "  return textureSampleLevel(t, s, v.uv, 0.0);\n"
-   "}\n";
+/* Blits draw a rectangle into the destination: float formats sample the
+ * source, and integer, depth, and stencil formats read texels instead
+ * (Vulkan blits them with nearest filtering only). Kinds 1 and 2 write
+ * sint and uint colors, 3 writes the depth,
+ * and 4 the stencil, one bit a draw (WebGPU has no stencil export), after
+ * a draw that zeroes it (bit 8). */
+enum { H9_BLIT_FLOAT, H9_BLIT_SINT, H9_BLIT_UINT, H9_BLIT_DEPTH, H9_BLIT_STENCIL };
+
+static WGPUShaderModule
+h9_blit_module(struct h9_device *dev, unsigned kind, bool src3d)
+{
+   unsigned idx = kind + (src3d ? 5 : 0);
+   if (dev->blit_kind_modules[idx])
+      return dev->blit_kind_modules[idx];
+   static const char *tex2[] = { "texture_2d<f32>", "texture_2d<i32>", "texture_2d<u32>",
+                                 "texture_depth_2d", "texture_2d<u32>" };
+   static const char *tex3[] = { "texture_3d<f32>", "texture_3d<i32>", "texture_3d<u32>",
+                                 "texture_depth_2d", "texture_2d<u32>" };
+   static const char *fs[] = {
+      "@group(0) @binding(1) var s : sampler;\n"
+      "@fragment fn fs(v : V) -> @location(0) vec4f { return textureSampleLevel(t, s, UVW, 0.0); }\n",
+      "@fragment fn fs(v : V) -> @location(0) vec4i { return textureLoad(t, texel(v.uv), 0); }\n",
+      "@fragment fn fs(v : V) -> @location(0) vec4u { return textureLoad(t, texel(v.uv), 0); }\n",
+      "@fragment fn fs(v : V) -> @builtin(frag_depth) f32 { return textureLoad(t, texel(v.uv), 0); }\n",
+      "override bit : u32 = 8u;\n"
+      "@fragment fn fs(v : V) {\n"
+      "  if (bit < 8u && ((textureLoad(t, texel(v.uv), 0).x >> bit) & 1u) == 0u) { discard; }\n"
+      "}\n",
+   };
+   char wgsl[2048];
+   snprintf(wgsl, sizeof(wgsl),
+      "struct P { r : vec4f, z : f32 }\n"
+      "@group(0) @binding(0) var t : %s;\n"
+      "@group(0) @binding(2) var<uniform> p : P;\n"
+      "struct V { @builtin(position) pos : vec4f, @location(0) uv : vec2f }\n"
+      "@vertex fn vs(@builtin(vertex_index) i : u32) -> V {\n"
+      "  let c = vec2f(f32(i & 1u), f32(i >> 1u));\n"
+      "  var o : V;\n"
+      "  o.pos = vec4f(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, 0.0, 1.0);\n"
+      "  o.uv = p.r.xy + c * p.r.zw;\n"
+      "  return o;\n"
+      "}\n"
+      "%s"
+      "%s",
+      src3d ? tex3[kind] : tex2[kind],
+      src3d ? "fn texel(uv : vec2f) -> vec3i {\n"
+              "  let sz = vec3i(textureDimensions(t));\n"
+              "  return clamp(vec3i(floor(vec3f(uv, p.z) * vec3f(sz))), vec3i(0), sz - 1);\n"
+              "}\n"
+            : "fn texel(uv : vec2f) -> vec2i {\n"
+              "  let sz = vec2i(textureDimensions(t));\n"
+              "  return clamp(vec2i(floor(uv * vec2f(sz))), vec2i(0), sz - 1);\n"
+              "}\n",
+      fs[kind]);
+   /* The float kind's coordinates. */
+   char *uvw = strstr(wgsl, "UVW");
+   if (uvw) {
+      const char *c = src3d ? "vec3f(v.uv, p.z)" : "v.uv";
+      memmove(uvw + strlen(c), uvw + 3, strlen(uvw + 3) + 1);
+      memcpy(uvw, c, strlen(c));
+   }
+   WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+   src.code = h9_sv(wgsl);
+   WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+   md.nextInChain = &src.chain;
+   dev->blit_kind_modules[idx] = wgpuDeviceCreateShaderModule(dev->dev, &md);
+   return dev->blit_kind_modules[idx];
+}
 
 static WGPURenderPipeline
-h9_blit_pipeline(struct h9_device *dev, WGPUTextureFormat fmt)
+h9_blit_pipeline(struct h9_device *dev, WGPUTextureFormat fmt, unsigned kind, unsigned bit, bool src3d)
 {
-   struct hash_entry *e = _mesa_hash_table_search(dev->blit_pipelines, (void *)(uintptr_t)(fmt + 1));
+   uintptr_t key = ((uintptr_t)fmt | (uintptr_t)kind << 20 | (uintptr_t)bit << 24 |
+                    (uintptr_t)src3d << 28) + 1;
+   struct hash_entry *e = _mesa_hash_table_search(dev->blit_pipelines, (void *)key);
    if (e)
       return e->data;
-   if (!dev->blit_module) {
-      WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
-      src.code = h9_sv(h9_blit_wgsl);
-      WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-      md.nextInChain = &src.chain;
-      dev->blit_module = wgpuDeviceCreateShaderModule(dev->dev, &md);
-   }
+   WGPUShaderModule mod = h9_blit_module(dev, kind, src3d);
    WGPUColorTargetState t = WGPU_COLOR_TARGET_STATE_INIT;
    t.format = fmt;
+   WGPUConstantEntry ce = WGPU_CONSTANT_ENTRY_INIT;
+   ce.key = h9_sv("bit");
+   ce.value = bit;
    WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
-   fs.module = dev->blit_module;
+   fs.module = mod;
    fs.entryPoint = h9_sv("fs");
-   fs.targetCount = 1;
-   fs.targets = &t;
+   WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
    WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-   d.vertex.module = dev->blit_module;
+   if (kind >= H9_BLIT_DEPTH) {
+      ds.format = fmt;
+      ds.depthWriteEnabled = kind == H9_BLIT_DEPTH ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+      ds.depthCompare = WGPUCompareFunction_Always;
+      WGPUStencilFaceState f = { .compare = WGPUCompareFunction_Always, .failOp = WGPUStencilOperation_Keep,
+                                 .depthFailOp = WGPUStencilOperation_Keep,
+                                 .passOp = kind == H9_BLIT_STENCIL ? WGPUStencilOperation_Replace
+                                                                   : WGPUStencilOperation_Keep };
+      ds.stencilFront = ds.stencilBack = f;
+      ds.stencilReadMask = 0xff;
+      ds.stencilWriteMask = kind == H9_BLIT_STENCIL ? (bit < 8 ? 1u << bit : 0xffu) : 0;
+      d.depthStencil = &ds;
+      if (kind == H9_BLIT_STENCIL) {
+         fs.constantCount = 1;
+         fs.constants = &ce;
+      }
+   } else {
+      fs.targetCount = 1;
+      fs.targets = &t;
+   }
+   d.vertex.module = mod;
    d.vertex.entryPoint = h9_sv("vs");
    d.primitive.topology = WGPUPrimitiveTopology_TriangleStrip;
    d.fragment = &fs;
    WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(dev->dev, &d);
-   _mesa_hash_table_insert(dev->blit_pipelines, (void *)(uintptr_t)(fmt + 1), p);
+   _mesa_hash_table_insert(dev->blit_pipelines, (void *)key, p);
    return p;
+}
+
+/* Draws the source rectangle of one layer of src into the destination
+ * rectangle of one layer of dst. */
+static void
+h9_blit_draw(struct h9_exec *x, struct h9_image *src, uint32_t src_level, uint32_t src_layer,
+             const VkOffset3D so[2], struct h9_image *dst, uint32_t dst_level, uint32_t dst_layer,
+             const VkOffset3D dof[2], VkFilter filter, unsigned kind, float src_z)
+{
+   bool src3d = src->vk.image_type == VK_IMAGE_TYPE_3D, dst3d = dst->vk.image_type == VK_IMAGE_TYPE_3D;
+   struct h9_device *dev = x->dev;
+   int sw = so[1].x - so[0].x, sh = so[1].y - so[0].y;
+   int dw = dof[1].x - dof[0].x, dh = dof[1].y - dof[0].y;
+   if (!sw || !sh || !dw || !dh)
+      return;
+   uint32_t slw = MAX2(src->vk.extent.width >> src_level, 1);
+   uint32_t slh = MAX2(src->vk.extent.height >> src_level, 1);
+   float params[8] = { (float)so[0].x / slw, (float)so[0].y / slh, (float)sw / slw, (float)sh / slh,
+                       src_z, 0, 0, 0 };
+   /* A flipped destination flips the source rectangle instead. */
+   if (dw < 0) {
+      params[0] += params[2];
+      params[2] = -params[2];
+   }
+   if (dh < 0) {
+      params[1] += params[3];
+      params[3] = -params[3];
+   }
+   WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+   bd.size = sizeof(params);
+   bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+   WGPUBuffer ub = wgpuDeviceCreateBuffer(dev->dev, &bd);
+   wgpuCommandEncoderWriteBuffer(x->enc, ub, 0, params, sizeof(params));
+
+   WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+   vd.dimension = src3d ? WGPUTextureViewDimension_3D : WGPUTextureViewDimension_2D;
+   vd.baseMipLevel = src_level;
+   vd.mipLevelCount = 1;
+   vd.baseArrayLayer = src3d ? 0 : src_layer;
+   vd.arrayLayerCount = 1;
+   vd.aspect = kind == H9_BLIT_DEPTH ? WGPUTextureAspect_DepthOnly :
+               kind == H9_BLIT_STENCIL ? WGPUTextureAspect_StencilOnly : WGPUTextureAspect_All;
+   WGPUTextureView sv = wgpuTextureCreateView(src->tex, &vd);
+   vd.dimension = dst3d ? WGPUTextureViewDimension_3D : WGPUTextureViewDimension_2D;
+   vd.baseMipLevel = dst_level;
+   vd.baseArrayLayer = dst3d ? 0 : dst_layer;
+   vd.aspect = WGPUTextureAspect_All;
+   WGPUTextureView dv = wgpuTextureCreateView(dst->tex, &vd);
+
+   WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+   sd.magFilter = sd.minFilter = filter == VK_FILTER_LINEAR ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest;
+   WGPUSampler smp = kind == H9_BLIT_FLOAT ? wgpuDeviceCreateSampler(dev->dev, &sd) : NULL;
+
+   WGPURenderPassColorAttachment c = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+   WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+   WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+   if (kind >= H9_BLIT_DEPTH) {
+      dsa.view = dv;
+      if (vk_format_has_depth(dst->vk.format)) {
+         dsa.depthLoadOp = WGPULoadOp_Load;
+         dsa.depthStoreOp = WGPUStoreOp_Store;
+      }
+      if (vk_format_has_stencil(dst->vk.format)) {
+         dsa.stencilLoadOp = WGPULoadOp_Load;
+         dsa.stencilStoreOp = WGPUStoreOp_Store;
+      }
+      rd.depthStencilAttachment = &dsa;
+   } else {
+      c.view = dv;
+      if (dst3d)
+         c.depthSlice = dst_layer;
+      c.loadOp = WGPULoadOp_Load;
+      c.storeOp = WGPUStoreOp_Store;
+      rd.colorAttachmentCount = 1;
+      rd.colorAttachments = &c;
+   }
+   WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(x->enc, &rd);
+   int x0 = MIN2(dof[0].x, dof[1].x), y0 = MIN2(dof[0].y, dof[1].y);
+   wgpuRenderPassEncoderSetViewport(p, x0, y0, abs(dw), abs(dh), 0, 1);
+   for (unsigned bit = kind == H9_BLIT_STENCIL ? 8 : 0;; bit = bit == 8 ? 0 : bit + 1) {
+      WGPURenderPipeline pipe = h9_blit_pipeline(dev, dst->wformat, kind, bit, src3d);
+      WGPUBindGroupLayout bgl = wgpuRenderPipelineGetBindGroupLayout(pipe, 0);
+      WGPUBindGroupEntry ents[3] = {
+         { .binding = 0, .textureView = sv },
+         { .binding = 2, .buffer = ub, .size = sizeof(params) },
+         { .binding = 1, .sampler = smp },
+      };
+      WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+      bgd.layout = bgl;
+      bgd.entryCount = smp ? 3 : 2;
+      bgd.entries = ents;
+      WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev->dev, &bgd);
+      wgpuRenderPassEncoderSetPipeline(p, pipe);
+      wgpuRenderPassEncoderSetBindGroup(p, 0, bg, 0, NULL);
+      if (kind == H9_BLIT_STENCIL)
+         wgpuRenderPassEncoderSetStencilReference(p, bit < 8 ? 0xff : 0);
+      wgpuRenderPassEncoderDraw(p, 4, 1, 0, 0);
+      wgpuBindGroupRelease(bg);
+      wgpuBindGroupLayoutRelease(bgl);
+      if (kind != H9_BLIT_STENCIL || bit == 7)
+         break;
+   }
+   wgpuRenderPassEncoderEnd(p);
+   wgpuRenderPassEncoderRelease(p);
+   if (smp)
+      wgpuSamplerRelease(smp);
+   wgpuTextureViewRelease(sv);
+   wgpuTextureViewRelease(dv);
+   wgpuBufferRelease(ub);
+}
+
+/* The draws for a blit or copy of aspects of src. */
+static void
+h9_blit_aspects(struct h9_exec *x, struct h9_image *src, const VkImageSubresourceLayers *ss,
+                const VkOffset3D so[2], struct h9_image *dst, const VkImageSubresourceLayers *ds,
+                const VkOffset3D dof[2], VkFilter filter)
+{
+   bool src3d = src->vk.image_type == VK_IMAGE_TYPE_3D, dst3d = dst->vk.image_type == VK_IMAGE_TYPE_3D;
+   /* Layers of 2D images, or the slices of a 3D destination, each drawn
+    * from the layer or depth it maps to in the source. */
+   int dd = dof[1].z - dof[0].z, sd = so[1].z - so[0].z;
+   uint32_t count = dst3d ? (uint32_t)abs(dd) : vk_image_subresource_layer_count(&dst->vk, ds);
+   if (src3d && !dst3d)
+      count = MIN2(count, (uint32_t)abs(sd));
+   uint32_t src_depth = MAX2(src->vk.extent.depth >> ss->mipLevel, 1);
+   for (uint32_t l = 0; l < count; l++) {
+      uint32_t dl = dst3d ? (uint32_t)(MIN2(dof[0].z, dof[1].z) + l) : ds->baseArrayLayer + l;
+      uint32_t sl = ss->baseArrayLayer + l;
+      float t = (l + 0.5f) / count;
+      if (dst3d && dd < 0)
+         t = 1.0f - t;
+      float src_z = src3d ? (so[0].z + t * sd) / src_depth : 0;
+      if (!src3d && dst3d)
+         sl = ss->baseArrayLayer + (uint32_t)(t * vk_image_subresource_layer_count(&src->vk, ss));
+      if (vk_format_is_depth_or_stencil(src->vk.format)) {
+         if ((ss->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) && vk_format_has_depth(dst->vk.format))
+            h9_blit_draw(x, src, ss->mipLevel, sl, so, dst, ds->mipLevel, dl, dof, filter, H9_BLIT_DEPTH, 0);
+         if ((ss->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) && vk_format_has_stencil(dst->vk.format))
+            h9_blit_draw(x, src, ss->mipLevel, sl, so, dst, ds->mipLevel, dl, dof, filter, H9_BLIT_STENCIL, 0);
+         continue;
+      }
+      unsigned kind = vk_format_is_sint(src->vk.format) ? H9_BLIT_SINT :
+                      vk_format_is_uint(src->vk.format) ? H9_BLIT_UINT : H9_BLIT_FLOAT;
+      h9_blit_draw(x, src, ss->mipLevel, sl, so, dst, ds->mipLevel, dl, dof, filter, kind, src_z);
+   }
 }
 
 static void
 h9_blit_image(struct h9_exec *x, const VkBlitImageInfo2 *info)
 {
-   struct h9_device *dev = x->dev;
    VK_FROM_HANDLE(h9_image, src, info->srcImage);
    VK_FROM_HANDLE(h9_image, dst, info->dstImage);
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageBlit2 *r = &info->pRegions[i];
       int sw = r->srcOffsets[1].x - r->srcOffsets[0].x, sh = r->srcOffsets[1].y - r->srcOffsets[0].y;
       int dw = r->dstOffsets[1].x - r->dstOffsets[0].x, dh = r->dstOffsets[1].y - r->dstOffsets[0].y;
-      if (sw == dw && sh == dh && sw > 0 && sh > 0 && src->wformat == dst->wformat) {
+      uint32_t mw = MAX2(src->vk.extent.width >> r->srcSubresource.mipLevel, 1);
+      uint32_t mh = MAX2(src->vk.extent.height >> r->srcSubresource.mipLevel, 1);
+      bool whole = r->srcOffsets[0].x == 0 && r->srcOffsets[0].y == 0 && sw == (int)mw && sh == (int)mh &&
+                   r->dstOffsets[0].x == 0 && r->dstOffsets[0].y == 0;
+      int sd = r->srcOffsets[1].z - r->srcOffsets[0].z, dd = r->dstOffsets[1].z - r->dstOffsets[0].z;
+      bool src3d = src->vk.image_type == VK_IMAGE_TYPE_3D, dst3d = dst->vk.image_type == VK_IMAGE_TYPE_3D;
+      uint32_t layers = vk_image_subresource_layer_count(&src->vk, &r->srcSubresource);
+      if (sw == dw && sh == dh && sw > 0 && sh > 0 && src->wformat == dst->wformat &&
+          src3d == dst3d && (!src3d || (sd == dd && sd > 0)) &&
+          (whole || !vk_format_is_depth_or_stencil(src->vk.format))) {
          VkOffset3D so = r->srcOffsets[0], dof = r->dstOffsets[0];
          WGPUTexelCopyTextureInfo s = h9_tex_copy(src, &r->srcSubresource, so, 0);
          WGPUTexelCopyTextureInfo d = h9_tex_copy(dst, &r->dstSubresource, dof, 0);
-         WGPUExtent3D ext = { sw, sh, 1 };
+         WGPUExtent3D ext = { sw, sh, src3d ? sd : layers };
          wgpuCommandEncoderCopyTextureToTexture(x->enc, &s, &d, &ext);
          continue;
       }
-      if (vk_format_is_depth_or_stencil(src->vk.format) || vk_format_is_int(src->vk.format)) {
-         fprintf(stderr, "h9vk: scaled blit of format %d isn't supported\n", src->vk.format);
-         continue;
-      }
-      uint32_t slw = MAX2(src->vk.extent.width >> r->srcSubresource.mipLevel, 1);
-      uint32_t slh = MAX2(src->vk.extent.height >> r->srcSubresource.mipLevel, 1);
-      float params[8] = { (float)r->srcOffsets[0].x / slw, (float)r->srcOffsets[0].y / slh,
-                          (float)sw / slw, (float)sh / slh, 0, 0, 0, 0 };
-      WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-      bd.size = sizeof(params);
-      bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-      WGPUBuffer ub = wgpuDeviceCreateBuffer(dev->dev, &bd);
-      wgpuCommandEncoderWriteBuffer(x->enc, ub, 0, params, sizeof(params));
-
-      WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-      vd.dimension = WGPUTextureViewDimension_2D;
-      vd.baseMipLevel = r->srcSubresource.mipLevel;
-      vd.mipLevelCount = 1;
-      vd.baseArrayLayer = r->srcSubresource.baseArrayLayer;
-      vd.arrayLayerCount = 1;
-      WGPUTextureView sv = wgpuTextureCreateView(src->tex, &vd);
-      vd.baseMipLevel = r->dstSubresource.mipLevel;
-      vd.baseArrayLayer = r->dstSubresource.baseArrayLayer;
-      WGPUTextureView dv = wgpuTextureCreateView(dst->tex, &vd);
-
-      WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
-      sd.magFilter = sd.minFilter = info->filter == VK_FILTER_LINEAR ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest;
-      WGPUSampler smp = wgpuDeviceCreateSampler(dev->dev, &sd);
-
-      WGPURenderPipeline pipe = h9_blit_pipeline(dev, dst->wformat);
-      WGPUBindGroupLayout bgl = wgpuRenderPipelineGetBindGroupLayout(pipe, 0);
-      WGPUBindGroupEntry ents[3] = {
-         { .binding = 0, .textureView = sv },
-         { .binding = 1, .sampler = smp },
-         { .binding = 2, .buffer = ub, .size = sizeof(params) },
-      };
-      WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-      bgd.layout = bgl;
-      bgd.entryCount = 3;
-      bgd.entries = ents;
-      WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev->dev, &bgd);
-
-      WGPURenderPassColorAttachment c = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-      c.view = dv;
-      c.loadOp = WGPULoadOp_Load;
-      c.storeOp = WGPUStoreOp_Store;
-      WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-      rd.colorAttachmentCount = 1;
-      rd.colorAttachments = &c;
-      WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(x->enc, &rd);
-      wgpuRenderPassEncoderSetPipeline(p, pipe);
-      wgpuRenderPassEncoderSetBindGroup(p, 0, bg, 0, NULL);
-      int x0 = MIN2(r->dstOffsets[0].x, r->dstOffsets[1].x), y0 = MIN2(r->dstOffsets[0].y, r->dstOffsets[1].y);
-      wgpuRenderPassEncoderSetViewport(p, x0, y0, abs(dw), abs(dh), 0, 1);
-      /* A flipped destination flips the source rectangle instead. */
-      if (dw < 0 || dh < 0) {
-         params[0] = dw < 0 ? params[0] + params[2] : params[0];
-         params[2] = dw < 0 ? -params[2] : params[2];
-         params[1] = dh < 0 ? params[1] + params[3] : params[1];
-         params[3] = dh < 0 ? -params[3] : params[3];
-      }
-      wgpuRenderPassEncoderDraw(p, 4, 1, 0, 0);
-      wgpuRenderPassEncoderEnd(p);
-      wgpuRenderPassEncoderRelease(p);
-      wgpuBindGroupRelease(bg);
-      wgpuBindGroupLayoutRelease(bgl);
-      wgpuSamplerRelease(smp);
-      wgpuTextureViewRelease(sv);
-      wgpuTextureViewRelease(dv);
-      wgpuBufferRelease(ub);
+      h9_blit_aspects(x, src, &r->srcSubresource, r->srcOffsets, dst, &r->dstSubresource,
+                      r->dstOffsets, info->filter);
    }
 }
 

@@ -838,7 +838,14 @@ h9_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    _mesa_hash_table_destroy(dev->clear_pipelines, NULL);
    if (dev->blit_module)
       wgpuShaderModuleRelease(dev->blit_module);
+   for (unsigned i = 0; i < ARRAY_SIZE(dev->blit_kind_modules); i++)
+      if (dev->blit_kind_modules[i])
+         wgpuShaderModuleRelease(dev->blit_kind_modules[i]);
    wgpuBindGroupLayoutRelease(dev->empty_bgl);
+   if (dev->depth_read_pipeline) {
+      wgpuComputePipelineRelease(dev->depth_read_pipeline);
+      wgpuBindGroupLayoutRelease(dev->depth_read_bgl);
+   }
    if (dev->repack_pipeline) {
       wgpuComputePipelineRelease(dev->repack_pipeline);
       if (dev->pack16_pipeline)
