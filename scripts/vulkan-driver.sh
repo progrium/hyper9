@@ -69,11 +69,7 @@ Libs: -L$dout/h9_tint -lh9_tint -Wl,-rpath,$dout/h9_tint
 PC
 
 mesa="$H9_LOCAL/src/mesa"
-[ -d "$mesa/.git" ] || git init -q "$mesa"
-if [ "$(git -C "$mesa" rev-parse -q --verify HEAD || true)" != "$MESA_REV" ]; then
-	git -C "$mesa" fetch -q --depth 1 "$MESA_REPO" "$MESA_REV"
-	git -C "$mesa" checkout -q --detach "$MESA_REV"
-fi
+"$H9_ROOT/scripts/fetch.sh" mesa >/dev/null
 git -C "$mesa" checkout -q -- meson.build meson.options src/meson.build
 git -C "$mesa" apply "$H9_ROOT/src/gpu/vulkan/mesa.patch"
 ln -sfn "$H9_ROOT/src/gpu/vulkan" "$mesa/src/h9"

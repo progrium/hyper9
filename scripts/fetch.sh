@@ -10,7 +10,7 @@
 #                                 alpine alpine-arm64 alpine-amd64
 #                                 alpine-386 iso386 isoamd64
 #                                 alpinearm64web workloads gui diod zerofs
-#                                 binaryen dawn;
+#                                 binaryen dawn mesa;
 #                                 default src, image, unicorn, and
 #                                 alpine)
 #
@@ -25,7 +25,7 @@ mkdir -p "$H9_LOCAL"/{bin,src,cache,9front,unicorn}
 
 parts=" ${*:-src image unicorn alpine} "
 for p in $parts; do
-	case $p in src|image|unicorn|alpine|alpine-arm64|alpine-amd64|alpine-386|iso386|isoamd64|alpinearm64web|workloads|gui|diod|zerofs|binaryen|dawn) ;;
+	case $p in src|image|unicorn|alpine|alpine-arm64|alpine-amd64|alpine-386|iso386|isoamd64|alpinearm64web|workloads|gui|diod|zerofs|binaryen|dawn|mesa) ;;
 	*) echo "fetch: unknown part '$p'" >&2; exit 2 ;; esac
 done
 want() { [[ $parts == *" $1 "* ]]; }
@@ -287,4 +287,11 @@ if [ -n "$dawn_target" ] && [ -f "$tarball" ]; then
 else
 	echo "dawn: $DAWN_REV (source only; scripts/dawn-build.sh builds $dawn_target)"
 fi
+fi
+
+# Mesa at the pin (MESA_REV), for the guest Vulkan driver
+# (design/vulkan-driver.md), in .local/src/mesa: scripts/vulkan-driver.sh
+# and zig build vulkan-driver apply src/gpu/vulkan/mesa.patch to it.
+if want mesa; then
+clone "$MESA_REPO" mesa "$MESA_REV"
 fi

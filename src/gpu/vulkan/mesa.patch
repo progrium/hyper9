@@ -1,5 +1,5 @@
 diff --git a/meson.build b/meson.build
-index 59d30c8..1005025 100644
+index 59d30c8..22d3a45 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -314,6 +314,7 @@ with_nouveau_vk = _vulkan_drivers.contains('nouveau')
@@ -10,6 +10,20 @@ index 59d30c8..1005025 100644
  with_any_vk = _vulkan_drivers.length() != 0
  
  with_llvm = with_llvm \
+@@ -338,6 +339,13 @@ if freedreno_kmds.length() != 0 and freedreno_kmds != [ 'msm' ] and with_freedre
+   endif
+ endif
+ 
++# The h9 driver alone, for an h9 guest, needs no DRM: the guest has none,
++# and the driver reaches the GPU over webgpu.h. Only headless builds
++# drop it, since the native ones' X11 and Wayland WSI use it.
++if _vulkan_drivers == ['h9'] and get_option('platforms') == []
++  system_has_kms_drm = false
++endif
++
+ # This has to be below the freedreno_kmds check since that can change system_has_kms_drm
+ with_gallium_kmsro = with_gallium_drm or (system_has_kms_drm and with_gallium_zink)
+ 
 diff --git a/meson.options b/meson.options
 index beb2837..541bf31 100644
 --- a/meson.options
@@ -35,7 +49,7 @@ index beb2837..541bf31 100644
 +  description : 'pkg-config name of the webgpu.h implementation the h9 Vulkan driver links: webgpu_dawn natively, webgpu_h9 in an h9 guest'
 +)
 diff --git a/src/meson.build b/src/meson.build
-index c4dece9..b61a0ad 100644
+index c4dece9..2e3585f 100644
 --- a/src/meson.build
 +++ b/src/meson.build
 @@ -124,6 +124,9 @@ endif
