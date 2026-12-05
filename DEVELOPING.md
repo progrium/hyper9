@@ -327,16 +327,29 @@ compare with lavapipe's). Build their shaders with `glslangValidator -V`.
 a build of the Vulkan CTS (`deqp-vk`), with `H9_ICD` naming the driver's
 manifest, and writes each case's result as JSON.
 
-`zig build vulkan-driver` cross-compiles the driver's Tint library,
-`libh9_tint.so`, for the guests: amd64 and arm64, against glibc (2.28
-and later) and musl, into `zig-out/vulkan-driver/<arch>-<libc>/`. It
-builds from the same Dawn checkout as `gpu-client` (`-Ddawn-src`), applies
-`src/gpu/vulkan/tint/tint.patch` to it as `scripts/vulkan-driver.sh` does,
-and makes SPIRV-Tools' tables with `src/gpu/vulkan/tint/gen_spirv_tools.py`.
+`zig build vulkan-driver` cross-compiles the driver for the guests:
+amd64 and arm64, against glibc (2.28 and later) and musl, into
+`zig-out/vulkan-driver/<arch>-<libc>/`, which holds `libvulkan_h9.so`,
+its manifest `h9_icd.<cpu>.json` (naming `/usr/lib/libvulkan_h9.so`), and
+`libh9_tint.so`. The driver finds `libh9_tint.so` and `gpu-client`'s
+`libwebgpu_h9.so`, which it builds too, beside itself. Tint builds from
+the same Dawn checkout as `gpu-client` (`-Ddawn-src`), with
+`src/gpu/vulkan/tint/tint.patch` applied as `scripts/vulkan-driver.sh`
+does, and SPIRV-Tools' tables from `src/gpu/vulkan/tint/gen_spirv_tools.py`.
 `src/gpu/vulkan/tint/sources.txt` lists the files Dawn's CMake build
 compiles for the library; after moving the Dawn pin, regenerate it from
 `ninja -C .local/vulkan-driver/dawn -t commands h9_tint`. The driver
-itself isn't cross-compiled yet.
+builds from Mesa at the pin (`scripts/fetch.sh mesa`, or `-Dmesa-src`),
+with `mesa.patch` applied, by Meson with zig cc as its cross compiler
+(`src/gpu/vulkan/mesa-cross.sh` and `zigcc.sh`), headless and without
+libdrm, in `.local/vulkan-driver/cross/<arch>-<libc>` so rebuilds are
+incremental. It needs meson, ninja, pkg-config, glslang, and Python 3
+with Mako on the build machine:
+
+```sh
+scripts/fetch.sh dawn mesa
+zig build vulkan-driver
+```
 
 ### Wayland
 

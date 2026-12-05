@@ -16,7 +16,8 @@
 #
 # The driver is .local/vulkan-driver/mesa/src/h9/driver/libvulkan_h9.so,
 # and its manifest for running from the build tree is
-# h9_devenv_icd.<cpu>.json beside it. Needs cmake, ninja, meson, clang,
+# h9_devenv_icd.<cpu>.json beside it. Needs cmake, ninja, meson (1.5 or
+# later, as Mesa requires; Ubuntu 24.04's is 1.3, so pip install it), clang,
 # glslang, and Mesa's build dependencies (python3-mako, libdrm,
 # wayland, and xcb). The first build takes about 30 minutes on 4 cores.
 #
@@ -50,7 +51,7 @@ cmake -S "$dawn" -B "$dout" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 	-DTINT_BUILD_GLSL_WRITER=OFF -DTINT_BUILD_HLSL_WRITER=OFF -DTINT_BUILD_GLSL_VALIDATOR=OFF \
 	-DDAWN_WERROR=OFF -DCMAKE_PROJECT_Dawn_INCLUDE="$H9_ROOT/src/gpu/vulkan/tint/dawn.cmake" >/dev/null
 ninja -C "$dout" webgpu_dawn h9_tint
-loader=$(ldconfig -p | awk '/libvulkan.so.1 /{print $NF; exit}')
+loader=$(ldconfig -p | awk '/libvulkan.so.1 / && !f {print $NF; f=1}')
 [ -n "$loader" ] && cp -L "$loader" "$dout/src/dawn/native/"
 
 cat >"$out/pc/webgpu_dawn.pc" <<PC
@@ -68,11 +69,7 @@ Libs: -L$dout/h9_tint -lh9_tint -Wl,-rpath,$dout/h9_tint
 PC
 
 mesa="$H9_LOCAL/src/mesa"
-[ -d "$mesa/.git" ] || git init -q "$mesa"
-if [ "$(git -C "$mesa" rev-parse -q --verify HEAD || true)" != "$MESA_REV" ]; then
-	git -C "$mesa" fetch -q --depth 1 "$MESA_REPO" "$MESA_REV"
-	git -C "$mesa" checkout -q --detach "$MESA_REV"
-fi
+"$H9_ROOT/scripts/fetch.sh" mesa >/dev/null
 git -C "$mesa" checkout -q -- meson.build meson.options src/meson.build
 git -C "$mesa" apply "$H9_ROOT/src/gpu/vulkan/mesa.patch"
 ln -sfn "$H9_ROOT/src/gpu/vulkan" "$mesa/src/h9"

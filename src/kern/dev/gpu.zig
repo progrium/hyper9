@@ -1146,9 +1146,29 @@ fn h9_gpu_revision() callconv(.c) [*:0]const u8 {
     return be.h9gpu_revision();
 }
 
+/// For Machine.deinit: waits, up to ms, for every connection's kproc to
+/// free its backend connection. The kproc frees it after the guest closes
+/// the connection, so a process can reach exit while one is still in
+/// Dawn's device teardown; a Vulkan driver's own exit-time teardown
+/// (NVIDIA's) then races it and crashes.
+fn h9_gpu_quiesce(ms: c_int) callconv(.c) void {
+    var left = ms;
+    while (left > 0) : (left -= 1) {
+        var busy = false;
+        for (&convs) |*cv| {
+            c.lock(&cv.lk);
+            if (cv.refs > 0) busy = true;
+            c.unlock(&cv.lk);
+        }
+        if (!busy) return;
+        c.osmsleep(1);
+    }
+}
+
 pub fn exportC() void {
     @export(&Device.dev, .{ .name = "gpudevtab" });
     @export(&h9_gpu_init, .{ .name = "h9_gpu_init" });
+    @export(&h9_gpu_quiesce, .{ .name = "h9_gpu_quiesce" });
     @export(&h9_gpu_backend, .{ .name = "h9_gpu_backend" });
     @export(&h9_gpu_revision, .{ .name = "h9_gpu_revision" });
 }

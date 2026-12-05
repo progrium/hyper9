@@ -210,17 +210,22 @@ pub fn program(b: *std.Build, dawn: []const u8, g: Gen, lib: *std.Build.Step.Com
     return exe;
 }
 
-// addSteps adds `gpu-client`, and returns Dawn's source for others that
-// build from it.
-pub fn addSteps(b: *std.Build) []const u8 {
+// Built is what addSteps returns for others that build on gpu-client: Dawn's
+// source, its generated headers, and libwebgpu_h9.so for each target.
+pub const Built = struct { dawn: []const u8, gen: Gen, libs: [targets.len]*std.Build.Step.Compile };
+
+// addSteps adds `gpu-client`.
+pub fn addSteps(b: *std.Build) Built {
     const step = b.step("gpu-client", "Build libwebgpu_h9, the guest's webgpu.h over Dawn Wire, and its test programs for amd64 and arm64 Linux, glibc and musl, into zig-out/gpu-client (design/gpu-device.md; -Ddawn-src)");
     const dawn = b.option([]const u8, "dawn-src", "Dawn's source at the pinned revision, for gpu-client (default .local/src/dawn)") orelse
         b.pathJoin(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, ".local/src/dawn" });
     const optimize: std.builtin.OptimizeMode = .ReleaseSmall;
     const g = generate(b, dawn);
     step.dependOn(&b.addInstallFileWithDir(b.path("src/gpu/client/h9gpu_client.h"), .{ .custom = "gpu-client/include" }, "h9gpu_client.h").step);
-    for (targets) |t| {
+    var libs: [targets.len]*std.Build.Step.Compile = undefined;
+    for (targets, 0..) |t, i| {
         const lib = library(b, dawn, g, t, optimize);
+        libs[i] = lib;
         const dest: std.Build.InstallDir = .{ .custom = b.fmt("gpu-client/{s}", .{t.dir}) };
         step.dependOn(&b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = dest }, .dylib_symlinks = false }).step);
         // Programs built for Dawn's own library load this one by its name.
@@ -231,5 +236,5 @@ pub fn addSteps(b: *std.Build) []const u8 {
             step.dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = dest } }).step);
         }
     }
-    return dawn;
+    return .{ .dawn = dawn, .gen = g, .libs = libs };
 }

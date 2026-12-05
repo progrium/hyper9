@@ -1,8 +1,9 @@
 // zig build vulkan-driver: the guest's Vulkan driver (design/vulkan-driver.md)
 // for amd64 and arm64 Linux against glibc and musl, into
-// zig-out/vulkan-driver/<arch>-<libc>/. So far that's libh9_tint.so, Tint's
-// SPIR-V to WGSL behind tint/h9_tint.h and tint/h9_xfb.h, which the driver
-// links.
+// zig-out/vulkan-driver/<arch>-<libc>/: libvulkan_h9.so, its manifest
+// h9_icd.<cpu>.json, and libh9_tint.so, Tint's SPIR-V to WGSL behind
+// tint/h9_tint.h and tint/h9_xfb.h, which the driver links along with
+// gpu-client's libwebgpu_h9.so. The driver finds both beside itself.
 //
 // Tint builds from Dawn's source at the pinned revision (-Ddawn-src, the
 // same checkout gpu-client uses): tint/sources.txt lists the files Dawn's
@@ -12,8 +13,16 @@
 // fixes h9 carries, tint/tint.patch, are applied to the checkout first, as
 // scripts/vulkan-driver.sh does. libc++ is linked statically, so the
 // library needs only libc.
+//
+// The driver builds from Mesa at the pin (-Dmesa-src, default .local/src/mesa
+// from `scripts/fetch.sh mesa`), with mesa.patch applied and src/h9 linked
+// here, by Meson with zig cc as its cross compiler (mesa-cross.sh). Meson
+// keeps its build directories in .local/vulkan-driver/cross, so a rebuild
+// is incremental; it needs meson, ninja, pkg-config, glslang, and Python 3
+// with Mako.
 const std = @import("std");
 const client = @import("../client/build.zig");
+
 
 const sources = @embedFile("tint/sources.txt");
 
@@ -73,15 +82,60 @@ pub fn tint(b: *std.Build, dawn: []const u8, gen: std.Build.LazyPath, t: client.
     return lib;
 }
 
+// patchMesa applies mesa.patch to a clean copy of the files it touches, and
+// links src/h9 to this directory, as scripts/vulkan-driver.sh does.
+fn patchMesa(b: *std.Build, mesa: []const u8) *std.Build.Step.Run {
+    const script =
+        \\git -C "$1" checkout -q -- meson.build meson.options src/meson.build &&
+        \\git -C "$1" apply "$(realpath "$2")" &&
+        \\ln -sfn "$(realpath "$3")" "$1/src/h9"
+    ;
+    const run = b.addSystemCommand(&.{ "sh", "-c", script, "sh", mesa });
+    run.addFileArg(b.path("src/gpu/vulkan/mesa.patch"));
+    run.addDirectoryArg(b.path("src/gpu/vulkan"));
+    run.has_side_effects = true;
+    return run;
+}
+
+// driver builds libvulkan_h9.so and its manifest for one target into a
+// directory.
+fn driver(b: *std.Build, mesa: *std.Build.Step.Run, mesa_src: []const u8, gpu: client.Built, t: client.Target, webgpu: *std.Build.Step.Compile, h9_tint: *std.Build.Step.Compile) std.Build.LazyPath {
+    const family = switch (t.arch) {
+        .x86_64 => "x86_64",
+        .aarch64 => "aarch64",
+        else => unreachable,
+    };
+    const run = b.addSystemCommand(&.{"sh"});
+    run.addFileArg(b.path("src/gpu/vulkan/mesa-cross.sh"));
+    run.step.dependOn(&mesa.step);
+    run.addArg(mesa_src);
+    run.addArg(b.pathJoin(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, ".local/vulkan-driver/cross", t.dir }));
+    run.addArg(b.fmt("{s}-linux-{s}{s}", .{ family, @tagName(t.abi), if (t.abi == .gnu) ".2.28" else "" }));
+    run.addArg(family);
+    run.addDirectoryArg(gpu.gen.gen.path(b, "include"));
+    run.addDirectoryArg(gpu.gen.version.path(b, "include"));
+    run.addArg(b.pathJoin(&.{ gpu.dawn, "include" }));
+    run.addDirectoryArg(webgpu.getEmittedBin().dirname());
+    run.addDirectoryArg(h9_tint.getEmittedBin().dirname());
+    // Meson tracks Mesa's and the driver's sources itself.
+    run.has_side_effects = true;
+    return run.addOutputDirectoryArg("driver");
+}
+
 // addSteps adds `vulkan-driver`.
-pub fn addSteps(b: *std.Build, dawn: []const u8) void {
-    const step = b.step("vulkan-driver", "Build the guest Vulkan driver's libh9_tint.so for amd64 and arm64 Linux, glibc and musl, into zig-out/vulkan-driver (design/vulkan-driver.md; -Ddawn-src)");
-    const gen = generate(b, dawn);
-    const patched = patch(b, dawn);
-    for (client.targets) |t| {
-        const lib = tint(b, dawn, gen, t, .ReleaseSmall);
+pub fn addSteps(b: *std.Build, gpu: client.Built) void {
+    const step = b.step("vulkan-driver", "Build the guest Vulkan driver, libvulkan_h9.so with libh9_tint.so, for amd64 and arm64 Linux, glibc and musl, into zig-out/vulkan-driver (design/vulkan-driver.md; -Ddawn-src, -Dmesa-src)");
+    const mesa = b.option([]const u8, "mesa-src", "Mesa's source at the pinned revision, for vulkan-driver (default .local/src/mesa)") orelse
+        b.pathJoin(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, ".local/src/mesa" });
+    const gen = generate(b, gpu.dawn);
+    const patched = patch(b, gpu.dawn);
+    const mesa_patched = patchMesa(b, mesa);
+    for (client.targets, gpu.libs) |t, webgpu| {
+        const lib = tint(b, gpu.dawn, gen, t, .ReleaseSmall);
         lib.step.dependOn(&patched.step);
         const dest: std.Build.InstallDir = .{ .custom = b.fmt("vulkan-driver/{s}", .{t.dir}) };
         step.dependOn(&b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = dest }, .dylib_symlinks = false }).step);
+        const out = driver(b, mesa_patched, mesa, gpu, t, webgpu, lib);
+        step.dependOn(&b.addInstallDirectory(.{ .source_dir = out, .install_dir = dest, .install_subdir = "" }).step);
     }
 }

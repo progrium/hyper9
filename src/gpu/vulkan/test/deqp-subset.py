@@ -6,6 +6,9 @@
 #
 #   deqp-subset.py <cts-build-dir> <h9|lvp> <out.json>
 #
+# LVP_ICD names the driver beneath h9 (and the lvp run's), lavapipe's by
+# default; H9_DEQP_DEVICE is deqp-vk's 1-based device to test.
+#
 # h9 runs with H9_ICD (the driver's manifest) ahead of lavapipe's, lvp on
 # lavapipe alone, for comparison.
 import random, subprocess, sys, os, re, json
@@ -29,7 +32,10 @@ for g in ['api','info','draw']:
 driver=sys.argv[2]; out=sys.argv[3]
 env=dict(os.environ)
 env['VK_DRIVER_FILES']=os.environ['H9_ICD']+':'+LVP if driver=='h9' else LVP
-dev='1'  # the first device: h9's manifest comes first
+# The first device, where h9's manifest comes first, unless the loader
+# sorts the driver beneath it ahead (a discrete GPU, LVP_ICD naming
+# NVIDIA's): then H9_DEQP_DEVICE=2.
+dev=os.environ.get('H9_DEQP_DEVICE','1')
 res={}
 import tempfile
 tmp=tempfile.mkdtemp()
