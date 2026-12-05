@@ -20,6 +20,15 @@ extern "C" {
  * (group, binding) and a sampler at (group, binding + H9_TINT_SAMPLER_OFFSET).
  * Vulkan bindings must then stay below it. */
 #define H9_TINT_SAMPLER_OFFSET 512u
+/* Integer textures sampled through a sampler read texels with textureLoad,
+ * so the shader applies the sampler's address modes itself: from a uniform
+ * array<vec4u, 250> at (group, H9_TINT_WRAP_BINDING), a u32 for each sampler
+ * binding of the group (combined samplers' at binding + H9_TINT_SAMPLER_OFFSET),
+ * holding each axis's VkSamplerAddressMode XOR 2 in three bits (so zero is
+ * clamping to the edge) and the integer border color at bit 9 (0 transparent
+ * black, 1 opaque black, 2 opaque white). */
+#define H9_TINT_WRAP_BINDING 999u
+#define H9_TINT_WRAP_SIZE 4000u
 
 enum h9_tint_stage {
    H9_TINT_STAGE_VERTEX = 0,

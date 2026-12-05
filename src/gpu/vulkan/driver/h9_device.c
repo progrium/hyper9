@@ -794,7 +794,7 @@ h9_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCrea
    WGPUBindGroupLayoutDescriptor ebgl = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
    dev->empty_bgl = wgpuDeviceCreateBindGroupLayout(dev->dev, &ebgl);
    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-   bd.size = 256;
+   bd.size = 4096; /* zeros: H9_TINT_WRAP_SIZE of them for sets without wraps */
    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage | WGPUBufferUsage_Vertex |
               WGPUBufferUsage_CopyDst;
    dev->dummy_buffer = wgpuDeviceCreateBuffer(dev->dev, &bd);
@@ -1431,6 +1431,16 @@ h9_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo,
        sd.minFilter == WGPUFilterMode_Linear && sd.mipmapFilter == WGPUMipmapFilterMode_Linear)
       sd.maxAnisotropy = (uint16_t)CLAMP(pCreateInfo->maxAnisotropy, 1.0f, 16.0f);
    s->sampler = wgpuDeviceCreateSampler(dev->dev, &sd);
+   uint32_t border = 0;
+   switch (pCreateInfo->borderColor) {
+   case VK_BORDER_COLOR_INT_OPAQUE_BLACK:
+   case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK: border = 1; break;
+   case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
+   case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE: border = 2; break;
+   default: break;
+   }
+   s->wrap = ((pCreateInfo->addressModeU ^ 2) & 7) | ((pCreateInfo->addressModeV ^ 2) & 7) << 3 |
+             ((pCreateInfo->addressModeW ^ 2) & 7) << 6 | border << 9;
    if (pCreateInfo->compareEnable) {
       sd.compare = WGPUCompareFunction_Undefined;
       s->plain = wgpuDeviceCreateSampler(dev->dev, &sd);

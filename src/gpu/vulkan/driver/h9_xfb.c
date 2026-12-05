@@ -335,6 +335,11 @@ h9_xfb_entry(struct h9_device *dev, const struct h9_xfb_draw *d, const struct h9
       set && vkb < set->layout->binding_count && set->layout->bindings[vkb].count ?
       &set->layout->bindings[vkb] : NULL;
    struct h9_descriptor *desc = bl && elem < bl->count ? &set->descriptors[bl->first + elem] : NULL;
+   if (r->binding == H9_TINT_WRAP_BINDING) {
+      e->buffer = set ? h9_set_wraps(dev, set) : dev->dummy_buffer;
+      e->size = H9_TINT_WRAP_SIZE;
+      return true;
+   }
    switch (r->type) {
    case H9_TINT_SAMPLER:
    case H9_TINT_COMPARISON_SAMPLER: {

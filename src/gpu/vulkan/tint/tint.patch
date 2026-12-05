@@ -121,7 +121,7 @@ index cf9536ff5..9490204e1 100644
                      new_member->SetMatrixStride(member->MatrixStride());
                  }
 diff --git a/src/tint/lang/spirv/reader/parser/parser.cc b/src/tint/lang/spirv/reader/parser/parser.cc
-index bc9906357..d281662d0 100644
+index bc9906357..48930e733 100644
 --- a/src/tint/lang/spirv/reader/parser/parser.cc
 +++ b/src/tint/lang/spirv/reader/parser/parser.cc
 @@ -254,6 +254,9 @@ class Parser {
@@ -234,7 +234,7 @@ index bc9906357..d281662d0 100644
              return Failure(std::string(spv::OpToString(inst.opcode())) +
                             " on a texture with sampled type " + elem->FriendlyName() +
                             " is not supported");
-@@ -3649,19 +3683,406 @@ class Parser {
+@@ -3649,19 +3683,512 @@ class Parser {
  
          auto sampled_image = Value(inst.GetSingleWordInOperand(0));
          auto* coord = Value(inst.GetSingleWordInOperand(1));
@@ -429,6 +429,57 @@ index bc9906357..d281662d0 100644
 +        AddValue(inst.result_id(), res);
 +    }
 +
++    /// h9: the binding of the sampler that the sampled image with SPIR-V id `id` combines, if
++    /// it comes straight from a module-scope variable.
++    std::optional<BindingPoint> SamplerBindingOf(uint32_t id) {
++        auto* mgr = spirv_context_->get_def_use_mgr();
++        auto* def = mgr->GetDef(id);
++        if (!def || def->opcode() != spv::Op::OpSampledImage) {
++            return std::nullopt;
++        }
++        def = mgr->GetDef(def->GetSingleWordInOperand(1));
++        if (!def || def->opcode() != spv::Op::OpLoad) {
++            return std::nullopt;
++        }
++        uint32_t var_id = def->GetSingleWordInOperand(0);
++        def = mgr->GetDef(var_id);
++        if (!def || def->opcode() != spv::Op::OpVariable) {
++            return std::nullopt;
++        }
++        auto* res = Value(var_id)->As<core::ir::InstructionResult>();
++        auto* var = res ? res->Instruction()->As<core::ir::Var>() : nullptr;
++        if (!var || !var->Attributes().binding_point) {
++            return std::nullopt;
++        }
++        return *var->Attributes().binding_point;
++    }
++
++    /// h9: the wrap word of the sampler at `bp`, from the uniform array the driver fills for
++    /// each group at binding 999: one u32 per sampler binding, with each axis's Vulkan
++    /// address mode in three bits, XORed with 2 so that 0 is clamping to the edge, and the
++    /// integer border color (0 transparent black, 1 opaque black, 2 opaque white) at bit 9.
++    core::ir::Value* SamplerWrap(BindingPoint bp) {
++        constexpr uint32_t kWrapBinding = 999;
++        if (bp.binding >= kWrapBinding) {
++            return nullptr;
++        }
++        auto* arr_ty = ty_.array(ty_.vec4u(), (kWrapBinding + 3) / 4);
++        auto* var = wrap_vars_.GetOrAdd(bp.group, [&] {
++            auto* v = b_.Var(ty_.ptr(core::AddressSpace::kUniform, arr_ty, core::Access::kRead));
++            core::IOAttributes attrs;
++            attrs.binding_point = BindingPoint{bp.group, kWrapBinding};
++            v->SetAttributes(std::move(attrs));
++            ir_.root_block->Append(v);
++            ir_.SetName(v, "h9_wrap_" + std::to_string(bp.group));
++            return v;
++        });
++        auto* p = Emitted(
++            b_.Access(ty_.ptr(core::AddressSpace::kUniform, ty_.vec4u(), core::Access::kRead),
++                      var->Result(), b_.Constant(core::u32(bp.binding / 4))));
++        auto* vec = Emitted(b_.Load(p));
++        return Emitted(b_.Access(ty_.u32(), vec, b_.Constant(core::u32(bp.binding % 4))));
++    }
++
 +    /// h9: emits an integer texture's sample as a fetch of the texel its coordinates fall in,
 +    /// clamped to the edge, at the sample's level of detail rounded (0 for implicit ones).
 +    /// @returns false if the sample's form isn't handled
@@ -602,8 +653,10 @@ index bc9906357..d281662d0 100644
 +            auto* levels = E(b_.CallExplicit<spirv::ir::BuiltinCall>(
 +                i32, spirv::BuiltinFn::kImageQueryLevels,
 +                Vector<core::ir::TemplateParameter, 1>{i32}, image));
-+            auto* r = E(b_.Call(f32, core::BuiltinFn::kFloor,
-+                                E(b_.Add(lod, b_.Constant(core::f32(0.5f))))));
++            // Vulkan's nearest level: ceil(d + 0.5) - 1.
++            auto* r = E(b_.Subtract(E(b_.Call(f32, core::BuiltinFn::kCeil,
++                                              E(b_.Add(lod, b_.Constant(core::f32(0.5f)))))),
++                                    b_.Constant(core::f32(1.0f))));
 +            // A NaN or infinite LOD converts to something; the clamp keeps it a level.
 +            level = E(b_.Convert(i32, E(b_.Call(f32, core::BuiltinFn::kClamp, r,
 +                                                b_.Constant(core::f32(0.0f)),
@@ -614,9 +667,23 @@ index bc9906357..d281662d0 100644
 +        auto* size = size_at(level);
 +        lod = level;
 +
++        // The sampler's address modes, where the driver can say them: not for cubes, whose
++        // faces clamp, nor samplers passed through functions.
++        core::ir::Value* wrap = nullptr;
++        if (!IsIntegerCube(SpirvImageOf(inst.GetSingleWordInOperand(0)))) {
++            if (auto bp = SamplerBindingOf(inst.GetSingleWordInOperand(0))) {
++                wrap = SamplerWrap(*bp);
++            }
++        }
++        auto* u32 = ty_.u32();
++        auto ci = [&](int32_t v) { return b_.Constant(core::i32(v)); };
++        auto cu = [&](uint32_t v) { return b_.Constant(core::u32(v)); };
++        core::ir::Value* outside = nullptr;
++
 +        Vector<core::ir::Value*, 4> ic;
 +        for (uint32_t i = 0; i < n; i++) {
 +            auto* sz = comp(size, i);
++            auto* hi = E(b_.Subtract(sz, ci(1)));
 +            core::ir::Value* t;
 +            if (arrayed && i == dims) {
 +                auto* c = comp(coord, i);
@@ -627,24 +694,63 @@ index bc9906357..d281662d0 100644
 +                if (offset) {
 +                    t = E(b_.Add(t, comp(offset, i)));
 +                }
++                if (wrap) {
++                    // Vulkan's wrapping operation, by the axis's mode.
++                    auto* m = E(b_.Xor(E(b_.And(E(b_.ShiftRight(wrap, cu(3 * i))), cu(7))), cu(2)));
++                    auto imod = [&](core::ir::Value* a, core::ir::Value* d) {
++                        return E(b_.Modulo(E(b_.Add(E(b_.Modulo(a, d)), d)), d));
++                    };
++                    auto* rep = imod(t, sz);
++                    auto* sz2 = E(b_.Multiply(sz, ci(2)));
++                    auto* t2 = imod(t, sz2);
++                    auto* mir = E(b_.Call(i32, core::BuiltinFn::kSelect, t2,
++                                          E(b_.Subtract(E(b_.Subtract(sz2, ci(1))), t2)),
++                                          E(b_.GreaterThanEqual(t2, sz))));
++                    auto* neg = E(b_.LessThan(t, ci(0)));
++                    auto* mce = E(b_.Call(
++                        i32, core::BuiltinFn::kSelect, t,
++                        E(b_.Negation(E(b_.Add(t, ci(1))))), neg));
++                    auto* out = E(b_.Or(neg, E(b_.GreaterThan(t, hi))));
++                    auto is = [&](uint32_t mode) { return E(b_.Equal(m, cu(mode))); };
++                    auto* border = E(b_.And(is(3), out));
++                    outside = outside ? E(b_.Or(outside, border)) : border;
++                    t = E(b_.Call(i32, core::BuiltinFn::kSelect, t, rep, is(0)));
++                    t = E(b_.Call(i32, core::BuiltinFn::kSelect, t, mir, is(1)));
++                    t = E(b_.Call(i32, core::BuiltinFn::kSelect, t, mce, is(4)));
++                }
 +            }
-+            auto* hi = E(b_.Subtract(sz, b_.Constant(core::i32(1))));
-+            t = E(b_.Call(i32, core::BuiltinFn::kClamp, t, b_.Constant(core::i32(0)), hi));
++            t = E(b_.Call(i32, core::BuiltinFn::kClamp, t, ci(0), hi));
 +            ic.Push(t);
 +        }
 +        core::ir::Value* icoord = n == 1 ? ic[0] : E(b_.Construct(ty_.vec(i32, n), ic));
 +
 +        Vector<core::ir::Value*, 4> args = {image, icoord, Literal(kLod), lod};
-+        Emit(b_.Call<spirv::ir::BuiltinCall>(Type(inst.type_id()), spirv::BuiltinFn::kImageFetch,
-+                                             args),
-+             inst.result_id());
++        auto* res_ty = Type(inst.type_id());
++        if (!outside) {
++            Emit(b_.Call<spirv::ir::BuiltinCall>(res_ty, spirv::BuiltinFn::kImageFetch, args),
++                 inst.result_id());
++            return true;
++        }
++        auto* texel = E(b_.Call<spirv::ir::BuiltinCall>(res_ty, spirv::BuiltinFn::kImageFetch, args));
++        // Clamping to the border: the integer border color.
++        auto* el = res_ty->DeepestElement();
++        auto* code = E(b_.And(E(b_.ShiftRight(wrap, cu(9))), cu(3)));
++        auto one = [&](core::ir::Value* cond) {
++            auto* o = E(b_.Call(u32, core::BuiltinFn::kSelect, cu(0), cu(1), cond));
++            return el->Is<core::type::U32>() ? o : E(b_.Convert(el, o));
++        };
++        auto* rgb = one(E(b_.Equal(code, cu(2))));
++        auto* a = one(E(b_.GreaterThanEqual(code, cu(1))));
++        auto* border = E(b_.Construct(res_ty, rgb, rgb, rgb, a));
++        auto* res = E(b_.Call(res_ty, core::BuiltinFn::kSelect, texel, border, outside));
++        AddValue(inst.result_id(), res);
 +        return true;
 +    }
 +
      bool HasLod(uint32_t mask) {
          return (mask & static_cast<uint32_t>(spv::ImageOperandsMask::Lod)) != 0;
      }
-@@ -3670,23 +4091,39 @@ class Parser {
+@@ -3670,23 +4197,39 @@ class Parser {
          auto sampled_image = Value(inst.GetSingleWordInOperand(0));
          auto* coord = Value(inst.GetSingleWordInOperand(1));
          auto* dref = Value(inst.GetSingleWordInOperand(2));
@@ -695,7 +801,7 @@ index bc9906357..d281662d0 100644
  
          Emit(b_.Call<spirv::ir::BuiltinCall>(Type(inst.type_id()), fn, args), inst.result_id());
      }
-@@ -3694,6 +4131,10 @@ class Parser {
+@@ -3694,6 +4237,10 @@ class Parser {
      void EmitImageWrite(const spvtools::opt::Instruction& inst) {
          auto* image = Value(inst.GetSingleWordInOperand(0));
          auto* coord = Value(inst.GetSingleWordInOperand(1));
@@ -706,7 +812,7 @@ index bc9906357..d281662d0 100644
          core::ir::Value* texel = Value(inst.GetSingleWordInOperand(2));
  
          // Our intrinsic has a vec4 type, which matches what WGSL expects. Instead of creating more
-@@ -3730,16 +4171,129 @@ class Parser {
+@@ -3730,16 +4277,129 @@ class Parser {
  
      void EmitImageQuery(const spvtools::opt::Instruction& inst, spirv::BuiltinFn fn) {
          auto* image = Value(inst.GetSingleWordInOperand(0));
@@ -836,7 +942,7 @@ index bc9906357..d281662d0 100644
  
          auto* ty = Type(inst.type_id());
          Emit(b_.CallExplicit<spirv::ir::BuiltinCall>(
-@@ -4669,6 +5223,28 @@ class Parser {
+@@ -4669,6 +5329,28 @@ class Parser {
      /// @param inst the SPIR-V instruction for OpAccessChain
      void EmitAccess(const spvtools::opt::Instruction& inst) {
          Vector indices = Args(inst, 3);
@@ -865,7 +971,7 @@ index bc9906357..d281662d0 100644
          auto* base = Value(inst.GetSingleWordOperand(2));
  
          if (indices.IsEmpty()) {
-@@ -4864,6 +5440,7 @@ class Parser {
+@@ -4864,6 +5546,7 @@ class Parser {
          std::optional<uint32_t> binding;
          core::Access access_mode = core::Access::kUndefined;
          core::IOAttributes io_attributes;
@@ -873,7 +979,7 @@ index bc9906357..d281662d0 100644
          auto interpolation = [&]() -> core::Interpolation& {
              // Create the interpolation field with the default values on first call.
              if (!io_attributes.interpolation.has_value()) {
-@@ -4904,6 +5481,11 @@ class Parser {
+@@ -4904,6 +5587,11 @@ class Parser {
                  case spv::Decoration::Location:
                      io_attributes.location = deco->GetSingleWordOperand(2);
                      break;
@@ -885,7 +991,7 @@ index bc9906357..d281662d0 100644
                  case spv::Decoration::NoPerspective:
                      interpolation().type = core::InterpolationType::kLinear;
                      break;
-@@ -4931,6 +5513,10 @@ class Parser {
+@@ -4931,6 +5619,10 @@ class Parser {
              }
          }
  
@@ -896,7 +1002,7 @@ index bc9906357..d281662d0 100644
          if (io_attributes.interpolation.has_value()) {
              // WGSL requires that '@interpolate(flat)' needs to be paired with '@location', however
              // SPIR-V requires all fragment shader integer Inputs are 'flat'. If the decorations do
-@@ -4965,6 +5551,34 @@ class Parser {
+@@ -4965,6 +5657,34 @@ class Parser {
              }
          }
  
@@ -931,12 +1037,14 @@ index bc9906357..d281662d0 100644
          auto* var = b_.Var(element_ty);
          if (inst.NumOperands() > 3) {
              var->SetInitializer(Value(inst.GetSingleWordOperand(3)));
-@@ -5040,6 +5654,10 @@ class Parser {
+@@ -5040,6 +5760,12 @@ class Parser {
      Hashmap<uint32_t, uint32_t, 4> max_binding;
      /// A map of binding point to the count of usages
      Hashmap<BindingPoint, uint32_t, 4> used_bindings;
 +    /// h9: the element variables of each array of buffers, by SPIR-V id
 +    Hashmap<uint32_t, Vector<core::ir::Var*, 4>, 4> buffer_arrays_;
++    /// h9: each group's sampler wrap modes (SamplerWrap).
++    Hashmap<uint32_t, core::ir::Var*, 4> wrap_vars_;
 +    /// h9: why a module can't be translated, found where a Failure can't be returned
 +    std::string h9_failure_;
  
