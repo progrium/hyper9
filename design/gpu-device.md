@@ -139,9 +139,9 @@ New flags `--gpu[=low-power]` and `--gpu-memory`, the plan line `gpu`, `Machine.
 ## Done criteria
 
 - [x] `h9 --gpu --plan ... --print` shows `#G` bound on `/dev` and the caveat, and `h9 --print` without it shows `G` masked.
-- [ ] Integration: "a Linux WebGPU program clears a texture, copies it to a buffer, maps it, and reads the color back" through `/9/dev/gpu`, with `gpu-client` mounted.
-- [ ] Integration: "a Linux WebGPU program runs a compute shader and reads the result".
-- [ ] Integration: "a write over 1 MiB to wire is one frame", with a `writeTexture` of 8 MiB checked by reading it back.
+- [x] Integration: "a Linux WebGPU program clears a texture, copies it to a buffer, maps it, and reads the color back" through `/9/dev/gpu`, with `gpu-client` mounted.
+- [x] Integration: "a Linux WebGPU program runs a compute shader and reads the result".
+- [x] Integration: "a write over 1 MiB to wire is one frame", with a `writeTexture` of 8 MiB checked by reading it back.
 - [ ] Integration: "a client with another Dawn revision is refused by version", from a 9front fixture writing `ctl` by hand.
 - [ ] Integration: "a buffer over --gpu-memory fails as out of memory, and the connection keeps working".
 - [ ] Integration: "two connections don't share a device": one's `device.Destroy()` leaves the other's work running.

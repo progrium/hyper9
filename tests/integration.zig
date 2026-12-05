@@ -7210,6 +7210,52 @@ test "a note interrupts a writer blocked on a full wire queue [gpu-device]" {
     try runGpu(&le, &.{"--gpu"}, "note");
 }
 
+// WebGPU programs through libwebgpu_h9 (src/gpu/client), the guest's
+// webgpu.h over Dawn Wire, on the Dawn server: they need an h9 built with
+// -Dgpu=dawn, zig build gpu-client's musl builds (H9_TEST_GPU_CLIENT,
+// default zig-out/gpu-client), and a Vulkan driver on Linux hosts
+// (VK_ICD_FILENAMES, such as lavapipe's).
+
+fn runGpuClient(le: *const LinuxEnv, prog: []const u8) !void {
+    const v = try runProcess(&.{ le.h9, "--version" }, null);
+    defer gpa.free(v.stdout);
+    defer gpa.free(v.stderr);
+    if (std.mem.indexOf(u8, v.stdout, "gpu: dawn ") == null) return skip("the WebGPU programs need -Dgpu=dawn", .{});
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = if (getenv(5, "H9_TEST_GPU_CLIENT")) |d|
+        try std.fmt.bufPrint(&dir_buf, "{s}/{s}-musl", .{ d, le.arch })
+    else
+        try std.fmt.bufPrint(&dir_buf, "{s}/../../gpu-client/{s}-musl", .{ std.fs.path.dirname(le.fixtures).?, le.arch });
+    std.Io.Dir.cwd().access(std.testing.io, try hostPath(dir, prog), .{}) catch return skip("no {s} at {s} (zig build gpu-client)", .{ prog, dir });
+    var g = le.*;
+    g.fixtures = dir;
+    var prog_buf: [64]u8 = undefined;
+    const r = try runLinux(&g, false, &.{ "--gpu", try std.fmt.bufPrint(&prog_buf, "/mnt/term/cwd/{s}", .{prog}) });
+    defer r.deinit();
+    errdefer std.debug.print("stdout: {s}\nstderr: {s}\n", .{ r.out, r.err });
+    var want: [64]u8 = undefined;
+    try std.testing.expect(std.mem.startsWith(u8, r.out, try std.fmt.bufPrint(&want, "{s}: ok", .{prog})));
+    try std.testing.expectEqual(0, r.code);
+}
+
+test "a Linux WebGPU program clears a texture, copies it to a buffer, maps it, and reads the color back [gpu-device]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpuClient(&le, "clear");
+}
+
+test "a Linux WebGPU program runs a compute shader and reads the result [gpu-device]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpuClient(&le, "compute");
+}
+
+test "a Linux WebGPU program's 8 MiB writeTexture crosses wire as one frame and reads back whole [gpu-device]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpuClient(&le, "bigwrite");
+}
+
 test "--dir on #L makes a Linux tree, and /dev stays devlinux's [mounts]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
