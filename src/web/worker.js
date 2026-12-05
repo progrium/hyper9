@@ -104,7 +104,7 @@ function start({ argv, env = {}, mounts = [], plan = null, tty = false, gfx: can
   }
   exec = new Worker(new URL('executor.js', import.meta.url), { type: 'module' });
   const toExec = (m, t) => exec.postMessage(m, t);
-  const mh = new MachineHost({ host, gfx, credentials: credentials ? askPage : undefined, ports, notify: toExec, log: (m) => console.log(m) });
+  const mh = new MachineHost({ host, gfx, credentials: credentials ? askPage : undefined, ports, notify: toExec, log: (m) => console.log(m), gpuUrl: new URL('gpu/h9gpu-server.mjs', import.meta.url).href });
   const fromExec = hostEndpoint(mh, toExec);
   let over = false;
   const end = (m) => {

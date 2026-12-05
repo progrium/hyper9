@@ -634,7 +634,7 @@ fn addKern(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
         kern.root_module.addCSourceFiles(.{ .root = b.path("src/host"), .files = &.{ "hostsock-wasm.c", "ipsock-wasm.c" }, .flags = flags });
     } else if (os != .windows) kern.root_module.addCSourceFiles(.{ .root = b.path("src/host"), .files = &.{ "hostsock-posix.c", "hostif-posix.c", "ipsock-posix.c" }, .flags = flags });
     addGfxSources(b, kern, gfx, if (web) .none else gpu, flags);
-    addGpuSources(b, kern, if (web) .none else gpu, flags);
+    addGpuSources(b, kern, if (web) .web else gpu, flags);
     for (kern_libs) |l| kern.root_module.addCSourceFiles(.{
         .root = b.path(b.pathJoin(&.{ drawterm, l.dir })),
         .files = l.files,
@@ -837,7 +837,7 @@ fn addWeb(b: *std.Build, optimize: std.lang.Optimize, parts: ModuleParts, gfx: G
     const dir: std.Build.InstallDir = .{ .custom = "web" };
     const all = b.step("web-install", "");
     all.dependOn(&b.addInstallFileWithDir(asyncifyWasm(b, exe, optimize, true), dir, "h9.wasm").step);
-    for ([_][]const u8{ "h9-web.js", "h9-node", "worker.js", "executor.js", "wasi-mem.js", "statictree.js", "index.html", "package.json" }) |f|
+    for ([_][]const u8{ "h9-web.js", "h9-node", "worker.js", "executor.js", "wasi-mem.js", "statictree.js", "gpu.js", "index.html", "package.json" }) |f|
         all.dependOn(&b.addInstallFileWithDir(b.path(b.pathJoin(&.{ "src/web", f })), dir, f).step);
     return .{ .exe = exe, .install = all };
 }
@@ -1024,6 +1024,10 @@ pub const Gpu = enum {
     echo,
     /// Dawn's wire server, on Metal, D3D12, or Vulkan.
     dawn,
+    /// The web host's: src/gpu/web/backend.c, which hands frames to the
+    /// page's GPU server (design/gpu-web.md). zig build web picks it
+    /// whatever -Dgpu says.
+    web,
 };
 
 /// The GPU device's backend in kern: src/gpu/echo.c (with H9GPU_NONE for
@@ -1034,6 +1038,10 @@ fn addGpuSources(b: *std.Build, kern: *std.Build.Step.Compile, gpu: Gpu, flags: 
     switch (gpu) {
         .none => m.addCSourceFiles(.{ .root = b.path("src/gpu"), .files = &.{"echo.c"}, .flags = std.mem.concat(b.allocator, []const u8, &.{ flags, &.{"-DH9GPU_NONE"} }) catch @panic("OOM") }),
         .echo => m.addCSourceFiles(.{ .root = b.path("src/gpu"), .files = &.{"echo.c"}, .flags = flags }),
+        .web => if (m.resolved_target.?.result.os.tag == .wasi)
+            m.addCSourceFiles(.{ .root = b.path("src/gpu/web"), .files = &.{"backend.c"}, .flags = flags })
+        else
+            kern.step.dependOn(&b.addFail("-Dgpu=web is the web host's backend (zig build web)").step),
         // The Dawn server (the gpu-device proposal's src/gpu/ C++), which
         // implements the same symbols.
         // src/gpu/dawn/build.zig: server.cpp, and the prebuilt Dawn from
@@ -1173,7 +1181,7 @@ fn addH9Module(b: *std.Build, p: ModuleParts, gfx: Gfx, exported: bool) H9Module
     options.addOption(bool, "jit_verify", p.jit_verify);
     options.addOption(bool, "kern", p.have_drawterm);
     options.addOption([]const u8, "gfx", @tagName(gfx));
-    options.addOption([]const u8, "gpu", @tagName(if (web) Gpu.none else p.gpu));
+    options.addOption([]const u8, "gpu", @tagName(if (web) Gpu.web else p.gpu));
     options.addOption([]const u8, "version", p.version);
     options.addOption([]const u8, "ninefront_release", pin(p.pins, "NINEFRONT_RELEASE"));
     options.addOption([]const u8, "ninefront_rev", pin(p.pins, "NINEFRONT_REV"));
@@ -1390,6 +1398,15 @@ pub fn build(b: *std.Build) void {
     web_parts.jit_verify = jit_verify_opt orelse (web_optimize == .debug or web_optimize == .safe);
     const web = addWeb(b, web_optimize, web_parts, web_gfx);
     web_step.dependOn(web.install);
+    // The web host's GPU server (design/gpu-web.md): Dawn's wire server
+    // built with Emscripten, into zig-out/web/gpu, by its script, since
+    // Zig doesn't drive emcc. It needs scripts/fetch.sh dawn and an
+    // Emscripten SDK (em++ on PATH, or EMSDK).
+    const gpu_web_step = b.step("gpu-web", "Build the web host's GPU server into zig-out/web/gpu (design/gpu-web.md)");
+    const gpu_web = b.addSystemCommand(&.{ "bash", "src/gpu/web/build.sh" });
+    gpu_web.addDirectoryArg2(b.graph.path(.install_prefix, "web/gpu"), .{ .make_absolute = true });
+    gpu_web.has_side_effects = true;
+    gpu_web_step.dependOn(&gpu_web.step);
     // The demo page's root archive, from a 386 root tree and the paths
     // src/web/root.list names; left out without one.
     const web_root = b.option([]const u8, "web-root", "386 root tree for the web host's root archive (default .local/9front/root386)") orelse
@@ -1452,6 +1469,17 @@ pub fn build(b: *std.Build) void {
     web_gfx_test.has_side_effects = true;
     web_gfx_test.expectExitCode(0);
     web_gfx_test.step.dependOn(web.install);
+    // The GPU device on the web (tests/web/gpu.mjs, design/gpu-web.md):
+    // gpu-client's Linux programs in Chromium's WebGPU. It skips without
+    // the server (zig build gpu-web), gpu-client, or the arm64 Alpine root.
+    const web_gpu_test = b.addSystemCommand(&.{ "node", "tests/web/gpu.mjs" });
+    web_gpu_test.addDirectoryArg2(b.graph.path(.install_prefix, "web"), .{ .make_absolute = true });
+    web_gpu_test.addDirectoryArg2(b.graph.path(.install_prefix, "gpu-client/arm64-musl"), .{ .make_absolute = true });
+    web_gpu_test.setCwd(b.path("."));
+    web_gpu_test.has_side_effects = true;
+    web_gpu_test.expectExitCode(0);
+    web_gpu_test.step.dependOn(web.install);
+    b.step("web-gpu-test", "Run gpu-client's Linux WebGPU programs on the web host in Chromium (design/gpu-web.md; needs zig build gpu-web gpu-client and scripts/fetch.sh alpine-arm64)").dependOn(&web_gpu_test.step);
     const web_test_step = b.step("web-test", "Run the web host's demo page, its canvas cases, and the namespace kernel's machine cases in Chromium with Playwright (needs a 386 root for root.h9a)");
     web_test_step.dependOn(&web_test.step);
 
@@ -1464,7 +1492,7 @@ pub fn build(b: *std.Build) void {
     ns_step.dependOn(&b.addInstallFileWithDir(asyncifyWasm(b, ns_web, optimize, false), ns_dir, "h9ns.wasm").step);
     for ([_][]const u8{ "h9ns.js", "h9ns-worker.js" }) |f|
         ns_step.dependOn(&b.addInstallFileWithDir(b.path(b.pathJoin(&.{ "src/web", f })), ns_dir, f).step);
-    for ([_][]const u8{ "h9-web.js", "wasi-mem.js", "statictree.js" }) |f|
+    for ([_][]const u8{ "h9-web.js", "wasi-mem.js", "statictree.js", "gpu.js" }) |f|
         ns_step.dependOn(&b.addInstallFileWithDir(b.path(b.pathJoin(&.{ "src/web", f })), ns_dir, f).step);
     const ns_lib = addNsKernel(b, target, optimize, false, ns_hostfs);
     ns_step.dependOn(&b.addInstallArtifact(ns_lib.artifact, .{ .dest_dir = .{ .override = ns_dir } }).step);

@@ -831,7 +831,7 @@ pub fn compile(arena: std.mem.Allocator, in: Inputs, pol: Policy, err_msg: *[]co
     };
     // The GPU device (design/gpu-device.md): /dev/gpu, and /9/dev/gpu
     // for a Linux program.
-    if (in.gpu != null and !web) try binds.append(arena, .{ .from = "#G", .to = "/dev", .flag = .after, .note = "the host's GPU, under --gpu" });
+    if (in.gpu != null) try binds.append(arena, .{ .from = "#G", .to = "/dev", .flag = .after, .note = if (web) "the page's WebGPU, under --gpu" else "the host's GPU, under --gpu" });
     try binds.append(arena, .{ .from = "#e", .to = "/env", .create = true, .optional = true });
     try binds.append(arena, .{ .from = "#d", .to = "/fd", .optional = true });
     try binds.append(arena, .{ .from = "#p", .to = "/proc", .optional = true });
@@ -986,8 +986,9 @@ pub fn compile(arena: std.mem.Allocator, in: Inputs, pol: Policy, err_msg: *[]co
     // Without a window, a guest can neither open one nor reach the screen
     // another machine in the process has.
     if (in.gfx == null) try devmask.appendSlice(arena, "bim");
-    // The GPU only with --gpu, and never on the web host (design/gpu-device.md).
-    if (in.gpu == null or web) try devmask.append(arena, 'G');
+    // The GPU only with --gpu (design/gpu-device.md); on the web host,
+    // the page's WebGPU (design/gpu-web.md).
+    if (in.gpu == null) try devmask.append(arena, 'G');
     if (!children) try devmask.appendSlice(arena, machine_dev);
 
     var enforces: CapSet = .initMany(&.{ .@"env.scrub", .@"ipc.restrict", .@"kernel.isolation", .@"fs.write.scope" });
@@ -1076,7 +1077,7 @@ pub fn compile(arena: std.mem.Allocator, in: Inputs, pol: Policy, err_msg: *[]co
             try caveats.append(arena, "the guest can draw anything in its window, including what looks like a host dialog");
         }
     }
-    if (in.gpu != null and !web) try caveats.append(arena, "the guest reaches the host's GPU driver through Dawn's validation, as a web page does");
+    if (in.gpu != null) try caveats.append(arena, if (web) "the guest reaches the browser's WebGPU, with the page's own limits" else "the guest reaches the host's GPU driver through Dawn's validation, as a web page does");
     if (pol.host_fs) try caveats.append(arena, "--host-fs exposes the whole host filesystem");
     var serve_plan = in.serve;
     if (serve_plan) |*sv| {
@@ -1115,7 +1116,7 @@ pub fn compile(arena: std.mem.Allocator, in: Inputs, pol: Policy, err_msg: *[]co
         .root_overlay = root_overlay,
         .nameservers = nameservers.items,
         .gfx = in.gfx,
-        .gpu = if (web) null else in.gpu,
+        .gpu = in.gpu,
         .serve = serve_plan,
     };
 }
