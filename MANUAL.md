@@ -2242,7 +2242,7 @@ directories h9 provides on top:
 | `/tmp` | The machine's private `/tmp`, the same files a 9front program sees there |
 | `/mnt/term` | The shared host paths; your cwd is `/mnt/term/cwd`, and programs start in it |
 | `/dev` | `null`, `zero`, `full`, `random`, `urandom`, `tty` (the console, or the session's pty), `stdin`, `stdout`, `stderr`, `fd`, `ptmx` and `pts` (pseudoterminals), and `shm`, a private in-memory directory as a tmpfs would be |
-| `/proc`, `/sys` | What libc, busybox, Python, and htop read: `cpuinfo` (following `--cpus`), `meminfo`, `mounts`, and per-process `stat`, `status`, `maps`, `cmdline`, `exe`, `fd`, and `task`. A 9front process that names itself (libthread's `threadsetname`) shows that name to `ps`, `top`, and htop |
+| `/proc`, `/sys` | What libc, busybox, Python, and htop read: `cpuinfo` (following `--cpus`), `meminfo`, `mounts`, and per-process `stat`, `status`, `maps`, `cmdline`, `exe`, `fd`, `task`, and `oom_score_adj`, which takes writes and changes nothing. A 9front process that names itself (libthread's `threadsetname`) shows that name to `ps`, `top`, and htop |
 | `/etc/resolv.conf` | Your host's DNS servers, when the root has none |
 
 A Linux program's symlinks resolve from its own `/`, the Linux view, as
@@ -2354,6 +2354,8 @@ Silicon Mac, runs only on the emulator, and much more slowly.
 
 - Job-control stops: `SIGSTOP` and `SIGTSTP` are ignored, and a terminal
   resize doesn't send `SIGWINCH`.
+- File change notification: `inotify_init` fails with `ENOSYS`, so GLib,
+  Chromium, and editors fall back to polling or go without.
 - Hard links: `link` copies the file, since 9P has none, so the two names
   don't share later writes. `git clone` of a local repository needs
   `--no-hardlinks`.
