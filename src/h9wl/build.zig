@@ -95,7 +95,7 @@ fn addArch(b: *std.Build, step: *std.Build.Step, a: Arch, root_path: []const u8,
 
     const t = b.createModule(.{ .target = target, .optimize = .ReleaseSafe, .link_libc = true });
     t.addCSourceFiles(.{ .root = b.path("src/h9wl"), .files = &.{"test/wlfill.c"}, .flags = &flags });
-    t.addCSourceFiles(.{ .root = b.path("src/h9wl/proto"), .files = &.{"xdg-shell-protocol.c"}, .flags = &flags });
+    t.addCSourceFiles(.{ .root = b.path("src/h9wl/proto"), .files = &.{ "xdg-shell-protocol.c", "xdg-decoration-unstable-v1-protocol.c" }, .flags = &flags });
     t.addIncludePath(.{ .cwd_relative = inc });
     t.addLibraryPath(.{ .cwd_relative = lib });
     t.linkSystemLibrary("wayland-client", .{ .use_pkg_config = .no });

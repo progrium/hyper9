@@ -365,6 +365,38 @@ h9_gfx_exit(int code)
  * buffer of *np bytes the caller frees, taken under drawlock, so it's one
  * consistent frame. nil, with the reason in *err, if there's none.
  */
+#ifdef H9_PRESENT
+static uchar*
+presentshot(long *np)
+{
+	Rectangle r;
+	uchar *buf;
+	long n;
+	int hdr;
+
+	qlock(&drawlock);
+	if(gscreen == nil || gscreen->chan != XRGB32){
+		qunlock(&drawlock);
+		return nil;
+	}
+	r = gscreen->r;
+	qunlock(&drawlock);
+	hdr = 5*12;
+	n = hdr + 4L*Dx(r)*Dy(r);
+	if((buf = malloc(n+1)) == nil)
+		return nil;
+	snprint((char*)buf, hdr+1, "%11s %11d %11d %11d %11d ",
+		"x8r8g8b8", 0, 0, Dx(r), Dy(r));
+	/* Not under drawlock: the presenter's kproc takes it to upload. */
+	if(h9_present_readback(buf+hdr, n-hdr) < 0){
+		free(buf);
+		return nil;
+	}
+	*np = n;
+	return buf;
+}
+#endif
+
 uchar*
 h9_gfx_screenshot(long *np, char **err)
 {
@@ -376,6 +408,13 @@ h9_gfx_screenshot(long *np, char **err)
 	int hdr;
 
 	buf = nil;
+#ifdef H9_PRESENT
+	/* On the headless screen, the presenter's last frame, which is what
+	 * the screen shows: a scanout client's frames (design/gpu-screen.md)
+	 * never reach gscreen. */
+	if(h9_gfx_headless_open() && h9_present_active() && (buf = presentshot(np)) != nil)
+		return buf;
+#endif
 	qlock(&drawlock);
 	if((i = gscreen) == nil){
 		*err = "no frame buffer";

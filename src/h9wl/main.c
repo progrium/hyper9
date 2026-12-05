@@ -428,6 +428,10 @@ static void send_configure(struct xdgsurf *x, int w, int h) {
 			uint32_t *st = wl_array_add(&states, sizeof *st);
 			*st = XDG_TOPLEVEL_STATE_MAXIMIZED;
 		}
+		if (server.resizing == x) {
+			uint32_t *st = wl_array_add(&states, sizeof *st);
+			*st = XDG_TOPLEVEL_STATE_RESIZING;
+		}
 		xdg_toplevel_send_configure(x->role_res, w, h, &states);
 		wl_array_release(&states);
 	}
@@ -435,12 +439,13 @@ static void send_configure(struct xdgsurf *x, int w, int h) {
 	xdg_surface_send_configure(x->res, x->configure_serial);
 }
 
-static void place_popup(struct xdgsurf *x) {
-	// The anchor point on the anchor rect, then the popup grows away from
-	// it in the gravity's direction.
+// popup_at is where a popup of x's size goes, relative to its parent's
+// geometry, for an anchor edge and a gravity: the anchor point on the anchor
+// rect, then the popup grows away from it in the gravity's direction.
+static void popup_at(struct xdgsurf *x, uint32_t anchor, uint32_t gravity, int *ox, int *oy) {
 	struct box a = x->anchor;
 	int ax = a.x + a.w / 2, ay = a.y + a.h / 2;
-	switch (x->panchor) {
+	switch (anchor) {
 	case XDG_POSITIONER_ANCHOR_TOP: ay = a.y; break;
 	case XDG_POSITIONER_ANCHOR_BOTTOM: ay = a.y + a.h; break;
 	case XDG_POSITIONER_ANCHOR_LEFT: ax = a.x; break;
@@ -451,7 +456,7 @@ static void place_popup(struct xdgsurf *x) {
 	case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: ax = a.x + a.w, ay = a.y + a.h; break;
 	}
 	int px = ax - x->pw / 2, py = ay - x->ph / 2;
-	switch (x->pgravity) {
+	switch (gravity) {
 	case XDG_POSITIONER_GRAVITY_TOP: py = ay - x->ph; break;
 	case XDG_POSITIONER_GRAVITY_BOTTOM: py = ay; break;
 	case XDG_POSITIONER_GRAVITY_LEFT: px = ax - x->pw; break;
@@ -461,12 +466,80 @@ static void place_popup(struct xdgsurf *x) {
 	case XDG_POSITIONER_GRAVITY_TOP_RIGHT: px = ax, py = ay - x->ph; break;
 	case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT: px = ax, py = ay; break;
 	}
-	px += x->ox;
-	py += x->oy;
-	// Relative to the parent's geometry; x->x, x->y are absolute.
-	x->x = (x->parent ? x->parent->x : 0) + px;
-	x->y = (x->parent ? x->parent->y : 0) + py;
+	*ox = px + x->ox;
+	*oy = py + x->oy;
+}
+
+// Anchors and gravities share their values, so one flip serves both.
+static uint32_t flip_x(uint32_t v) {
+	switch (v) {
+	case XDG_POSITIONER_ANCHOR_LEFT: return XDG_POSITIONER_ANCHOR_RIGHT;
+	case XDG_POSITIONER_ANCHOR_RIGHT: return XDG_POSITIONER_ANCHOR_LEFT;
+	case XDG_POSITIONER_ANCHOR_TOP_LEFT: return XDG_POSITIONER_ANCHOR_TOP_RIGHT;
+	case XDG_POSITIONER_ANCHOR_TOP_RIGHT: return XDG_POSITIONER_ANCHOR_TOP_LEFT;
+	case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT: return XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT;
+	case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: return XDG_POSITIONER_ANCHOR_BOTTOM_LEFT;
+	}
+	return v;
+}
+
+static uint32_t flip_y(uint32_t v) {
+	switch (v) {
+	case XDG_POSITIONER_ANCHOR_TOP: return XDG_POSITIONER_ANCHOR_BOTTOM;
+	case XDG_POSITIONER_ANCHOR_BOTTOM: return XDG_POSITIONER_ANCHOR_TOP;
+	case XDG_POSITIONER_ANCHOR_TOP_LEFT: return XDG_POSITIONER_ANCHOR_BOTTOM_LEFT;
+	case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT: return XDG_POSITIONER_ANCHOR_TOP_LEFT;
+	case XDG_POSITIONER_ANCHOR_TOP_RIGHT: return XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT;
+	case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: return XDG_POSITIONER_ANCHOR_TOP_RIGHT;
+	}
+	return v;
+}
+
+// How far [p, p+n) sticks out of [0, max).
+static int overflow(int p, int n, int max) { return (p < 0 ? -p : 0) + (p + n > max ? p + n - max : 0); }
+
+// place_popup positions a popup and, where it would leave the screen,
+// applies the adjustments the client allowed, in the protocol's order:
+// flip, then slide, then resize.
+static void place_popup(struct xdgsurf *x) {
+	int bx = x->parent ? x->parent->x : 0, by = x->parent ? x->parent->y : 0;
+	int W = server.mode.w, H = server.mode.h;
+	int px, py, fx, fy;
+	popup_at(x, x->panchor, x->pgravity, &px, &py);
+	uint32_t c = x->pconstraint;
+	if ((c & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X) && overflow(bx + px, x->pw, W)) {
+		popup_at(x, flip_x(x->panchor), flip_x(x->pgravity), &fx, &fy);
+		if (overflow(bx + fx, x->pw, W) < overflow(bx + px, x->pw, W)) px = fx;
+	}
+	if ((c & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y) && overflow(by + py, x->ph, H)) {
+		popup_at(x, flip_y(x->panchor), flip_y(x->pgravity), &fx, &fy);
+		if (overflow(by + fy, x->ph, H) < overflow(by + py, x->ph, H)) py = fy;
+	}
+	if (c & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X) {
+		if (bx + px + x->pw > W) px = W - x->pw - bx;
+		if (bx + px < 0) px = -bx;
+	}
+	if (c & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y) {
+		if (by + py + x->ph > H) py = H - x->ph - by;
+		if (by + py < 0) py = -by;
+	}
+	if (c & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X) {
+		if (bx + px < 0) x->pw += bx + px, px = -bx;
+		if (bx + px + x->pw > W) x->pw = W - bx - px;
+		if (x->pw < 1) x->pw = 1;
+	}
+	if (c & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y) {
+		if (by + py < 0) x->ph += by + py, py = -by;
+		if (by + py + x->ph > H) x->ph = H - by - py;
+		if (x->ph < 1) x->ph = 1;
+	}
+	x->x = bx + px;
+	x->y = by + py;
 	if (x->role_res) xdg_popup_send_configure(x->role_res, px, py, x->pw, x->ph);
+}
+
+static uint32_t deco_mode(struct xdgsurf *x) {
+	return x->ssd ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
 }
 
 static void xdg_commit(struct xdgsurf *x) {
@@ -480,7 +553,7 @@ static void xdg_commit(struct xdgsurf *x) {
 		// pick its size.
 		x->configured = true;
 		if (x->role == XDG_TOPLEVEL) {
-			if (x->deco) zxdg_toplevel_decoration_v1_send_configure(x->deco, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+			if (x->deco) zxdg_toplevel_decoration_v1_send_configure(x->deco, deco_mode(x));
 			if (x->fullscreen) send_configure(x, server.mode.w, server.mode.h);
 			else if (x->maximized) send_configure(x, server.mode.w, server.mode.h - (x->ssd ? TITLE_H : 0));
 			else send_configure(x, 0, 0);
@@ -508,6 +581,12 @@ static void xdg_commit(struct xdgsurf *x) {
 			}
 			focus_toplevel(x);
 		}
+	} else if (s && s->mapped && server.resizing == x) {
+		// Dragging the left or top edge moves the window by what it grew.
+		struct box f = server.resize_from;
+		int gw = x->geom_set ? x->geom.w : s->w, gh = x->geom_set ? x->geom.h : s->h;
+		if (server.resize_edges & XDG_TOPLEVEL_RESIZE_EDGE_LEFT) x->x = f.x + f.w - gw;
+		if (server.resize_edges & XDG_TOPLEVEL_RESIZE_EDGE_TOP) x->y = f.y + f.h - gh;
 	} else if (s && !s->mapped && x->mapped) {
 		x->mapped = false;
 		if (server.kbd_focus == s) seat_kbd_focus(NULL);
@@ -539,7 +618,41 @@ static void toplevel_move(struct wl_client *c, struct wl_resource *r, struct wl_
 	server.move_dy = (int)server.cy - x->y;
 }
 
-static void toplevel_resize(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t serial, uint32_t edges) {}
+// An interactive resize, from a client that draws its own frame: while a
+// button is held, the pointer's motion becomes configures of the new size,
+// and the edges opposite the dragged ones stay put (xdg_commit).
+static void toplevel_resize(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t serial, uint32_t edges) {
+	struct xdgsurf *x = xdg_from(r);
+	if (!x || !server.buttons || !x->mapped || !x->surface || x->fullscreen || x->maximized) return;
+	if (edges == XDG_TOPLEVEL_RESIZE_EDGE_NONE) return;
+	server.resizing = x;
+	server.resize_edges = edges;
+	server.resize_cx = (int)server.cx;
+	server.resize_cy = (int)server.cy;
+	server.resize_from = (struct box){x->x, x->y, x->geom_set ? x->geom.w : x->surface->w, x->geom_set ? x->geom.h : x->surface->h};
+	send_configure(x, server.resize_from.w, server.resize_from.h);
+}
+
+void resize_motion(double px, double py) {
+	struct xdgsurf *x = server.resizing;
+	uint32_t e = server.resize_edges;
+	int dx = (int)px - server.resize_cx, dy = (int)py - server.resize_cy;
+	int w = server.resize_from.w, h = server.resize_from.h;
+	if (e & XDG_TOPLEVEL_RESIZE_EDGE_RIGHT) w += dx;
+	if (e & XDG_TOPLEVEL_RESIZE_EDGE_LEFT) w -= dx;
+	if (e & XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM) h += dy;
+	if (e & XDG_TOPLEVEL_RESIZE_EDGE_TOP) h -= dy;
+	if (w < 64) w = 64;
+	if (h < 32) h = 32;
+	send_configure(x, w, h);
+}
+
+void resize_end(void) {
+	struct xdgsurf *x = server.resizing;
+	if (!x) return;
+	server.resizing = NULL;
+	if (x->configured) send_configure(x, 0, 0);
+}
 static void toplevel_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {}
 
 static void toplevel_set_maximized(struct wl_client *c, struct wl_resource *r) {
@@ -592,6 +705,7 @@ static void role_gone(struct wl_resource *r) {
 	wl_list_remove(&x->link);
 	wl_list_init(&x->link);
 	if (server.moving == x) server.moving = NULL;
+	if (server.resizing == x) server.resizing = NULL;
 	if (x->surface && server.kbd_focus == x->surface) seat_kbd_focus(NULL);
 	// Popups of this one go too.
 	struct xdgsurf *p;
@@ -614,7 +728,7 @@ static const struct xdg_popup_interface popup_impl = {popup_destroy_req, popup_g
 struct positioner {
 	struct box anchor;
 	int w, h, ox, oy;
-	uint32_t anchor_edge, gravity;
+	uint32_t anchor_edge, gravity, constraint;
 };
 
 static void pos_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
@@ -628,7 +742,7 @@ static void pos_set_anchor_rect(struct wl_client *c, struct wl_resource *r, int3
 }
 static void pos_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a) { ((struct positioner *)wl_resource_get_user_data(r))->anchor_edge = a; }
 static void pos_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g) { ((struct positioner *)wl_resource_get_user_data(r))->gravity = g; }
-static void pos_set_constraint(struct wl_client *c, struct wl_resource *r, uint32_t v) {}
+static void pos_set_constraint(struct wl_client *c, struct wl_resource *r, uint32_t v) { ((struct positioner *)wl_resource_get_user_data(r))->constraint = v; }
 static void pos_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
 	struct positioner *p = wl_resource_get_user_data(r);
 	p->ox = x, p->oy = y;
@@ -653,6 +767,7 @@ static void apply_positioner(struct xdgsurf *x, struct wl_resource *pos) {
 	x->oy = p->oy;
 	x->panchor = p->anchor_edge;
 	x->pgravity = p->gravity;
+	x->pconstraint = p->constraint;
 }
 
 static void popup_reposition(struct wl_client *c, struct wl_resource *r, struct wl_resource *pos, uint32_t token) {
@@ -710,6 +825,7 @@ static void xdgsurf_gone(struct wl_resource *r) {
 		wl_list_remove(&x->link);
 		if (server.moving == x) server.moving = NULL;
 	}
+	if (server.resizing == x) server.resizing = NULL;
 	struct xdgsurf *p;
 	wl_list_for_each(p, &server.popups, link) if (p->parent == x) p->parent = NULL;
 	if (x->deco) wl_resource_set_user_data(x->deco, NULL);
@@ -766,18 +882,25 @@ static void bind_wm(struct wl_client *c, void *data, uint32_t version, uint32_t 
 	if (r) wl_resource_set_implementation(r, &wm_impl, NULL, NULL);
 }
 
-// ---- xdg-decoration: windows get h9wl's title bar ----
+// ---- xdg-decoration: windows get h9wl's title bar unless they draw their own ----
 
 static void deco_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
 
 static void deco_set_mode(struct wl_client *c, struct wl_resource *r, uint32_t mode) {
 	struct xdgsurf *x = wl_resource_get_user_data(r);
 	if (!x) return;
-	zxdg_toplevel_decoration_v1_send_configure(r, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-	if (x->configured) send_configure(x, 0, 0);
+	// A client that draws its own frame (Chromium, by default) gets its
+	// way; any other mode, or none, is h9wl's title bar.
+	bool ssd = mode != ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+	if (x->mapped && ssd != x->ssd && !x->fullscreen && !x->maximized) x->y += ssd ? TITLE_H : -TITLE_H;
+	x->ssd = ssd;
+	schedule_repaint();
+	if (!x->configured) return;  // the initial configure answers it
+	zxdg_toplevel_decoration_v1_send_configure(r, deco_mode(x));
+	send_configure(x, 0, 0);
 }
 
-static void deco_unset_mode(struct wl_client *c, struct wl_resource *r) { deco_set_mode(c, r, 0); }
+static void deco_unset_mode(struct wl_client *c, struct wl_resource *r) { deco_set_mode(c, r, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE); }
 
 static const struct zxdg_toplevel_decoration_v1_interface deco_impl = {deco_destroy, deco_set_mode, deco_unset_mode};
 
