@@ -15,7 +15,8 @@
 #                                 alpine)
 #
 # alpine is all three alpine-<arch> roots. alpinearm64web needs
-# alpine-arm64 and workloads and gui need alpine-amd64, so each fetches it.
+# alpine-arm64 and workloads need alpine-amd64, so each fetches it, and
+# gui needs both alpine-amd64 and alpine-arm64.
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 . "$H9_ROOT/scripts/pins.sh"
@@ -32,7 +33,7 @@ want() { [[ $parts == *" $1 "* ]]; }
 want alpine && parts+="alpine-arm64 alpine-amd64 alpine-386 "
 want alpinearm64web && parts+="alpine-arm64 "
 want workloads && parts+="alpine-amd64 "
-want gui && parts+="alpine-amd64 "
+want gui && parts+="alpine-amd64 alpine-arm64 "
 
 # clone repo dir [rev]: a shallow clone at rev, or tracking the default
 # branch if rev is empty.
@@ -170,28 +171,33 @@ fi
 echo "linux/workloads-amd64: $(echo "$WORKLOADS_AMD64_PKGS" | awk 'NF{n++} END{print n " packages"}')"
 fi
 
-# h9wl's Linux root (design/wayland-compositor.md): the amd64 Alpine root
-# with Wayland, xkbcommon, Xwayland, and xterm unpacked over a copy of it.
-# zig build h9wl links against its libraries and headers.
+# h9wl's Linux roots (design/wayland-compositor.md): each Alpine root
+# with Wayland, xkbcommon, Xwayland, and xterm unpacked over a copy of it,
+# gui-amd64 and gui-arm64. zig build h9wl links against their libraries
+# and headers.
+gui_root() { # arch apk-arch packages
+	local dir="$H9_LOCAL/linux/gui-$1" stamp
+	stamp=$(echo "$3" | shasum -a 256 | cut -d' ' -f1)
+	if [ "$(cat "$dir/.h9-stamp" 2>/dev/null || true)" != "$stamp" ]; then
+		rm -rf "$dir" "$dir.tmp"
+		cp -a "$H9_LOCAL/linux/alpine-$1" "$dir.tmp"
+		echo "$3" | while read -r repo f sha; do
+			[ -n "$f" ] || continue
+			apk="$H9_LOCAL/cache/$f"
+			curl -fsSL --retry 3 -o "$apk" "$ALPINE_PKG_BASE/$repo/$2/$f"
+			echo "$sha  $apk" | shasum -a 256 -c --quiet
+			tar -xzf "$apk" -C "$dir.tmp" --exclude='.SIGN.*' --exclude=.PKGINFO 2>&1 |
+				{ grep -v 'unknown extended header keyword' >&2 || true; }
+			rm -f "$apk"
+		done
+		echo "$stamp" >"$dir.tmp/.h9-stamp"
+		mv "$dir.tmp" "$dir"
+	fi
+	echo "linux/gui-$1: $(echo "$3" | awk 'NF{n++} END{print n " packages"}')"
+}
 if want gui; then
-dir="$H9_LOCAL/linux/gui-amd64"
-stamp=$(echo "$GUI_AMD64_PKGS" | shasum -a 256 | cut -d' ' -f1)
-if [ "$(cat "$dir/.h9-stamp" 2>/dev/null || true)" != "$stamp" ]; then
-	rm -rf "$dir" "$dir.tmp"
-	cp -a "$H9_LOCAL/linux/alpine-amd64" "$dir.tmp"
-	echo "$GUI_AMD64_PKGS" | while read -r repo f sha; do
-		[ -n "$f" ] || continue
-		apk="$H9_LOCAL/cache/$f"
-		curl -fsSL --retry 3 -o "$apk" "$ALPINE_PKG_BASE/$repo/x86_64/$f"
-		echo "$sha  $apk" | shasum -a 256 -c --quiet
-		tar -xzf "$apk" -C "$dir.tmp" --exclude='.SIGN.*' --exclude=.PKGINFO 2>&1 |
-			{ grep -v 'unknown extended header keyword' >&2 || true; }
-		rm -f "$apk"
-	done
-	echo "$stamp" >"$dir.tmp/.h9-stamp"
-	mv "$dir.tmp" "$dir"
-fi
-echo "linux/gui-amd64: $(echo "$GUI_AMD64_PKGS" | awk 'NF{n++} END{print n " packages"}')"
+gui_root amd64 x86_64 "$GUI_AMD64_PKGS"
+gui_root arm64 aarch64 "$GUI_ARM64_PKGS"
 fi
 
 # diod for the [dotl] cases: Ubuntu's packages, each checked against its

@@ -3003,18 +3003,24 @@ test "scanout's claim shows its frames on the headless screen until it's release
 // h9wl (design/wayland-compositor.md): a Linux guest's Wayland compositor
 // on scanout. zig build present runs these on a -Dgpu=dawn build, with
 // h9wl from zig build h9wl in H9_TEST_H9WL and its Linux root from
-// scripts/fetch.sh gui.
+// scripts/fetch.sh gui, for the host's architecture: amd64 on x86_64 hosts
+// and arm64 on arm64 ones, where the hypervisor runs it.
+
+/// h9wl's and its Linux root's architecture: the host's.
+const h9wl_arm64 = builtin.cpu.arch == .aarch64;
 
 /// h9wl's directory and its Linux root, or null to skip.
 fn h9wlPaths(buf: *[2][std.fs.max_path_bytes]u8) !?[2][]const u8 {
-    if (!std.mem.eql(u8, h9.build_info.gpu, "dawn") or builtin.cpu.arch != .x86_64) return null;
+    if (!std.mem.eql(u8, h9.build_info.gpu, "dawn")) return null;
+    if (builtin.cpu.arch != .x86_64 and !h9wl_arm64) return null;
     if (!gfx.has_headless or !gfx.present.active()) return null;
     var map = try std.testing.environ.createMap(std.testing.allocator);
     defer map.deinit();
     const dir = map.get("H9_TEST_H9WL") orelse return null;
     const lr = map.get("H9_TEST_LINUX_ROOT") orelse return null;
-    const d = try std.fmt.bufPrint(&buf[0], "{s}", .{dir});
-    const r = try std.fmt.bufPrint(&buf[1], "{s}/gui-amd64", .{lr});
+    const a = if (h9wl_arm64) "arm64" else "amd64";
+    const d = try std.fmt.bufPrint(&buf[0], "{s}/{s}-musl", .{ dir, a });
+    const r = try std.fmt.bufPrint(&buf[1], "{s}/gui-{s}", .{ lr, a });
     var cb: [std.fs.max_path_bytes + 16]u8 = undefined;
     std.Io.Dir.cwd().access(std.testing.io, try std.fmt.bufPrint(&cb, "{s}/h9wl", .{d}), .{}) catch return null;
     std.Io.Dir.cwd().access(std.testing.io, try std.fmt.bufPrint(&cb, "{s}/usr/bin/Xwayland", .{r}), .{}) catch return null;
@@ -3034,9 +3040,11 @@ fn startH9wlWith(g: *GfxRun, paths: [2][]const u8, cmd: []const u8, prog: []cons
     const script = try std.fmt.bufPrint(&sb, "export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR; cd /mnt/term/cwd && exec env {s} -- {s}", .{ cmd, prog });
     g.script_buf = sb;
     g.script_argv = .{ "sh", "-c", g.script_buf[0..script.len] };
-    // sud on Linux; elsewhere (an Intel Mac) the emulator runs amd64.
-    const kind: engine.Choice = if (builtin.os.tag == .linux) .sud else .hcpu;
-    return g.start(kind, .{ .guest = "/bin/sh", .argv = &g.script_argv, .linux_root = paths[1], .cwd = paths[0], .arch = .amd64, .gpu = true, .timeout_s = 60 });
+    // arm64 on the host's hypervisor (HVF or KVM); amd64 with sud on
+    // Linux, and elsewhere (an Intel Mac) the emulator.
+    const kind: engine.Choice = if (h9wl_arm64) .auto else if (builtin.os.tag == .linux) .sud else .hcpu;
+    const arch: engine.Arch = if (h9wl_arm64) .arm64 else .amd64;
+    return g.start(kind, .{ .guest = "/bin/sh", .argv = &g.script_argv, .linux_root = paths[1], .cwd = paths[0], .arch = arch, .gpu = true, .timeout_s = 60 });
 }
 
 /// Waits up to `ms` for the screen's pixel at x, y to be `want`.
@@ -3093,6 +3101,8 @@ test "an X11 program's window shows through Xwayland [wayland-compositor]" {
 test "a WebGPU client's frames reach h9wl through h9_gpu_buffer_v1, with no upload [wayland-compositor]" {
     var pb: [2][std.fs.max_path_bytes]u8 = undefined;
     const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    // It needs gpu-sharing's export, which macOS (IOSurface) doesn't have yet.
+    if (builtin.os.tag == .macos) return error.SkipZigTest;
     var g: GfxRun = .{};
     defer g.deinit();
     // wlgpu shows two exported textures in turn; H9WL_DEBUG logs every
