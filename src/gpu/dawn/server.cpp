@@ -733,8 +733,14 @@ h9gpu_conn* h9gpu_conn_new(const h9gpu_conn_config* cfg, char* err, size_t nerr)
     d.serializer = &c->out;
     // Callbacks run when Dawn has the result, on its own thread where the
     // backend completes work spontaneously (Metal), rather than at #G's
-    // next tick; out wakes the kproc to send their frames.
+    // next tick; out wakes the kproc to send their frames. Vulkan
+    // completes work only in ProcessEvents, where spontaneous callbacks
+    // only cost each one a flush of its own.
+#if defined(__APPLE__)
     d.useSpontaneousCallbacks = true;
+#else
+    d.useSpontaneousCallbacks = false;
+#endif
     c->out.wake = c->cfg.wake;
     c->out.wakectx = c->cfg.ctx;
     c->server = std::make_unique<dawn::wire::WireServer>(d);
