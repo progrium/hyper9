@@ -1,0 +1,446 @@
+// libwebgpu_h9: a webgpu.h implementation for h9 guests (design/gpu-device.md).
+//
+// Every wgpu* call is Dawn Wire's client, from the same Dawn revision as
+// h9's server. The commands it serializes are framed (a 4-byte
+// little-endian length, then whole commands) and written to /dev/gpu/N/wire
+// (or /9/dev/gpu/N/wire from Linux); a reader thread reads the server's
+// frames back and hands each to the client's HandleCommands.
+//
+// The wire client isn't thread-safe, and the reader thread calls into it, so
+// every entry point takes one process-wide recursive lock (the X-macro
+// wrappers below, generated from DawnProcTable by gen_wrap.py). Commands are
+// buffered until a call that can make the program wait (a submit, an Async
+// call, ProcessEvents, WaitAny, and the like) returns, or a frame fills;
+// H9_GPU_FLUSH=all sends after every call instead.
+//
+// wgpuCreateInstance opens clone, checks the Dawn revision with "version
+// REV", reserves the instance and injects h9's behind it with "instance ID
+// GEN", then opens wire. It looks for the device at $H9_GPU, /dev/gpu, then
+// /9/dev/gpu. H9_GPU_FD=CTL,WIRE uses two inherited descriptors instead,
+// which is how the host loopback test (loopback.cpp) runs the same binaries
+// against Dawn's server without h9.
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "dawn/dawn_proc.h"
+#include "dawn/dawn_proc_table.h"
+#include "dawn/dawn_version.h"
+#include "dawn/wire/WireClient.h"
+
+namespace {
+
+// H9GPU_FRAME_MAX in src/gpu/h9gpu.h: the largest frame the device takes.
+constexpr size_t kFrameMax = 16u << 20;
+constexpr size_t kHeader = 4;
+
+bool gDebug = false;
+bool gFlushAll = false;
+
+#define DBG(...)                                        \
+    do {                                                \
+        if (gDebug) fprintf(stderr, "libwebgpu_h9: " __VA_ARGS__); \
+    } while (0)
+
+// The Dawn revision this library was built from, as 40 hex digits: what
+// "version" sends, and what the server compares with its own.
+std::string Revision() {
+    static const char hex[] = "0123456789abcdef";
+    std::string s;
+    for (uint8_t b : dawn::kDawnVersion) {
+        s += hex[b >> 4];
+        s += hex[b & 15];
+    }
+    return s;
+}
+
+// Process-wide state, never destroyed: the reader threads may still be
+// running when the program exits.
+struct Global {
+    std::recursive_mutex mu;        // held around every call into the client
+    std::mutex evmu;                // guards handled, for WaitAny's waits
+    std::condition_variable evcv;   // signalled after each HandleCommands
+    uint64_t handled = 0;
+    bool flushWanted = false;
+    std::vector<struct Connection*> conns;
+};
+Global& G() {
+    static Global* g = new Global;
+    return *g;
+}
+thread_local int tDepth = 0;
+
+void FlushAll();
+
+// Api holds the lock for one entry point. When the outermost one returns,
+// buffered commands go out if the call asked for it (or H9_GPU_FLUSH=all).
+struct Api {
+    bool flush;
+    explicit Api(bool f) : flush(f) {
+        G().mu.lock();
+        tDepth++;
+    }
+    ~Api() {
+        if (flush) G().flushWanted = true;
+        if (--tDepth == 0 && (G().flushWanted || gFlushAll)) {
+            G().flushWanted = false;
+            FlushAll();
+        }
+        G().mu.unlock();
+    }
+};
+
+bool WriteAll(int fd, const void* p, size_t n) {
+    auto* b = static_cast<const char*>(p);
+    while (n > 0) {
+        ssize_t w = write(fd, b, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        b += w;
+        n -= size_t(w);
+    }
+    return true;
+}
+
+std::string ReadSmall(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return "";
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return "";
+    std::string s(buf, size_t(n));
+    while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) s.pop_back();
+    return s;
+}
+
+// Serializer frames the client's commands. The buffer holds one frame, its
+// length first; Flush writes it whole. It's reserved at the frame maximum
+// so a span GetCommandSpace returned stays put while the frame grows.
+class Serializer final : public dawn::wire::CommandSerializer {
+  public:
+    explicit Serializer(struct Connection* c) : mConn(c) {
+        mBuf.reserve(kHeader + kFrameMax);
+        mBuf.resize(kHeader);
+    }
+    size_t GetMaximumAllocationSize() const override { return kFrameMax; }
+    std::optional<std::span<volatile std::byte>> GetCommandSpace(size_t size) override {
+        if (size > kFrameMax) return std::nullopt;
+        if (mBuf.size() + size > kHeader + kFrameMax && !Flush()) {
+            // Lost: keep taking commands, and drop them.
+            mBuf.resize(kHeader);
+        }
+        size_t at = mBuf.size();
+        mBuf.resize(at + size);
+        return std::span<volatile std::byte>(mBuf.data() + at, size);
+    }
+    bool Flush() override;
+    bool Pending() const { return mBuf.size() > kHeader; }
+
+  private:
+    struct Connection* mConn;
+    std::vector<std::byte> mBuf;
+};
+
+struct Connection {
+    int n = -1;
+    int ctl = -1;
+    int wire = -1;
+    std::string dir;  // empty under H9_GPU_FD
+    bool lost = false;
+    Serializer ser{this};
+    dawn::wire::WireClient* client = nullptr;
+
+    void Lose(const char* why) {
+        // Called with the lock held.
+        if (lost) return;
+        lost = true;
+        std::string status = dir.empty() ? "" : ReadSmall(dir + "/" + std::to_string(n) + "/status");
+        fprintf(stderr, "libwebgpu_h9: gpu connection %d lost: %s%s%s\n", n, why,
+                status.empty() ? "" : "; status: ", status.c_str());
+        client->Disconnect();
+    }
+
+    void Reader();
+};
+
+bool Serializer::Flush() {
+    size_t len = mBuf.size() - kHeader;
+    if (len == 0) return true;
+    if (mConn->lost) {
+        mBuf.resize(kHeader);
+        return false;
+    }
+    if (mConn->wire < 0) return true;  // before wire is open: keep it for the first flush
+    mBuf[0] = std::byte(len);
+    mBuf[1] = std::byte(len >> 8);
+    mBuf[2] = std::byte(len >> 16);
+    mBuf[3] = std::byte(len >> 24);
+    bool ok = WriteAll(mConn->wire, mBuf.data(), mBuf.size());
+    DBG("conn %d: sent frame of %zu bytes\n", mConn->n, len);
+    mBuf.resize(kHeader);
+    if (!ok) mConn->Lose(strerror(errno));
+    return ok;
+}
+
+void FlushAll() {
+    for (Connection* c : G().conns) c->ser.Flush();
+}
+
+void Bump() {
+    {
+        std::lock_guard<std::mutex> l(G().evmu);
+        G().handled++;
+    }
+    G().evcv.notify_all();
+}
+
+// Reads the server's frames and hands each, whole, to the client. Reads of
+// wire are a byte stream: a frame can arrive in pieces, and a read can end
+// inside one.
+void Connection::Reader() {
+    std::vector<std::byte> in;
+    size_t off = 0;
+    std::vector<std::byte> chunk(1u << 20);
+    const char* why = "end of file";
+    for (;;) {
+        ssize_t r = read(wire, chunk.data(), chunk.size());
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) why = strerror(errno);
+        if (r <= 0) break;
+        in.insert(in.end(), chunk.begin(), chunk.begin() + r);
+        bool bad = false;
+        for (;;) {
+            size_t have = in.size() - off;
+            if (have < kHeader) break;
+            const auto* h = reinterpret_cast<const uint8_t*>(in.data() + off);
+            size_t len = size_t(h[0]) | size_t(h[1]) << 8 | size_t(h[2]) << 16 | size_t(h[3]) << 24;
+            if (len > kFrameMax) {
+                why = "frame over the maximum";
+                bad = true;
+                break;
+            }
+            if (have < kHeader + len) break;
+            DBG("conn %d: got frame of %zu bytes\n", n, len);
+            bool ok;
+            {
+                Api g(true);
+                ok = client->HandleCommands(std::span<const volatile std::byte>(in.data() + off + kHeader, len));
+            }
+            off += kHeader + len;
+            Bump();
+            if (!ok) {
+                why = "server sent a command the client couldn't handle";
+                bad = true;
+                break;
+            }
+        }
+        if (bad) break;
+        if (off == in.size()) {
+            in.clear();
+            off = 0;
+        } else if (off > (4u << 20)) {
+            in.erase(in.begin(), in.begin() + off);
+            off = 0;
+        }
+    }
+    {
+        Api g(true);
+        Lose(why);
+    }
+    Bump();
+}
+
+DawnProcTable gClient;  // the wire client's own procs
+
+WGPUInstance Connect(const WGPUInstanceDescriptor* desc) {
+    auto* c = new Connection;
+    auto fail = [&](const std::string& msg) -> WGPUInstance {
+        fprintf(stderr, "libwebgpu_h9: %s\n", msg.c_str());
+        if (c->ctl >= 0) close(c->ctl);
+        if (c->wire >= 0) close(c->wire);
+        // The client and its reservation are left behind: tearing them down
+        // would release the instance we're returning null instead of.
+        return nullptr;
+    };
+
+    if (const char* fds = getenv("H9_GPU_FD")) {
+        if (sscanf(fds, "%d,%d", &c->ctl, &c->wire) != 2) return fail("H9_GPU_FD isn't CTL,WIRE");
+    } else {
+        std::vector<std::string> dirs;
+        if (const char* e = getenv("H9_GPU")) dirs.push_back(e);
+        dirs.push_back("/dev/gpu");
+        dirs.push_back("/9/dev/gpu");
+        std::string tried;
+        for (auto& d : dirs) {
+            c->ctl = open((d + "/clone").c_str(), O_RDWR | O_CLOEXEC);
+            if (c->ctl >= 0) {
+                c->dir = d;
+                break;
+            }
+            tried += (tried.empty() ? "" : ", ") + d + "/clone: " + strerror(errno);
+        }
+        if (c->ctl < 0) return fail("no GPU device (is the machine run with --gpu?): " + tried);
+    }
+
+    char nb[32] = {0};
+    ssize_t r;
+    do r = read(c->ctl, nb, sizeof nb - 1);
+    while (r < 0 && errno == EINTR);
+    if (r <= 0 || sscanf(nb, "%d", &c->n) != 1) return fail("reading the connection number from clone failed");
+
+    std::string rev = Revision();
+    std::string cmd = "version " + rev;
+    if (!WriteAll(c->ctl, cmd.data(), cmd.size())) {
+        std::string status = c->dir.empty() ? "" : ReadSmall(c->dir + "/" + std::to_string(c->n) + "/status");
+        return fail("the GPU device refused this library's Dawn revision " + rev + " (" + strerror(errno) +
+                    (status.empty() ? "" : "); device status: " + status) +
+                    (status.empty() ? ")" : ""));
+    }
+
+    dawn::wire::WireClientDescriptor wd;
+    wd.serializer = &c->ser;
+    c->client = new dawn::wire::WireClient(wd);
+    dawn::wire::ReservedInstance ri = c->client->ReserveInstance(desc);
+    if (ri.instance == nullptr) return fail("the wire client couldn't reserve an instance");
+
+    cmd = "instance " + std::to_string(ri.handle.id) + " " + std::to_string(ri.handle.generation);
+    if (!WriteAll(c->ctl, cmd.data(), cmd.size()))
+        return fail(std::string("the GPU device refused \"") + cmd + "\": " + strerror(errno));
+
+    if (c->wire < 0) {
+        std::string p = c->dir + "/" + std::to_string(c->n) + "/wire";
+        c->wire = open(p.c_str(), O_RDWR | O_CLOEXEC);
+        if (c->wire < 0) return fail("opening " + p + ": " + strerror(errno));
+    }
+    DBG("conn %d: ready, dawn %s, instance %u/%u\n", c->n, rev.c_str(), ri.handle.id, ri.handle.generation);
+
+    G().conns.push_back(c);
+    std::thread([c] { c->Reader(); }).detach();
+    return ri.instance;
+}
+
+// The entry points. Wrap<&DawnProcTable::x>::Call<F> takes the lock and
+// calls the client's x; F says whether to send what's buffered afterward.
+template <auto Member, typename Fn>
+struct Wrap;
+template <auto Member, typename R, typename... A>
+struct Wrap<Member, R (*)(A...)> {
+    template <bool Flush>
+    static R Call(A... a) {
+        Api g(Flush);
+        return (gClient.*Member)(a...);
+    }
+};
+
+WGPUInstance CreateInstance(const WGPUInstanceDescriptor* desc) {
+    Api g(true);
+    return Connect(desc);
+}
+
+// WaitAny with a timeout waits here, with the lock released, for the reader
+// thread to handle more of the server's commands, and asks the client again
+// without a timeout each time. The client's own timed wait would hold the
+// lock the reader needs.
+WGPUWaitStatus InstanceWaitAny(WGPUInstance inst, size_t count, WGPUFutureWaitInfo* futures, uint64_t timeoutNS) {
+    using Clock = std::chrono::steady_clock;
+    auto start = Clock::now();
+    for (;;) {
+        uint64_t seen;
+        {
+            std::lock_guard<std::mutex> l(G().evmu);
+            seen = G().handled;
+        }
+        WGPUWaitStatus st;
+        {
+            Api g(true);
+            st = gClient.instanceWaitAny(inst, count, futures, 0);
+        }
+        if (st != WGPUWaitStatus_TimedOut || timeoutNS == 0) return st;
+        std::unique_lock<std::mutex> l(G().evmu);
+        auto pred = [&] { return G().handled != seen; };
+        if (timeoutNS == UINT64_MAX) {
+            G().evcv.wait(l, pred);
+        } else {
+            auto deadline = start + std::chrono::nanoseconds(timeoutNS);
+            if (!G().evcv.wait_until(l, deadline, pred)) return WGPUWaitStatus_TimedOut;
+        }
+    }
+}
+
+struct Named {
+    std::string_view name;
+    WGPUProc proc;
+};
+std::vector<Named>& Exports();
+
+// wgpuGetProcAddress returns this library's exported entry points, which go
+// through the wrappers, rather than the client's own.
+WGPUProc GetProcAddress(WGPUStringView name) {
+    std::string_view n(name.data ? name.data : "", name.data == nullptr ? 0 : name.length == WGPU_STRLEN ? strlen(name.data) : name.length);
+    for (auto& e : Exports())
+        if (e.name == n) return e.proc;
+    return nullptr;
+}
+
+DawnProcTable MakeProcs() {
+    gClient = dawn::wire::client::GetProcs();
+    DawnProcTable p = gClient;
+#define X(member, Name, flush) p.member = Wrap<&DawnProcTable::member, decltype(DawnProcTable::member)>::Call<flush>;
+#include "wrap.inc"
+#undef X
+    p.createInstance = CreateInstance;
+    p.instanceWaitAny = InstanceWaitAny;
+    p.getProcAddress = GetProcAddress;
+    return p;
+}
+
+__attribute__((constructor)) void Init() {
+    const char* d = getenv("H9_GPU_DEBUG");
+    gDebug = d && *d && strcmp(d, "0") != 0;
+    const char* f = getenv("H9_GPU_FLUSH");
+    gFlushAll = f && strcmp(f, "all") == 0;
+    static DawnProcTable procs = MakeProcs();
+    dawnProcSetProcs(&procs);
+}
+
+}  // namespace
+
+// The exported wgpu* functions (dawn_proc.cpp) call through the table
+// above. These are for wgpuGetProcAddress.
+#define X(member, Name, flush) extern "C" WGPU_EXPORT decltype(wgpu##Name) wgpu##Name;
+#include "wrap.inc"
+#undef X
+
+namespace {
+std::vector<Named>& Exports() {
+    static auto* v = new std::vector<Named>{
+#define X(member, Name, flush) {"wgpu" #Name, reinterpret_cast<WGPUProc>(&wgpu##Name)},
+#include "wrap.inc"
+#undef X
+    };
+    return *v;
+}
+}  // namespace
+
+// For programs that want to know what they're talking to.
+extern "C" __attribute__((visibility("default"))) const char* h9gpuClientRevision() {
+    static std::string r = Revision();
+    return r.c_str();
+}
