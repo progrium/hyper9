@@ -1,0 +1,75 @@
+// zig build h9wl: the Wayland compositor for Linux guests
+// (design/wayland-compositor.md) and wlfill, its test client, for amd64
+// musl, into zig-out/h9wl/amd64-musl/ beside a copy of libwebgpu_h9.so.
+//
+// They link against the Alpine libraries and headers in h9wl's Linux root
+// (scripts/fetch.sh gui makes .local/linux/gui-amd64), which is also the
+// root they run in, and against libwebgpu_h9.so from zig build gpu-client
+// (or a prebuilt one, -Dgpu-client=DIR). Dawn's headers give webgpu.h.
+const std = @import("std");
+
+pub const out_dir = "h9wl/amd64-musl";
+
+const sources = [_][]const u8{ "main.c", "render.c", "input.c", "xwayland.c" };
+const protocols = [_][]const u8{
+    "xdg-shell-protocol.c",
+    "xdg-decoration-unstable-v1-protocol.c",
+    "viewporter-protocol.c",
+    "presentation-time-protocol.c",
+};
+const flags = [_][]const u8{ "-std=gnu11", "-Wall", "-Wno-unused-parameter" };
+
+fn fromRoot(b: *std.Build, sub: []const u8) []const u8 {
+    return b.pathJoin(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, sub });
+}
+
+fn exists(b: *std.Build, path: []const u8) bool {
+    std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch return false;
+    return true;
+}
+
+pub fn addSteps(b: *std.Build) void {
+    const step = b.step("h9wl", "Build h9wl, the Wayland compositor for Linux guests, and its test client wlfill, into zig-out/h9wl/amd64-musl (design/wayland-compositor.md; needs scripts/fetch.sh gui and zig build gpu-client, or -Dgpu-client=DIR)");
+    const root_path = fromRoot(b, ".local/linux/gui-amd64");
+    const client = b.option([]const u8, "gpu-client", "libwebgpu_h9 for amd64 musl, for h9wl (default zig-out/gpu-client/amd64-musl)") orelse
+        fromRoot(b, "zig-out/gpu-client/amd64-musl");
+    const dawn_inc = fromRoot(b, ".local/dawn/x86_64-linux-gnu/include");
+    for ([_][2][]const u8{
+        .{ root_path, "run scripts/fetch.sh gui for h9wl's Linux root" },
+        .{ b.pathJoin(&.{ client, "libwebgpu_h9.so" }), "run zig build gpu-client, or pass -Dgpu-client=DIR" },
+        .{ dawn_inc, "run scripts/fetch.sh dawn for webgpu.h" },
+    }) |need| if (!exists(b, need[0])) {
+        const fail = b.addFail(b.fmt("h9wl: {s} is missing; {s}", .{ need[0], need[1] }));
+        step.dependOn(&fail.step);
+        return;
+    };
+
+    const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl });
+    const dest: std.Build.InstallDir = .{ .custom = out_dir };
+    const lib = b.pathJoin(&.{ root_path, "usr/lib" });
+    const inc = b.pathJoin(&.{ root_path, "usr/include" });
+
+    const m = b.createModule(.{ .target = target, .optimize = .ReleaseSafe, .link_libc = true });
+    m.addCSourceFiles(.{ .root = b.path("src/h9wl"), .files = &sources, .flags = &flags });
+    m.addCSourceFiles(.{ .root = b.path("src/h9wl/proto"), .files = &protocols, .flags = &flags });
+    m.addIncludePath(.{ .cwd_relative = dawn_inc });
+    m.addIncludePath(.{ .cwd_relative = inc });
+    m.addLibraryPath(.{ .cwd_relative = lib });
+    m.addLibraryPath(.{ .cwd_relative = client });
+    for ([_][]const u8{ "wayland-server", "xkbcommon", "webgpu_h9" }) |l| m.linkSystemLibrary(l, .{ .use_pkg_config = .no });
+    m.addRPathSpecial("$ORIGIN");
+    m.addRPathSpecial("$ORIGIN/../lib");
+    const exe = b.addExecutable(.{ .name = "h9wl", .root_module = m, .linkage = .dynamic });
+    step.dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = dest } }).step);
+
+    const t = b.createModule(.{ .target = target, .optimize = .ReleaseSafe, .link_libc = true });
+    t.addCSourceFiles(.{ .root = b.path("src/h9wl"), .files = &.{"test/wlfill.c"}, .flags = &flags });
+    t.addCSourceFiles(.{ .root = b.path("src/h9wl/proto"), .files = &.{"xdg-shell-protocol.c"}, .flags = &flags });
+    t.addIncludePath(.{ .cwd_relative = inc });
+    t.addLibraryPath(.{ .cwd_relative = lib });
+    t.linkSystemLibrary("wayland-client", .{ .use_pkg_config = .no });
+    const fill = b.addExecutable(.{ .name = "wlfill", .root_module = t, .linkage = .dynamic });
+    step.dependOn(&b.addInstallArtifact(fill, .{ .dest_dir = .{ .override = dest } }).step);
+
+    step.dependOn(&b.addInstallFileWithDir(.{ .cwd_relative = b.pathJoin(&.{ client, "libwebgpu_h9.so" }) }, dest, "libwebgpu_h9.so").step);
+}

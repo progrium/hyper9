@@ -3,19 +3,19 @@
 # image, prebuilt Unicorn libraries (zig build lockstep's oracle), and the
 # Alpine roots into .local, and on request the release's 386 or amd64 ISO,
 # one architecture's Alpine root, the web host's Linux demo root, the
-# workloads' Linux root, diod, ZeroFS, and Binaryen (the web build's
+# workloads' Linux root, h9wl's Linux root, diod, ZeroFS, and Binaryen (the web build's
 # wasm-opt).
 #
 #   scripts/fetch.sh [part...]   (parts: src image unicorn
 #                                 alpine alpine-arm64 alpine-amd64
 #                                 alpine-386 iso386 isoamd64
-#                                 alpinearm64web workloads diod zerofs
+#                                 alpinearm64web workloads gui diod zerofs
 #                                 binaryen dawn;
 #                                 default src, image, unicorn, and
 #                                 alpine)
 #
 # alpine is all three alpine-<arch> roots. alpinearm64web needs
-# alpine-arm64 and workloads needs alpine-amd64, so each fetches it.
+# alpine-arm64 and workloads and gui need alpine-amd64, so each fetches it.
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 . "$H9_ROOT/scripts/pins.sh"
@@ -24,7 +24,7 @@ mkdir -p "$H9_LOCAL"/{bin,src,cache,9front,unicorn}
 
 parts=" ${*:-src image unicorn alpine} "
 for p in $parts; do
-	case $p in src|image|unicorn|alpine|alpine-arm64|alpine-amd64|alpine-386|iso386|isoamd64|alpinearm64web|workloads|diod|zerofs|binaryen|dawn) ;;
+	case $p in src|image|unicorn|alpine|alpine-arm64|alpine-amd64|alpine-386|iso386|isoamd64|alpinearm64web|workloads|gui|diod|zerofs|binaryen|dawn) ;;
 	*) echo "fetch: unknown part '$p'" >&2; exit 2 ;; esac
 done
 want() { [[ $parts == *" $1 "* ]]; }
@@ -32,6 +32,7 @@ want() { [[ $parts == *" $1 "* ]]; }
 want alpine && parts+="alpine-arm64 alpine-amd64 alpine-386 "
 want alpinearm64web && parts+="alpine-arm64 "
 want workloads && parts+="alpine-amd64 "
+want gui && parts+="alpine-amd64 "
 
 # clone repo dir [rev]: a shallow clone at rev, or tracking the default
 # branch if rev is empty.
@@ -167,6 +168,30 @@ if [ "$(cat "$dir/.h9-stamp" 2>/dev/null || true)" != "$stamp" ]; then
 	mv "$dir.tmp" "$dir"
 fi
 echo "linux/workloads-amd64: $(echo "$WORKLOADS_AMD64_PKGS" | awk 'NF{n++} END{print n " packages"}')"
+fi
+
+# h9wl's Linux root (design/wayland-compositor.md): the amd64 Alpine root
+# with Wayland, xkbcommon, Xwayland, and xterm unpacked over a copy of it.
+# zig build h9wl links against its libraries and headers.
+if want gui; then
+dir="$H9_LOCAL/linux/gui-amd64"
+stamp=$(echo "$GUI_AMD64_PKGS" | shasum -a 256 | cut -d' ' -f1)
+if [ "$(cat "$dir/.h9-stamp" 2>/dev/null || true)" != "$stamp" ]; then
+	rm -rf "$dir" "$dir.tmp"
+	cp -a "$H9_LOCAL/linux/alpine-amd64" "$dir.tmp"
+	echo "$GUI_AMD64_PKGS" | while read -r repo f sha; do
+		[ -n "$f" ] || continue
+		apk="$H9_LOCAL/cache/$f"
+		curl -fsSL --retry 3 -o "$apk" "$ALPINE_PKG_BASE/$repo/x86_64/$f"
+		echo "$sha  $apk" | shasum -a 256 -c --quiet
+		tar -xzf "$apk" -C "$dir.tmp" --exclude='.SIGN.*' --exclude=.PKGINFO 2>&1 |
+			{ grep -v 'unknown extended header keyword' >&2 || true; }
+		rm -f "$apk"
+	done
+	echo "$stamp" >"$dir.tmp/.h9-stamp"
+	mv "$dir.tmp" "$dir"
+fi
+echo "linux/gui-amd64: $(echo "$GUI_AMD64_PKGS" | awk 'NF{n++} END{print n " packages"}')"
 fi
 
 # diod for the [dotl] cases: Ubuntu's packages, each checked against its

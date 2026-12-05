@@ -325,6 +325,38 @@ with lavapipe's). Build their shaders with `glslangValidator -V`.
 a build of the Vulkan CTS (`deqp-vk`), with `H9_ICD` naming the driver's
 manifest, and writes each case's result as JSON.
 
+### Wayland
+
+h9wl, the Wayland compositor for Linux guests
+([wayland-compositor](design/wayland-compositor.md)), is C in `src/h9wl/`
+on libwayland-server, rendering with `webgpu.h`: `main.c` has the display,
+surfaces, shells, and output, `render.c` the WebGPU renderer and scanout,
+`input.c` the seat, Plan 9's mouse and keyboard, and the clipboard, and
+`xwayland.c` starts Xwayland. The protocol code in `src/h9wl/proto/` is
+`wayland-scanner`'s, from wayland-protocols 1.45, checked in.
+
+`scripts/fetch.sh gui` makes h9wl's Linux root, `.local/linux/gui-amd64`:
+the amd64 Alpine root with Wayland's and xkbcommon's libraries and headers,
+Xwayland, and xterm unpacked over a copy of it, pinned in
+`GUI_AMD64_PKGS`. `zig build h9wl` builds `h9wl` and its test client
+`wlfill` for amd64 musl against that root and `zig build gpu-client`'s
+`libwebgpu_h9.so` (or `-Dgpu-client=DIR`), into `zig-out/h9wl/amd64-musl/`
+beside a copy of the library. `zig build present` on a `-Dgpu=dawn` build
+runs its cases, tagged `[wayland-compositor]`, on the headless screen,
+when that directory and the root are there:
+
+```sh
+scripts/fetch.sh gui
+zig build gpu-client
+zig build h9wl present -Dgpu=dawn -Dtarget=x86_64-linux-gnu.2.31
+```
+
+Since it's ordinary `webgpu.h`, h9wl also builds on a Linux host against
+Dawn's static library and the host's libwayland-server, where
+`--offscreen --dump FILE.ppm` shows what it draws, and Weston's demo
+clients and Xwayland can connect to it. `H9WL_DEBUG=1` logs uploads and
+scanout events.
+
 ### Wine
 
 `scripts/wine-root.sh` makes an Alpine amd64 root with Wine 11 in it, at

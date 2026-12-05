@@ -1255,6 +1255,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // libwebgpu_h9, the guest's webgpu.h (design/gpu-device.md).
     @import("src/gpu/client/build.zig").addSteps(b);
+    @import("src/h9wl/build.zig").addSteps(b);
     const optimize = b.standardOptimizeOption(.{});
     const os = target.result.os.tag;
     // hcpu is built in wherever it has a JIT, arm64 and x86-64 hosts, so
@@ -2158,7 +2159,7 @@ pub fn build(b: *std.Build) void {
         const present_tests = b.addTest(.{
             .name = "engines-present",
             .root_module = engine_tests.root_module,
-            .filters = &.{ "[gfx]", "[headless-screen]", "[gpu-screen]" },
+            .filters = &.{ "[gfx]", "[headless-screen]", "[gpu-screen]", "[wayland-compositor]" },
         });
         const run_present = b.addRunArtifact(present_tests);
         // On Dawn's device in a build with it: point VK_ICD_FILENAMES at
@@ -2167,6 +2168,10 @@ pub fn build(b: *std.Build) void {
         run_present.setName(b.fmt("run test engines (presenter, H9_PRESENT={s})", .{pdev}));
         run_present.setEnvironmentVariable("H9_TEST_ROOT", root);
         run_present.setEnvironmentVariable("H9_PRESENT", pdev);
+        // h9wl's cases (design/wayland-compositor.md) run zig build h9wl's
+        // output in scripts/fetch.sh gui's root, when both are there.
+        run_present.setEnvironmentVariable("H9_TEST_H9WL", pathFromRoot(b, "zig-out/h9wl/amd64-musl"));
+        run_present.setEnvironmentVariable("H9_TEST_LINUX_ROOT", pathFromRoot(b, ".local/linux"));
         // SwiftShader where it's installed and nothing else is named:
         // lavapipe's adapter prints warnings, which fail a test run.
         const swiftshader = "/opt/swiftshader-llvm-fast/vk_swiftshader_icd.json";

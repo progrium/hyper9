@@ -2770,6 +2770,8 @@ const GfxRun = struct {
     thread: ?std.Thread = null,
     started: bool = false,
     mounts: [2]h9.Machine.Mount = undefined,
+    script_buf: [512]u8 = undefined,
+    script_argv: [3][]const u8 = undefined,
 
     const Opts = struct {
         /// An arm64 fixture's text, or else a guest program from `root`.
@@ -2783,6 +2785,9 @@ const GfxRun = struct {
         arch: engine.Arch = .arm64,
         clipboard: bool = true,
         timeout_s: u64 = 20,
+        /// The host's GPU (design/gpu-device.md), for scanout clients.
+        gpu: bool = false,
+        writable: []const []const u8 = &.{},
     };
 
     /// Starts the run; false if engine `kind` can't run here.
@@ -2807,8 +2812,9 @@ const GfxRun = struct {
             .arch = o.arch,
             .mounts = g.mounts[0..n],
             .cwd = o.cwd,
-            .policy = .{ .timeout_ns = o.timeout_s * std.time.ns_per_s },
+            .policy = .{ .timeout_ns = o.timeout_s * std.time.ns_per_s, .writable = o.writable },
             .gfx = .{ .screen = .headless, .clipboard = o.clipboard },
+            .gpu = if (o.gpu) .{} else null,
             .stdio = .{ .out = &g.out.writer, .err = &g.err.writer },
         }) catch |e| switch (e) {
             error.HypervisorUnavailable, error.EngineNotBuilt, error.WrongArch => return false,
@@ -2992,6 +2998,138 @@ test "scanout's claim shows its frames on the headless screen until it's release
     try std.testing.expect(pixelAt(px, sz.dx, sz.dx - 1, sz.dy - 1) != 0x00FF00);
     try std.testing.expectEqualStrings("", try gfx.present.claim(&b, Owner.resized, &err));
     gfx.present.release(&b);
+}
+
+// h9wl (design/wayland-compositor.md): a Linux guest's Wayland compositor
+// on scanout. zig build present runs these on a -Dgpu=dawn build, with
+// h9wl from zig build h9wl in H9_TEST_H9WL and its Linux root from
+// scripts/fetch.sh gui.
+
+/// h9wl's directory and its Linux root, or null to skip.
+fn h9wlPaths(buf: *[2][std.fs.max_path_bytes]u8) !?[2][]const u8 {
+    if (!std.mem.eql(u8, h9.build_info.gpu, "dawn") or builtin.cpu.arch != .x86_64) return null;
+    if (!gfx.has_headless or !gfx.present.active()) return null;
+    var map = try std.testing.environ.createMap(std.testing.allocator);
+    defer map.deinit();
+    const dir = map.get("H9_TEST_H9WL") orelse return null;
+    const lr = map.get("H9_TEST_LINUX_ROOT") orelse return null;
+    const d = try std.fmt.bufPrint(&buf[0], "{s}", .{dir});
+    const r = try std.fmt.bufPrint(&buf[1], "{s}/gui-amd64", .{lr});
+    var cb: [std.fs.max_path_bytes + 16]u8 = undefined;
+    std.Io.Dir.cwd().access(std.testing.io, try std.fmt.bufPrint(&cb, "{s}/h9wl", .{d}), .{}) catch return null;
+    std.Io.Dir.cwd().access(std.testing.io, try std.fmt.bufPrint(&cb, "{s}/usr/bin/Xwayland", .{r}), .{}) catch return null;
+    return .{ d, r };
+}
+
+/// Starts h9wl in a Linux machine on the headless screen with `prog`,
+/// with h9wl's `flags`.
+fn startH9wl(g: *GfxRun, paths: [2][]const u8, prog: []const u8) !bool {
+    return startH9wlWith(g, paths, "", prog);
+}
+
+fn startH9wlWith(g: *GfxRun, paths: [2][]const u8, flags: []const u8, prog: []const u8) !bool {
+    var sb: [512]u8 = undefined;
+    const script = try std.fmt.bufPrint(&sb, "export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR; cd /mnt/term/cwd && exec ./h9wl {s} -- {s}", .{ flags, prog });
+    g.script_buf = sb;
+    g.script_argv = .{ "sh", "-c", g.script_buf[0..script.len] };
+    return g.start(.sud, .{ .guest = "/bin/sh", .argv = &g.script_argv, .linux_root = paths[1], .cwd = paths[0], .arch = .amd64, .gpu = true, .timeout_s = 60 });
+}
+
+/// Waits up to `ms` for the screen's pixel at x, y to be `want`.
+fn waitPixel(x: u32, y: u32, want: u32, ms: u64) !bool {
+    const sz = gfx.headless.size() orelse return false;
+    const px = try std.testing.allocator.alloc(u8, sz.dx * sz.dy * 4);
+    defer std.testing.allocator.free(px);
+    var t: u64 = 0;
+    while (t < ms) : (t += 50) {
+        if (gfx.headless.pixels(px) and pixelAt(px, sz.dx, x, y) == want) return true;
+        sleepMs(50);
+    }
+    return false;
+}
+
+/// Waits up to `ms` for `needle` in the run's output.
+fn waitOut(g: *GfxRun, needle: []const u8, ms: u64) bool {
+    var t: u64 = 0;
+    while (t < ms) : (t += 50) {
+        if (std.mem.indexOf(u8, g.out.written(), needle) != null) return true;
+        if (!g.running()) return std.mem.indexOf(u8, g.out.written(), needle) != null;
+        sleepMs(50);
+    }
+    return false;
+}
+
+test "a wl_shm client's window shows in the headless screen through h9wl [wayland-compositor]" {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    var g: GfxRun = .{};
+    defer g.deinit();
+    if (!try startH9wl(&g, paths, "./wlfill -t 20 -c 20c040")) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    try std.testing.expect(waitOut(&g, "wlfill: shown", 30000));
+    // h9wl places its first window at 32, 32; wlfill's is 200x150.
+    try std.testing.expect(try waitPixel(100, 100, 0x20c040, 5000));
+    try std.testing.expect(!try waitPixel(250, 250, 0x20c040, 100));
+}
+
+test "an X11 program's window shows through Xwayland [wayland-compositor]" {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    var g: GfxRun = .{};
+    defer g.deinit();
+    // Xwayland is rootful and fullscreen, so the X11 window is where X
+    // puts it; xterm's background fills it.
+    if (!try startH9wlWith(&g, paths, "--xwayland", "sh -c 'xterm -geometry 40x10+100+100 -bg \"#2040c0\" & sleep 15; kill $!'")) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    try std.testing.expect(try waitPixel(150, 130, 0x2040c0, 30000));
+    // Xwayland's root, around it, is black.
+    try std.testing.expect(try waitPixel(10, 10, 0x000000, 1000));
+}
+
+test "a key and a click injected by the headless hooks reach a Wayland client [wayland-compositor]" {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    var g: GfxRun = .{};
+    defer g.deinit();
+    if (!try startH9wl(&g, paths, "./wlfill -t 20 -c 20c040")) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    try std.testing.expect(waitOut(&g, "wlfill: shown", 30000));
+    try std.testing.expect(waitOut(&g, "focus", 5000));
+    gfx.headless.mouse(100, 100, 0);
+    try std.testing.expect(waitOut(&g, "enter ", 5000));
+    gfx.headless.mouse(100, 100, 1);
+    gfx.headless.mouse(100, 100, 0);
+    // evdev's BTN_LEFT, pressed and released.
+    try std.testing.expect(waitOut(&g, "button 272 1", 5000));
+    try std.testing.expect(waitOut(&g, "button 272 0", 5000));
+    gfx.headless.key('a');
+    // evdev's KEY_A.
+    try std.testing.expect(waitOut(&g, "key 30 1", 5000));
+    try std.testing.expect(waitOut(&g, "key 30 0", 5000));
+}
+
+test "the clipboard passes between a Wayland client and /dev/snarf [wayland-compositor]" {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    // The host's clipboard is the window's snarf: from it to a client...
+    gfx.headless.setClipboard("from plan 9");
+    {
+        var g: GfxRun = .{};
+        defer g.deinit();
+        if (!try startH9wl(&g, paths, "./wlfill -t 8")) return error.SkipZigTest;
+        errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+        try std.testing.expect(waitOut(&g, "paste from plan 9", 30000));
+    }
+    // ...and from a client to it.
+    var g: GfxRun = .{};
+    defer g.deinit();
+    if (!try startH9wl(&g, paths, "./wlfill -t 8 -copy 'from wayland'")) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    try std.testing.expect(waitOut(&g, "copied", 30000));
+    var cb: [64]u8 = undefined;
+    var t: u64 = 0;
+    while (t < 5000 and !std.mem.eql(u8, gfx.headless.clipboard(&cb), "from wayland")) : (t += 50) sleepMs(50);
+    try std.testing.expectEqualStrings("from wayland", gfx.headless.clipboard(&cb));
 }
 
 test "a key injected into the window reaches /dev/kbd [gfx]" {

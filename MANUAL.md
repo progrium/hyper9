@@ -2062,6 +2062,33 @@ says so on standard error.
   as it does when the backend can't start, with its reason. `h9 --version`
   says which backend is built in. The web host has no GPU device.
 
+**Linux windows.** h9wl, a small Wayland compositor that runs in a Linux
+guest ([wayland-compositor](design/wayland-compositor.md)), gives Linux
+programs windows in the `--gfx` window: it composites on the host's GPU
+through `#G`, claims the window with scanout, and takes the pointer and
+keys from `/9/dev/mouse` and `/9/dev/kbd` and the clipboard from
+`/9/dev/snarf`. `zig build h9wl` builds it for amd64 musl, with a root to
+run it in from `scripts/fetch.sh gui` (DEVELOPING.md). Run it with a
+program, and it exits when the program does:
+
+```sh
+h9 --gfx --gpu --dir .local/linux/gui-amd64:#L --cwd zig-out/h9wl/amd64-musl \
+  /bin/sh -c 'export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR;
+    /mnt/term/cwd/h9wl --xwayland -- xterm'
+```
+
+- Windows float, in the order they were opened; clicking one raises it,
+  and h9wl draws a title bar for programs that ask for one
+  (`xdg-decoration`), which drags the window.
+- `--xwayland` starts Xwayland when an X11 program first connects to `:0`.
+  Xwayland runs rootful and fullscreen, so X11 programs' windows are inside
+  its root window, under whatever X11 window manager the guest runs.
+- Programs hand h9wl their windows as `wl_shm` buffers, shared memory
+  it uploads to the GPU. `h9_gpu_buffer_v1`, for programs rendering with
+  WebGPU, isn't built yet.
+- `--offscreen` renders without scanout, and `--dump FILE.ppm` writes each
+  frame out, which is how h9wl runs on a host with Dawn for development.
+
 ### 18. Building software inside h9
 
 **In Plan 9**
