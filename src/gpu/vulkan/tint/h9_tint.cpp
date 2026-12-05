@@ -200,7 +200,8 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(cons
         BindingPoint smp{samplers[2 * i], samplers[2 * i + 1] + H9_TINT_SAMPLER_OFFSET};
         ropts.sampler_mappings[tex] = smp;
     }
-    // Transform feedback is h9_xfb.cpp's: the graphics shader drops it.
+    // Transform feedback is h9_xfb.cpp's: the graphics shader drops it,
+    // and integer vertex outputs become flat, as WGSL requires.
     std::vector<uint32_t> spv = h9_xfb_strip(words, word_count);
     auto ir = spirv::reader::ReadIR(spv, ropts);
     if (ir != Success) {

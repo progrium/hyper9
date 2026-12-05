@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,7 @@ char* Dup(const std::string& s) {
 struct Capture {
     bool position = false;
     uint32_t location = 0;
+    uint32_t locations = 1;  // consecutive locations: arrays' elements, matrices' columns
     uint32_t buffer = 0, offset = 0;
 };
 
@@ -64,6 +66,7 @@ Decorations ReadDecorations(const uint32_t* w, size_t n) {
     std::map<std::pair<uint32_t, uint32_t>, D> members;  // (struct, member) -> decorations
     std::map<uint32_t, uint32_t> ptr_pointee;       // output pointer type -> pointee
     std::vector<std::pair<uint32_t, uint32_t>> outputs;  // (var, pointer type)
+    std::map<uint32_t, uint32_t> consts, locs;      // constant -> value; type -> locations
 
     auto set = [](D& d, uint32_t dec, uint32_t lit) {
         switch (dec) {
@@ -81,8 +84,21 @@ Decorations ReadDecorations(const uint32_t* w, size_t n) {
         if (op == 72 && len >= 5) set(members[{w[i + 1], w[i + 2]}], w[i + 3], w[i + 4]);
         if (op == 32 && len >= 4 && w[i + 2] == 3) ptr_pointee[w[i + 1]] = w[i + 3];
         if (op == 59 && len >= 4 && w[i + 3] == 3) outputs.push_back({w[i + 2], w[i + 1]});
+        if (op == 43 && len >= 4) consts[w[i + 2]] = w[i + 3];  // OpConstant
+        if (op == 24 && len >= 4) locs[w[i + 1]] = w[i + 3];    // OpTypeMatrix: a location a column
+        if (op == 28 && len >= 4) {                             // OpTypeArray
+            auto e = locs.find(w[i + 2]);
+            locs[w[i + 1]] = (e != locs.end() ? e->second : 1) * consts[w[i + 3]];
+        }
         i += len;
     }
+    // Tint's reader splits an array or matrix output into one output a
+    // location, so each is captured as its consecutive locations.
+    auto locations = [&](uint32_t ptr) {
+        auto pt = ptr_pointee.find(ptr);
+        auto l = pt == ptr_pointee.end() ? locs.end() : locs.find(pt->second);
+        return l == locs.end() || l->second == 0 ? 1u : l->second;
+    };
 
     Decorations out;
     auto stride = [&](int64_t b, int64_t s) {
@@ -94,6 +110,7 @@ Decorations ReadDecorations(const uint32_t* w, size_t n) {
             Capture c;
             c.position = d.builtin == 0;
             c.location = uint32_t(d.location < 0 ? 0 : d.location);
+            c.locations = c.position ? 1 : locations(ptr);
             c.buffer = uint32_t(d.buffer);
             c.offset = uint32_t(d.offset);
             if (c.position || d.location >= 0) out.captures.push_back(c);
@@ -122,18 +139,27 @@ Decorations ReadDecorations(const uint32_t* w, size_t n) {
 
 }  // namespace
 
-// The SPIR-V without transform feedback, which Tint's reader refuses:
-// the TransformFeedback capability, the Xfb execution mode, and the
-// XfbBuffer, XfbStride, and (on outputs) Offset decorations.
+// The SPIR-V without what Tint's reader refuses: transform feedback (the
+// TransformFeedback capability, the Xfb execution mode, and the
+// XfbBuffer, XfbStride, and (on outputs) Offset decorations), and integer
+// vertex outputs without Flat, which gain it.
 std::vector<uint32_t> h9_xfb_strip(const uint32_t* w, size_t n) {
     std::vector<uint32_t> out(w, w + (n < 5 ? n : 5));
     if (n < 5) return out;
     // Output variables and the types of output blocks, whose Offsets go.
     std::map<uint32_t, uint32_t> ptr_pointee;
     std::vector<uint32_t> out_vars, out_types;
+    // And integer outputs of vertex shaders without Flat, which Vulkan
+    // allows and WGSL doesn't: they get it.
+    std::set<uint32_t> ints, builtin_or_flat;
+    bool vertex = false;
     for (size_t i = 5; i < n;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (len == 0 || i + len > n) break;
+        if (op == 15 && len >= 2 && w[i + 1] == 0) vertex = true;  // OpEntryPoint Vertex
+        if (op == 71 && len >= 3 && (w[i + 2] == 11 || w[i + 2] == 14)) builtin_or_flat.insert(w[i + 1]);
+        if (op == 21 && len >= 2) ints.insert(w[i + 1]);                            // OpTypeInt
+        if ((op == 23 || op == 28) && len >= 3 && ints.count(w[i + 2])) ints.insert(w[i + 1]);  // vector, array
         if (op == 32 && len >= 4 && w[i + 2] == 3) ptr_pointee[w[i + 1]] = w[i + 3];
         if (op == 59 && len >= 4 && w[i + 3] == 3) {
             out_vars.push_back(w[i + 2]);
@@ -147,9 +173,26 @@ std::vector<uint32_t> h9_xfb_strip(const uint32_t* w, size_t n) {
             if (x == id) return true;
         return false;
     };
+    std::vector<uint32_t> flat;
+    if (vertex) {
+        for (size_t i = 5; i < n;) {
+            uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+            if (len == 0 || i + len > n) break;
+            if (op == 59 && len >= 4 && w[i + 3] == 3 && !builtin_or_flat.count(w[i + 2])) {
+                auto it = ptr_pointee.find(w[i + 1]);
+                if (it != ptr_pointee.end() && ints.count(it->second)) flat.push_back(w[i + 2]);
+            }
+            i += len;
+        }
+    }
+    bool flat_done = flat.empty();
     for (size_t i = 5; i < n;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (len == 0 || i + len > n) break;
+        if (!flat_done && op >= 19 && op <= 39) {  // the first type: annotations end
+            for (uint32_t id : flat) out.insert(out.end(), {(3u << 16) | 71u, id, 14u});
+            flat_done = true;
+        }
         bool drop = false;
         if (op == 17 && len >= 2 && w[i + 1] == 53) drop = true;            // OpCapability TransformFeedback
         if (op == 16 && len >= 3 && w[i + 2] == 11) drop = true;            // OpExecutionMode Xfb
@@ -402,11 +445,15 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_xfb_to_wgsl(
     // Each word's buffer and byte offset, in h9_vsx's order.
     std::vector<std::pair<uint32_t, uint32_t>> layout;
     for (auto& c : dec.captures) {
-        auto it = outs.find({c.position, c.location});
-        if (it == outs.end()) continue;  // captured but never written: left alone
-        uint32_t n = WordCount(it->second.type);
-        for (uint32_t k = 0; k < n; k++) layout.push_back({c.buffer, c.offset + 4 * k});
-        out->buffer_mask |= 1u << c.buffer;
+        uint32_t offset = c.offset;
+        for (uint32_t l = 0; l < c.locations; l++) {
+            auto it = outs.find({c.position, c.location + l});
+            if (it == outs.end()) continue;  // captured but never written: left alone
+            uint32_t n = WordCount(it->second.type);
+            for (uint32_t k = 0; k < n; k++) layout.push_back({c.buffer, offset + 4 * k});
+            offset += 4 * n;
+            out->buffer_mask |= 1u << c.buffer;
+        }
     }
     if (layout.empty()) return 0;
     for (uint32_t i = 0; i < H9_XFB_MAX_BUFFERS; i++)
@@ -446,12 +493,15 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_xfb_to_wgsl(
         core::ir::Value* res = b.Call(vs, std::move(args))->Result();
         Vector<core::ir::Value*, 32> words_out;
         for (auto& c : dec.captures) {
-            auto it = outs.find({c.position, c.location});
-            if (it == outs.end()) continue;
-            core::ir::Value* v = it->second.member < 0
-                                     ? res
-                                     : b.Access(it->second.type, res, b.Constant(core::u32(it->second.member)));
-            Flatten(b, v, it->second.type, words_out);
+            for (uint32_t l = 0; l < c.locations; l++) {
+                auto it = outs.find({c.position, c.location + l});
+                if (it == outs.end()) continue;
+                core::ir::Value* v =
+                    it->second.member < 0
+                        ? res
+                        : b.Access(it->second.type, res, b.Constant(core::u32(it->second.member)));
+                Flatten(b, v, it->second.type, words_out);
+            }
         }
         b.Return(vsx, b.Construct(arr, std::move(words_out)));
     });
