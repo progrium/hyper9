@@ -226,6 +226,9 @@ struct h9_exec {
 
    struct h9_buffer *vbuf[H9_MAX_VBUFS];
    uint64_t vbuf_offset[H9_MAX_VBUFS];
+   /* Copies of vertex bindings WebGPU can't read in place, with strides
+    * or offsets that aren't multiples of 4 (h9_vertex_repack). */
+   WGPUBuffer vcopy[H9_MAX_VBUFS];
    struct h9_buffer *ibuf;
    uint64_t ibuf_offset;
    VkIndexType itype;
@@ -1649,6 +1652,59 @@ h9_stencil_state(struct h9_exec *x, const struct h9_pipeline *p, int only,
    return ok;
 }
 
+static bool h9_xfb_leave_pass(struct h9_exec *x);
+static void h9_xfb_reenter_pass(struct h9_exec *x, bool in_pass);
+
+static void
+h9_drop_vcopy(struct h9_exec *x, uint32_t b)
+{
+   if (x->vcopy[b])
+      wgpuBufferRelease(x->vcopy[b]);
+   x->vcopy[b] = NULL;
+}
+
+/* WebGPU wants vertex strides and buffer offsets that are multiples of 4;
+ * Vulkan takes any. A binding that has neither is copied, outside the
+ * pass, into a buffer at offset 0 with its stride rounded up, which the
+ * pipeline's layout already has. */
+static bool
+h9_vertex_unaligned(const struct h9_exec *x, const struct h9_pipeline *p, uint32_t b)
+{
+   return x->vbuf[b] && ((p->vbuf_strides[b] & 3) || (x->vbuf_offset[b] & 3));
+}
+
+static void
+h9_vertex_repack(struct h9_exec *x, struct h9_pipeline *p)
+{
+   uint32_t need = 0;
+   for (uint32_t i = 0; i < p->vbuf_count; i++) {
+      uint32_t b = p->vslot_binding[i];
+      if (p->vbufs[i].attributeCount && !x->vcopy[b] && h9_vertex_unaligned(x, p, b))
+         need |= 1u << b;
+   }
+   if (!need)
+      return;
+   bool in_pass = h9_xfb_leave_pass(x);
+   u_foreach_bit(b, need) {
+      struct h9_buffer *buf = x->vbuf[b];
+      uint64_t off = x->vbuf_offset[b];
+      uint64_t avail = buf->vk.size > off ? buf->vk.size - off : 0;
+      uint32_t stride = p->vbuf_strides[b];
+      uint64_t row = stride ? stride : MIN2(avail, 64);
+      uint64_t pitch = stride ? align64(stride, 4) : 0;
+      uint32_t rows = stride ? DIV_ROUND_UP(avail, stride) : 1;
+      uint64_t size = MAX2(align64(rows ? (rows - 1) * pitch + row : 4, 4), 4);
+      WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+      bd.size = size;
+      bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+      x->vcopy[b] = wgpuDeviceCreateBuffer(x->dev->dev, &bd);
+      if (rows && row)
+         h9_repack(x, buf->buf, off, pitch ? stride : row, x->vcopy[b], 0,
+                   pitch ? pitch : row, row, rows, size);
+   }
+   h9_xfb_reenter_pass(x, in_pass);
+}
+
 /* Sets the state for a draw. Draw while it returns true, with `pass`
  * counting from 0: a draw whose faces need different stencil masks or
  * references is drawn once per face. */
@@ -1658,6 +1714,8 @@ h9_flush_draw(struct h9_exec *x, bool indexed, int pass)
    struct h9_pipeline *p = x->pipeline[0];
    if (!x->rp || !p || p->cull_all || pass > 1)
       return false;
+   if (pass == 0)
+      h9_vertex_repack(x, p);
    uint32_t masks[4], ref;
    int only = -1;
    if (!h9_stencil_state(x, p, -1, masks, &ref))
@@ -1699,6 +1757,10 @@ h9_flush_draw(struct h9_exec *x, bool indexed, int pass)
       uint32_t b = p->vslot_binding[i];
       if (!p->vbufs[i].attributeCount || !x->vbuf[b])
          continue;
+      if (x->vcopy[b] && h9_vertex_unaligned(x, p, b)) {
+         wgpuRenderPassEncoderSetVertexBuffer(x->rp, i, x->vcopy[b], p->vslot_offset[i], WGPU_WHOLE_SIZE);
+         continue;
+      }
       wgpuRenderPassEncoderSetVertexBuffer(x->rp, i, x->vbuf[b]->buf, x->vbuf_offset[b] + p->vslot_offset[i],
                                            WGPU_WHOLE_SIZE);
    }
@@ -2621,6 +2683,7 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
       for (uint32_t i = 0; i < b->binding_count; i++) {
          uint32_t s = b->first_binding + i;
          if (s < H9_MAX_VBUFS) {
+            h9_drop_vcopy(x, s);
             x->vbuf[s] = h9_buffer_from_handle(b->buffers[i]);
             x->vbuf_offset[s] = b->offsets[i];
          }
@@ -2714,6 +2777,9 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
       break;
    }
    case VK_CMD_BEGIN_RENDERING:
+      /* What was drawn before may since have been rewritten. */
+      for (uint32_t b = 0; b < H9_MAX_VBUFS; b++)
+         h9_drop_vcopy(x, b);
       h9_end_passes(x);
       x->rendering = c->u.begin_rendering.rendering_info;
       /* WebGPU renders to one layer: the clears of the others are passes
@@ -3066,6 +3132,8 @@ h9_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       wgpuQueueSubmit(dev->q, 1, &cb);
       wgpuCommandBufferRelease(cb);
       wgpuCommandEncoderRelease(x.enc);
+      for (uint32_t b = 0; b < H9_MAX_VBUFS; b++)
+         h9_drop_vcopy(&x, b);
       if (x.push_bg)
          wgpuBindGroupRelease(x.push_bg);
       if (x.push_buf)

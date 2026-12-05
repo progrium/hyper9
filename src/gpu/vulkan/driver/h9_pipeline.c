@@ -1096,7 +1096,9 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
                 a->offset + vk_format_get_blocksize(a->format) > stride)
                fits = false;
          }
-         p->vbufs[b] = (WGPUVertexBufferLayout){ .arrayStride = stride, .stepMode = step,
+         /* Strides that aren't multiples of 4 draw from a copy with the
+          * stride rounded up (h9_vertex_repack). */
+         p->vbufs[b] = (WGPUVertexBufferLayout){ .arrayStride = align(stride, 4), .stepMode = step,
                                                  .attributes = &p->attrs[nattr] };
          p->vslot_binding[b] = b;
          p->vslot_offset[b] = 0;
@@ -1119,7 +1121,7 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
                if (extra >= H9_MAX_VBUFS)
                   continue;
                slot = extra++;
-               p->vbufs[slot] = (WGPUVertexBufferLayout){ .arrayStride = stride, .stepMode = step,
+               p->vbufs[slot] = (WGPUVertexBufferLayout){ .arrayStride = align(stride, 4), .stepMode = step,
                                                           .attributes = &p->attrs[nattr] };
                p->vslot_binding[slot] = b;
                p->vslot_offset[slot] = a->offset;

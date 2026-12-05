@@ -109,7 +109,7 @@ h9_xfb_get_pipeline(struct h9_device *dev, struct h9_pipeline *p)
       uint32_t b = p->vslot_binding[s];
       if (b >= H9_XFB_MAX_VBUFS)
          continue;
-      binds[b].stride = vb->arrayStride;
+      binds[b].stride = p->vbuf_strides[b];
       binds[b].per_instance = vb->stepMode == WGPUVertexStepMode_Instance;
       nbind = MAX2(nbind, b + 1);
       for (uint32_t i = 0; i < vb->attributeCount && nattr < ARRAY_SIZE(attrs); i++) {

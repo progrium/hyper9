@@ -123,12 +123,6 @@ static struct h9_format formats[] = {
    C(ASTC_8x8_SRGB_BLOCK, ASTC8x8UnormSrgb, 16, 8, 8),
 };
 
-/* Vertex formats Vulkan has and WebGPU spells differently. */
-static const struct { VkFormat vk; WGPUVertexFormat w; } vertex_extra[] = {
-   { VK_FORMAT_R8G8B8A8_USCALED, WGPUVertexFormat_Uint8x4 },
-   { VK_FORMAT_R16G16_USCALED, WGPUVertexFormat_Uint16x2 },
-};
-
 /* 16-bit normalized textures need WebGPU's texture-formats-tier1, which
  * not every adapter has; without it they're vertex formats only. */
 static bool h9_norm16_textures = true;
@@ -258,9 +252,6 @@ h9_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat 
    VkFormatFeatureFlags2 buffer = 0;
    if (f && f->vtx)
       buffer |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
-   for (unsigned i = 0; i < ARRAY_SIZE(vertex_extra); i++)
-      if (vertex_extra[i].vk == format)
-         buffer |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
 
    pProps->formatProperties = (VkFormatProperties){
       .linearTilingFeatures = (VkFormatFeatureFlags)(linear),
