@@ -526,7 +526,9 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(cons
             default: r.type = H9_TINT_OTHER; break;
         }
     }
-    out->wgsl = Dup(wgsl->wgsl);
+    // Vulkan leaves derivatives in non-uniform control flow undefined, where
+    // WGSL rejects the shader: SPIR-V from GLSL has them, in sampling.
+    out->wgsl = Dup("diagnostic(off, derivative_uniformity);\n" + wgsl->wgsl);
     return 0;
 }
 

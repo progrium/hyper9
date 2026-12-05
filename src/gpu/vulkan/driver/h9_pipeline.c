@@ -301,7 +301,8 @@ h9_descriptor_set_bind_group(struct h9_device *dev, struct h9_descriptor_set *se
       struct h9_descriptor *d = set ? h9_set_descriptor(set, ge->vk_binding, ge->vk_element) : NULL;
       if (ge->sampler_half || (d && d->type == VK_DESCRIPTOR_TYPE_SAMPLER)) {
          if (d && d->sampler)
-            e->sampler = d->sampler->sampler;
+            e->sampler = ge->plain_sampler && d->sampler->plain ? d->sampler->plain
+                                                                : d->sampler->sampler;
       } else if (d && d->buffer) {
          e->buffer = d->buffer->buf;
          e->offset = d->offset;
@@ -585,6 +586,7 @@ h9_pipeline_build_layout(struct h9_device *dev, struct h9_pipeline *p,
          struct h9_bgl_entry *ge = &grp->entries[grp->entry_count++];
          ge->binding = r->binding;
          ge->sampler_half = is_sampler_half;
+         ge->plain_sampler = r->type == H9_TINT_SAMPLER;
          h9_vk_slot(&p->shader_layout, g, r->binding, &ge->vk_binding, &ge->vk_element);
          ge->dynamic_index = -1;
          ge->min_size = r->type == H9_TINT_UNIFORM_BUFFER ? align64(r->min_size, 16) : r->min_size;

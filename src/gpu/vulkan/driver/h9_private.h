@@ -204,6 +204,9 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(h9_image_view, vk.base, VkImageView,
 struct h9_sampler {
    struct vk_sampler vk;
    WGPUSampler sampler;
+   /* For a comparison sampler, its twin without the comparison, for shaders
+    * that only query the image (no Dref), whose binding is a plain sampler. */
+   WGPUSampler plain;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_sampler, vk.base, VkSampler, VK_OBJECT_TYPE_SAMPLER)
 
@@ -272,6 +275,7 @@ struct h9_bgl_entry {
    uint32_t vk_element;       /* and the element of it, for arrays of buffers */
    bool array_view;           /* textures: the shader reads a 2D array */
    bool sampler_half;         /* the sampler of a combined image sampler */
+   bool plain_sampler;        /* a sampler binding without comparison */
    bool dynamic;
    int32_t dynamic_index;
    uint64_t min_size;         /* buffers: the size the shaders' types need */
