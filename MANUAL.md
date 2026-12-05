@@ -2028,7 +2028,12 @@ frames, each a 4-byte little-endian length and that many bytes, in both
 directions. `N/status` says the connection's state, the backend, the
 adapter, and the GPU memory the machine's connections hold. Programs
 written against Dawn's `webgpu.h` use a guest library that does all of
-this.
+this, `libwebgpu_h9.so`, built for amd64 and arm64 Linux, against glibc and
+musl, by `zig build gpu-client` (DEVELOPING.md). They link it as they
+would `libwebgpu_dawn.so`, and a copy by that name lets a prebuilt program
+load it. It finds the device at `$H9_GPU`, `/dev/gpu`, or `/9/dev/gpu`,
+and when the revision doesn't match, `wgpuCreateInstance` returns null and
+says so on standard error.
 
 - Without `--gpu`, `#G` is masked, and `--print` lists it in the devmask.
 - `--gpu=low-power` picks the low-power adapter, and `--gpu-memory SIZE`

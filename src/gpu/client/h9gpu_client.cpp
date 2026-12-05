@@ -130,29 +130,29 @@ std::string ReadSmall(const std::string& path) {
     return s;
 }
 
-// Serializer frames the client's commands. The buffer holds one frame, its
-// length first; Flush writes it whole. It's reserved at the frame maximum
-// so a span GetCommandSpace returned stays put while the frame grows.
+// Serializer frames the client's commands. The buffer holds one frame's
+// commands, and Flush writes its length and then it. The commands must be
+// 8-byte aligned, so the length isn't kept in front of them. The buffer is
+// reserved at the frame maximum so a span GetCommandSpace returned stays
+// put while the frame grows.
 class Serializer final : public dawn::wire::CommandSerializer {
   public:
     explicit Serializer(struct Connection* c) : mConn(c) {
-        mBuf.reserve(kHeader + kFrameMax);
-        mBuf.resize(kHeader);
+        mBuf.reserve(kFrameMax);
     }
     size_t GetMaximumAllocationSize() const override { return kFrameMax; }
     std::optional<std::span<volatile std::byte>> GetCommandSpace(size_t size) override {
         if (size > kFrameMax) return std::nullopt;
-        if (mBuf.size() + size > kHeader + kFrameMax && !Flush()) {
+        if (mBuf.size() + size > kFrameMax && !Flush()) {
             // Lost: keep taking commands, and drop them.
-            mBuf.resize(kHeader);
+            mBuf.clear();
         }
         size_t at = mBuf.size();
         mBuf.resize(at + size);
         return std::span<volatile std::byte>(mBuf.data() + at, size);
     }
     bool Flush() override;
-    bool Pending() const { return mBuf.size() > kHeader; }
-
+    
   private:
     struct Connection* mConn;
     std::vector<std::byte> mBuf;
@@ -181,20 +181,24 @@ struct Connection {
 };
 
 bool Serializer::Flush() {
-    size_t len = mBuf.size() - kHeader;
+    size_t len = mBuf.size();
     if (len == 0) return true;
     if (mConn->lost) {
-        mBuf.resize(kHeader);
+        mBuf.clear();
         return false;
     }
     if (mConn->wire < 0) return true;  // before wire is open: keep it for the first flush
-    mBuf[0] = std::byte(len);
-    mBuf[1] = std::byte(len >> 8);
-    mBuf[2] = std::byte(len >> 16);
-    mBuf[3] = std::byte(len >> 24);
-    bool ok = WriteAll(mConn->wire, mBuf.data(), mBuf.size());
+    uint8_t h[kHeader] = {uint8_t(len), uint8_t(len >> 8), uint8_t(len >> 16), uint8_t(len >> 24)};
+    // Small frames go in one write with their length, big ones in two.
+    bool ok;
+    if (len <= 64 << 10) {
+        mBuf.insert(mBuf.begin(), reinterpret_cast<std::byte*>(h), reinterpret_cast<std::byte*>(h) + kHeader);
+        ok = WriteAll(mConn->wire, mBuf.data(), mBuf.size());
+    } else {
+        ok = WriteAll(mConn->wire, h, kHeader) && WriteAll(mConn->wire, mBuf.data(), len);
+    }
     DBG("conn %d: sent frame of %zu bytes\n", mConn->n, len);
-    mBuf.resize(kHeader);
+    mBuf.clear();
     if (!ok) mConn->Lose(strerror(errno));
     return ok;
 }
@@ -218,6 +222,7 @@ void Connection::Reader() {
     std::vector<std::byte> in;
     size_t off = 0;
     std::vector<std::byte> chunk(1u << 20);
+    std::vector<std::byte> aligned;
     const char* why = "end of file";
     for (;;) {
         ssize_t r = read(wire, chunk.data(), chunk.size());
@@ -238,10 +243,17 @@ void Connection::Reader() {
             }
             if (have < kHeader + len) break;
             DBG("conn %d: got frame of %zu bytes\n", n, len);
+            // The commands must be 8-byte aligned, which they're not after
+            // a length at an odd place in the stream: copy them if so.
+            const std::byte* p = in.data() + off + kHeader;
+            if (reinterpret_cast<uintptr_t>(p) % 8 != 0) {
+                aligned.assign(p, p + len);
+                p = aligned.data();
+            }
             bool ok;
             {
                 Api g(true);
-                ok = client->HandleCommands(std::span<const volatile std::byte>(in.data() + off + kHeader, len));
+                ok = client->HandleCommands(std::span<const volatile std::byte>(p, len));
             }
             off += kHeader + len;
             Bump();

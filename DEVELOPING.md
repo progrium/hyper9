@@ -245,6 +245,32 @@ Mesa's lavapipe or SwiftShader, chosen with `VK_ICD_FILENAMES`.
 process; `H9_GPU_BACKEND=vulkan` or `null` picks the adapter, and Null
 validates but doesn't execute, so the readback cases need Vulkan.
 
+`zig build gpu-client` builds the guest's `webgpu.h`, `libwebgpu_h9.so`
+(`src/gpu/client`), from Dawn's source in `.local/src/dawn` (or
+`-Ddawn-src`): Dawn's wire client, with a transport that frames its
+commands onto `/dev/gpu/N/wire` (or `/9/dev/gpu` from Linux), checks the
+revision on `clone`, and reads the server's frames on a thread of its own.
+Dawn's generators need Python 3 (`-Dpython`). It builds for amd64 and
+arm64, against glibc (2.28 and later) and musl, with libc++ linked in, into
+`zig-out/gpu-client/<arch>-<libc>/`, beside a copy named
+`libwebgpu_dawn.so` and three test programs: `clear` (a texture cleared
+and read back), `compute` (a compute shader's result read back), and
+`bigwrite` (an 8 MiB `writeTexture` read back). The integration cases run
+those from the Alpine root with `--gpu`, and skip unless h9 is built with
+`-Dgpu=dawn` and `zig build gpu-client` has run:
+
+```sh
+zig build gpu-client
+VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json \
+  zig build integration -Dgpu=dawn -Dtarget=x86_64-linux-gnu.2.31 -Dpending -Dfilter=gpu-device
+```
+
+The library looks for the device at `$H9_GPU`, `/dev/gpu`, then
+`/9/dev/gpu`. `H9_GPU_DEBUG=1` logs each frame to standard error, and
+`H9_GPU_FLUSH=all` sends commands after every call instead of only after
+the ones a program can wait on (submits, `Async` calls, `ProcessEvents`,
+and `WaitAny`).
+
 ### Wine
 
 `scripts/wine-root.sh` makes an Alpine amd64 root with Wine 11 in it, at
