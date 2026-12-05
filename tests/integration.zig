@@ -7192,6 +7192,18 @@ test "the GPU kproc ticks the backend while work is outstanding [gpu-device]" {
     try runGpu(&le, &.{"--gpu"}, "tick");
 }
 
+test "scanout without --gfx fails with no screen [gpu-screen]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpu(&le, &.{"--gpu"}, "noscreen");
+}
+
+test "a connection claims scanout, a second claim fails with screen in use, and ring, slot, and present run in order [gpu-screen]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try runGpu(&le, &.{ "--gpu", "--gfx=headless" }, "scanout");
+}
+
 test "a note interrupts a writer blocked on a full wire queue [gpu-device]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);

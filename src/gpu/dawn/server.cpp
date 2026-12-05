@@ -619,6 +619,7 @@ int h9gpu_conn_ctl(h9gpu_conn* c, int argc, const char* const* argv, char* err, 
 int h9gpu_conn_tick(h9gpu_conn* c) {
     Scope s(c);
     bool busy = dawn::native::InstanceProcessEvents(c->instance);
+    busy = h9gpu_dawn_scanout_tick(c) != 0 || busy;
     c->drain();
     return busy ? 1 : 0;
 }

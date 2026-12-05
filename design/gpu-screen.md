@@ -51,7 +51,7 @@ A `#G` connection takes the window with three `ctl` commands and a new file, `N/
 | Command or file | Does |
 | --- | --- |
 | open `N/scanout` | Claims scanout for the connection. It fails with "screen in use" when another connection holds it, and "no screen" when the machine has no `--gfx`. One open at a time; closing it, or ending the connection, lets the screen go back to devdraw |
-| `ring K FORMAT` | With scanout claimed, makes K textures (2 to 4) at the screen's current size in pixels, in `bgra8unorm` or `rgba8unorm`, usable as render attachments, copy sources, and textures to sample |
+| `ring K FORMAT DEVICE GEN` | With scanout claimed, makes K textures (2 to 4) at the screen's current size in pixels, in `bgra8unorm` or `rgba8unorm`, on the client's device whose wire handle is DEVICE GEN (a connection can have several devices, and Dawn Wire injects a texture against a device's handle), usable as render attachments, copy sources, and textures to sample |
 | `slot I ID GEN` | Injects ring texture I behind the handle the client reserved for it with `ReserveTexture` |
 | `present I [X0 Y0 X1 Y1]...` | Shows ring texture I, with the damaged rectangles, all of it if none are given |
 | read `N/scanout` | Events, a line each: `size W H SCALE` when the claim starts and when the window is resized; `frame SEQ NS` after each present reaches the screen, for pacing; `lost` when the screen is taken away (the window closed) |
@@ -87,7 +87,7 @@ A machine with both `--gfx` and `--gpu` can replace what its window shows with a
 - [x] Integration: "with -Dgpu=dawn, devdraw's screen reaches the headless screen through the presenter": a draw fixture fills a rectangle, and `gfx.headless.pixels` reads it back.
 - [ ] Integration: "a Linux WebGPU program claims scanout, renders a color into its ring, presents it, and the headless screen shows it".
 - [ ] Integration: "scanout ends when the claim closes, and devdraw's screen is shown again".
-- [ ] Integration: "a second claim fails with screen in use", and "scanout without --gfx fails with no screen".
+- [x] Integration: "a second claim fails with screen in use", and "scanout without --gfx fails with no screen".
 - [ ] Integration: "present follows the rendering written before it": a client renders and presents in a loop without waiting, and every frame read back is complete.
 - [ ] Integration: "a scanout client reads /dev/mouse and /dev/kbd events injected by the headless hooks".
 - [ ] By hand: rio and a scanout program in the window on macOS (Metal), Windows (D3D12), and Linux X11 (Vulkan), and a window resize while scanout is held.
@@ -117,3 +117,5 @@ A machine with both `--gfx` and `--gpu` can replace what its window shows with a
 - **The Cocoa surface** is `src/host/present-cocoa.m`: a `CAMetalLayer` added as the top sublayer of drawterm's view's layer, found through `[NSApp windows]`. A resize that changes `gscreen`'s size is picked up by the presenter even when the backend doesn't call `screensize` through `gfx.c`. It hasn't run on a Mac yet.
 - **Scanout's side of the presenter** is `h9_present_claim`, `h9_present_release`, `h9_present_native`, and `h9_present_frame` in `src/gpu/present.h`, for `#G`. Since each `#G` connection has a Dawn instance of its own, the connection makes its own surface on the window's native handle, and the presenter unconfigures its surface for the claim and configures it again at the release. The headless screen has no surface, so a connection hands its frames in as pixels, and the presenter presents them as frames.
 - **The screen device has its own Dawn instance and adapter**, not the one `#G` uses; sharing them waits for the Dawn server's instance.
+
+**2026-12-05, scanout on the gpu-spike.** `N/scanout` in `src/kern/dev/gpu.zig` claims the screen through the backend's `h9gpu_conn_scanout`, in the connection's order, and ring, slot, and present go to the backend through `h9gpu_conn_ctl`. On Dawn they're `src/gpu/dawn/scanout.cpp`: the ring is made on the client's device and injected behind its reserved handles, and a present blits into a surface made on the connection's own instance from the window's `CAMetalLayer`, or reads the slot back and hands it to the presenter as a frame on the headless screen. The presenter's side is `h9_present_claim`, `h9_present_release`, `h9_present_native`, and `h9_present_frame`. While scanout is held, the connection's kproc ticks, so a resize reaches the client as a `size` event. The Dawn host test "scanout presents the ring in order" passes on lavapipe; the window path waits on the Mac.
