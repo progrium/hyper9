@@ -115,6 +115,7 @@ struct h9_device {
    WGPUShaderModule blit_module;
    struct hash_table *blit_pipelines;
    /* h9_rewrite_indices's, made at first use. */
+   struct list_head host_images;  /* struct h9_image, host_link */
    WGPUComputePipeline rewrite_pipeline;
    WGPUBindGroupLayout rewrite_bgl;
    bool lost;
@@ -155,6 +156,13 @@ struct h9_image {
    WGPUTextureFormat wformat;
    uint32_t bpp;   /* bytes per texel block */
    uint32_t block_w, block_h;
+   /* A linear image bound to host-visible memory is mirrored there, as
+    * GetImageSubresourceLayout lays it out: uploaded before each submit
+    * and read back after (h9_upload_host_memory, h9_readback_images). */
+   struct h9_device_memory *mem;
+   uint64_t offset;
+   struct list_head host_link;
+   bool on_host_list;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
 
@@ -290,6 +298,8 @@ struct h9_pipeline {
    /* Draws whose indices h9_rewrite_indices rewrites, for triangle fans
     * and the last vertex provoking: H9_REWRITE_*, or 0. */
    uint32_t rewrite;
+   /* VK_CULL_MODE_FRONT_AND_BACK on triangles: draws nothing. */
+   bool cull_all;
    bool primitive_restart;
    uint64_t dynamic;  /* bits of VkDynamicState that WebGPU bakes in */
    VkViewport viewport;

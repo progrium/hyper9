@@ -321,6 +321,9 @@ WebGPU allows), and `provoking` (flat shading with each provoking vertex
 mode and topology, triangle fans included, written as a PPM to compare
 with lavapipe's). Build their shaders with `glslangValidator -V`.
 `H9VK_DEBUG=1` prints each shader's WGSL.
+`src/gpu/vulkan/test/deqp-subset.py` runs the driver's dEQP-VK subset from
+a build of the Vulkan CTS (`deqp-vk`), with `H9_ICD` naming the driver's
+manifest, and writes each case's result as JSON.
 
 ### Wine
 

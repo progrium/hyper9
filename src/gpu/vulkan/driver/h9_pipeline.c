@@ -1031,6 +1031,9 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
                               rs->cullMode == VK_CULL_MODE_BACK_BIT ? WGPUCullMode_Back :
                               rs->cullMode == VK_CULL_MODE_NONE ? WGPUCullMode_None :
                               WGPUCullMode_None;
+      p->cull_all = rs->cullMode == VK_CULL_MODE_FRONT_AND_BACK &&
+                    p->topology >= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
+                    p->topology <= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
       d->primitive.unclippedDepth = rs->depthClampEnable && pdev->has_depth_clip_control;
       if (rs->polygonMode != VK_POLYGON_MODE_FILL)
          fprintf(stderr, "h9vk: polygon mode %d drawn as fill\n", rs->polygonMode);

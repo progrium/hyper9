@@ -698,7 +698,7 @@ static bool
 h9_flush_draw(struct h9_exec *x, bool indexed)
 {
    struct h9_pipeline *p = x->pipeline[0];
-   if (!x->rp || !p)
+   if (!x->rp || !p || p->cull_all)
       return false;
    uint64_t key = 0;
    if (p->dynamic & 1)
@@ -1218,6 +1218,19 @@ h9_map_cb(WGPUMapAsyncStatus status, WGPUStringView msg, void *u1, void *u2)
    (*(uint32_t *)u1)--;
 }
 
+/* A linear image's first level, every layer, as it lies in its memory. */
+static uint64_t
+h9_linear_layout(const struct h9_image *img, WGPUTexelCopyBufferLayout *layout, WGPUExtent3D *ext)
+{
+   uint32_t w = img->vk.extent.width, h = img->vk.extent.height;
+   uint32_t rows = DIV_ROUND_UP(h, img->block_h);
+   uint64_t row = align64(DIV_ROUND_UP(w, img->block_w) * img->bpp, 256);
+   uint32_t depth = img->vk.image_type == VK_IMAGE_TYPE_3D ? img->vk.extent.depth : img->vk.array_layers;
+   *layout = (WGPUTexelCopyBufferLayout){ .offset = 0, .bytesPerRow = row, .rowsPerImage = rows };
+   *ext = (WGPUExtent3D){ w, img->vk.image_type == VK_IMAGE_TYPE_1D ? 1 : h, depth };
+   return row * rows * (depth - 1) + row * (rows - 1) + DIV_ROUND_UP(w, img->block_w) * img->bpp;
+}
+
 static void
 h9_upload_host_memory(struct h9_device *dev)
 {
@@ -1231,9 +1244,77 @@ h9_upload_host_memory(struct h9_device *dev)
       if (size)
          wgpuQueueWriteBuffer(dev->q, buf->buf, 0, (char *)mem->map + buf->offset, size);
    }
+   list_for_each_entry(struct h9_image, img, &dev->host_images, host_link) {
+      struct h9_device_memory *mem = img->mem;
+      if (!(mem->dirty || mem->mapped))
+         continue;
+      WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+      dst.texture = img->tex;
+      WGPUTexelCopyBufferLayout layout;
+      WGPUExtent3D ext;
+      uint64_t size = h9_linear_layout(img, &layout, &ext);
+      if (img->offset + size <= mem->vk.size)
+         wgpuQueueWriteTexture(dev->q, &dst, (char *)mem->map + img->offset, size, &layout, &ext);
+   }
    list_for_each_entry(struct h9_buffer, buf, &dev->host_buffers, host_link)
       if (buf->mem)
          buf->mem->dirty = false;
+   list_for_each_entry(struct h9_image, img, &dev->host_images, host_link)
+      img->mem->dirty = false;
+}
+
+static void
+h9_readback_images(struct h9_device *dev)
+{
+   unsigned n = 0;
+   list_for_each_entry(struct h9_image, img, &dev->host_images, host_link)
+      n++;
+   if (!n)
+      return;
+   WGPUBuffer *staging = calloc(n, sizeof(*staging));
+   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev->dev, NULL);
+   unsigned i = 0;
+   list_for_each_entry(struct h9_image, img, &dev->host_images, host_link) {
+      WGPUTexelCopyBufferLayout layout;
+      WGPUExtent3D ext;
+      WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+      bd.size = align64(h9_linear_layout(img, &layout, &ext), 4);
+      bd.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+      staging[i] = wgpuDeviceCreateBuffer(dev->dev, &bd);
+      WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+      src.texture = img->tex;
+      WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+      dst.buffer = staging[i];
+      dst.layout = layout;
+      wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &ext);
+      i++;
+   }
+   WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+   wgpuQueueSubmit(dev->q, 1, &cb);
+   wgpuCommandBufferRelease(cb);
+   wgpuCommandEncoderRelease(enc);
+
+   uint32_t pending = n;
+   for (i = 0; i < n; i++)
+      wgpuBufferMapAsync(staging[i], WGPUMapMode_Read, 0, WGPU_WHOLE_MAP_SIZE,
+         (WGPUBufferMapCallbackInfo){ .mode = WGPUCallbackMode_AllowProcessEvents,
+                                      .callback = h9_map_cb, .userdata1 = &pending });
+   while (pending)
+      wgpuInstanceProcessEvents(dev->instance->wgpu);
+
+   i = 0;
+   list_for_each_entry(struct h9_image, img, &dev->host_images, host_link) {
+      WGPUTexelCopyBufferLayout layout;
+      WGPUExtent3D ext;
+      uint64_t size = h9_linear_layout(img, &layout, &ext);
+      const void *src = wgpuBufferGetConstMappedRange(staging[i], 0, align64(size, 4));
+      if (src && img->offset + size <= img->mem->vk.size)
+         memcpy((char *)img->mem->map + img->offset, src, size);
+      wgpuBufferUnmap(staging[i]);
+      wgpuBufferRelease(staging[i]);
+      i++;
+   }
+   free(staging);
 }
 
 static void
@@ -1308,6 +1389,7 @@ h9_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
       h9_readback(dev, &x.written);
       util_dynarray_fini(&x.written);
+      h9_readback_images(dev);
 
       bool done = false;
       wgpuQueueOnSubmittedWorkDone(dev->q, (WGPUQueueWorkDoneCallbackInfo){
