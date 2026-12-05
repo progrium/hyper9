@@ -1,5 +1,6 @@
 // zig build h9wl: the Wayland compositor for Linux guests
-// (design/wayland-compositor.md) and wlfill, its test client, for amd64
+// (design/wayland-compositor.md) and its test clients wlfill (wl_shm) and
+// wlgpu (h9_gpu_buffer_v1), for amd64
 // musl, into zig-out/h9wl/amd64-musl/ beside a copy of libwebgpu_h9.so.
 //
 // They link against the Alpine libraries and headers in h9wl's Linux root
@@ -10,12 +11,13 @@ const std = @import("std");
 
 pub const out_dir = "h9wl/amd64-musl";
 
-const sources = [_][]const u8{ "main.c", "render.c", "input.c", "xwayland.c" };
+const sources = [_][]const u8{ "main.c", "render.c", "input.c", "xwayland.c", "gpubuf.c" };
 const protocols = [_][]const u8{
     "xdg-shell-protocol.c",
     "xdg-decoration-unstable-v1-protocol.c",
     "viewporter-protocol.c",
     "presentation-time-protocol.c",
+    "h9-gpu-buffer-v1-protocol.c",
 };
 const flags = [_][]const u8{ "-std=gnu11", "-Wall", "-Wno-unused-parameter" };
 
@@ -70,6 +72,19 @@ pub fn addSteps(b: *std.Build) void {
     t.linkSystemLibrary("wayland-client", .{ .use_pkg_config = .no });
     const fill = b.addExecutable(.{ .name = "wlfill", .root_module = t, .linkage = .dynamic });
     step.dependOn(&b.addInstallArtifact(fill, .{ .dest_dir = .{ .override = dest } }).step);
+
+    const g = b.createModule(.{ .target = target, .optimize = .ReleaseSafe, .link_libc = true });
+    g.addCSourceFiles(.{ .root = b.path("src/h9wl"), .files = &.{"test/wlgpu.c"}, .flags = &flags });
+    g.addCSourceFiles(.{ .root = b.path("src/h9wl/proto"), .files = &.{ "xdg-shell-protocol.c", "h9-gpu-buffer-v1-protocol.c" }, .flags = &flags });
+    g.addIncludePath(.{ .cwd_relative = dawn_inc });
+    g.addIncludePath(.{ .cwd_relative = inc });
+    g.addIncludePath(b.path("src/gpu/client"));
+    g.addLibraryPath(.{ .cwd_relative = lib });
+    g.addLibraryPath(.{ .cwd_relative = client });
+    for ([_][]const u8{ "wayland-client", "webgpu_h9" }) |l| g.linkSystemLibrary(l, .{ .use_pkg_config = .no });
+    g.addRPathSpecial("$ORIGIN");
+    const gpu = b.addExecutable(.{ .name = "wlgpu", .root_module = g, .linkage = .dynamic });
+    step.dependOn(&b.addInstallArtifact(gpu, .{ .dest_dir = .{ .override = dest } }).step);
 
     step.dependOn(&b.addInstallFileWithDir(.{ .cwd_relative = b.pathJoin(&.{ client, "libwebgpu_h9.so" }) }, dest, "libwebgpu_h9.so").step);
 }

@@ -167,7 +167,22 @@ static void upload(struct surface *s, struct wl_resource *buf) {
 static void surface_commit(struct wl_client *c, struct wl_resource *r) {
 	struct surface *s = surface_from(r);
 	if (s->pattached) {
-		if (s->pbuf) {
+		struct gpubuf *gb = s->pbuf ? gpubuf_from(s->pbuf) : NULL;
+		if (s->gbuf && s->gbuf != gb) gpubuf_drop(s->gbuf);
+		if (gb) {
+			if (gpubuf_take(gb)) {
+				s->gbuf = gb;
+				gpubuf_attach(gb, s);
+				if (s->tex) rtex_free(s->tex);
+				s->tex = NULL;
+				s->bw = rtex_w(gpubuf_tex(gb));
+				s->bh = rtex_h(gpubuf_tex(gb));
+				s->opaque_alpha = false;
+				s->mapped = true;
+			} else {
+				fprintf(stderr, "h9wl: a client committed a GPU buffer without ending its access\n");
+			}
+		} else if (s->pbuf) {
 			upload(s, s->pbuf);
 			s->mapped = true;
 		} else {
@@ -229,6 +244,7 @@ static void surface_gone(struct wl_resource *r) {
 		s->sub->surface = NULL;
 	}
 	if (s->xdg) s->xdg->surface = NULL;
+	if (s->gbuf) gpubuf_drop(s->gbuf);
 	wl_list_remove(&s->pbuf_destroy.link);
 	if (s->tex) rtex_free(s->tex);
 	wl_list_remove(&s->link);
@@ -914,7 +930,8 @@ void output_resized(int w, int h, int scale) {
 // ---- compositing ----
 
 static void draw_surface(struct surface *s, int x, int y, struct box *dmg) {
-	if (!s || !s->mapped || !s->tex) return;
+	struct rtex *tex = s && s->gbuf ? gpubuf_tex(s->gbuf) : s ? s->tex : NULL;
+	if (!s || !s->mapped || !tex) return;
 	struct box dst = {x, y, s->w, s->h};
 	double src[4] = {0, 0, s->bw, s->bh};
 	if (s->vp_src_set) {
@@ -924,7 +941,7 @@ static void draw_surface(struct surface *s, int x, int y, struct box *dmg) {
 		src[3] = s->vp_src[3] * s->scale;
 	}
 	static const float white[4] = {1, 1, 1, 1};
-	render_quad(s->tex, dst, src, white, s->opaque_alpha);
+	render_quad(tex, dst, src, white, s->opaque_alpha);
 	struct subsurf *ss;
 	wl_list_for_each(ss, &s->subs, link) draw_surface(ss->surface, x + ss->x, y + ss->y, dmg);
 }
@@ -1012,6 +1029,8 @@ void frame_done(uint64_t ns) {
 	}
 	if (server.repaint_wanted) wl_event_source_timer_update(server.repaint_timer, 1);
 }
+
+void after_frame(void) { gpubuf_after_frame(); }
 
 // ---- hit testing and focus ----
 
@@ -1176,6 +1195,7 @@ int main(int argc, char **argv) {
 	wl_global_create(server.display, &wp_presentation_interface, 1, NULL, bind_presentation);
 	seat_init();
 	data_init();
+	gpubuf_init();
 
 	server.repaint_timer = wl_event_loop_add_timer(server.loop, repaint_timer, NULL);
 	server.poll_timer = wl_event_loop_add_timer(server.loop, poll_timer, NULL);
