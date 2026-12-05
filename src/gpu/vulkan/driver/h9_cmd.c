@@ -548,6 +548,129 @@ h9_repack(struct h9_exec *x, WGPUBuffer src, uint64_t src_base, uint64_t src_pit
    wgpuBindGroupRelease(bg);
 }
 
+/* WebGPU copies into the depth aspect only of depth16unorm, so buffer to
+ * depth copies draw: a quad over the region whose fragment shader reads
+ * the depth from the buffer and writes it as frag_depth. */
+static const char h9_depth_upload_wgsl[] =
+   "struct P { base : u32, pitch : u32, ox : u32, oy : u32, kind : u32 }\n"
+   "var<immediate> p : P;\n"
+   "@group(0) @binding(0) var<storage, read> src : array<u32>;\n"
+   "@vertex fn vs(@builtin(vertex_index) i : u32) -> @builtin(position) vec4f {\n"
+   "  let c = vec2f(f32(i & 1u), f32(i >> 1u));\n"
+   "  return vec4f(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, 0.0, 1.0);\n"
+   "}\n"
+   "@fragment fn fs(@builtin(position) pos : vec4f) -> @builtin(frag_depth) f32 {\n"
+   "  let x = u32(pos.x) - p.ox; let y = u32(pos.y) - p.oy;\n"
+   "  if (p.kind == 0u) {\n"
+   "    let a = p.base + y * p.pitch + x * 2u;\n"
+   "    return f32((src[a / 4u] >> ((a & 2u) * 8u)) & 0xffffu) / 65535.0;\n"
+   "  }\n"
+   "  let w = src[(p.base + y * p.pitch + x * 4u) / 4u];\n"
+   "  if (p.kind == 1u) { return bitcast<f32>(w); }\n"
+   "  return f32(w & 0xffffffu) / 16777215.0;\n"
+   "}\n";
+
+static void
+h9_upload_depth(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *img,
+                const VkBufferImageCopy2 *r, uint32_t layer, uint64_t base, uint64_t pitch)
+{
+   struct h9_device *dev = x->dev;
+   WGPUTextureFormat fmt = img->wformat;
+   struct hash_entry *he = _mesa_hash_table_search(dev->blit_pipelines, (void *)(uintptr_t)(0x10000 + fmt));
+   if (!he) {
+      WGPUShaderSourceWGSL ss = WGPU_SHADER_SOURCE_WGSL_INIT;
+      ss.code = h9_sv(h9_depth_upload_wgsl);
+      WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+      md.nextInChain = &ss.chain;
+      WGPUShaderModule mod = wgpuDeviceCreateShaderModule(dev->dev, &md);
+      WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+      e.binding = 0;
+      e.visibility = WGPUShaderStage_Fragment;
+      e.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+      WGPUBindGroupLayoutDescriptor bd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+      bd.entryCount = 1;
+      bd.entries = &e;
+      WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(dev->dev, &bd);
+      WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+      pld.bindGroupLayoutCount = 1;
+      pld.bindGroupLayouts = &bgl;
+      pld.immediateSize = 20;
+      WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(dev->dev, &pld);
+      WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+      ds.format = fmt;
+      ds.depthWriteEnabled = WGPUOptionalBool_True;
+      ds.depthCompare = WGPUCompareFunction_Always;
+      ds.stencilReadMask = 0;
+      ds.stencilWriteMask = 0;
+      WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+      fs.module = mod;
+      fs.entryPoint = h9_sv("fs");
+      WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+      d.layout = pl;
+      d.vertex.module = mod;
+      d.vertex.entryPoint = h9_sv("vs");
+      d.primitive.topology = WGPUPrimitiveTopology_TriangleStrip;
+      d.depthStencil = &ds;
+      d.fragment = &fs;
+      WGPURenderPipeline rp = wgpuDeviceCreateRenderPipeline(dev->dev, &d);
+      wgpuPipelineLayoutRelease(pl);
+      wgpuBindGroupLayoutRelease(bgl);
+      wgpuShaderModuleRelease(mod);
+      he = _mesa_hash_table_insert(dev->blit_pipelines, (void *)(uintptr_t)(0x10000 + fmt), rp);
+   }
+   WGPURenderPipeline rp = he->data;
+
+   uint32_t level = r->imageSubresource.mipLevel;
+   uint32_t mw = MAX2(img->vk.extent.width >> level, 1), mh = MAX2(img->vk.extent.height >> level, 1);
+   WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+   vd.dimension = WGPUTextureViewDimension_2D;
+   vd.baseMipLevel = level;
+   vd.mipLevelCount = 1;
+   vd.baseArrayLayer = r->imageSubresource.baseArrayLayer + layer;
+   vd.arrayLayerCount = 1;
+   WGPUTextureView view = wgpuTextureCreateView(img->tex, &vd);
+   WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+   dsa.view = view;
+   dsa.depthLoadOp = WGPULoadOp_Load;
+   dsa.depthStoreOp = WGPUStoreOp_Store;
+   if (vk_format_has_stencil(img->vk.format)) {
+      dsa.stencilLoadOp = WGPULoadOp_Load;
+      dsa.stencilStoreOp = WGPUStoreOp_Store;
+   }
+   WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+   rd.depthStencilAttachment = &dsa;
+   WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(x->enc, &rd);
+
+   WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
+   be.binding = 0;
+   be.buffer = buf->buf;
+   WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+   bgd.layout = wgpuRenderPipelineGetBindGroupLayout(rp, 0);
+   bgd.entryCount = 1;
+   bgd.entries = &be;
+   WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev->dev, &bgd);
+   wgpuBindGroupLayoutRelease(bgd.layout);
+
+   VkFormat f = img->vk.format;
+   uint32_t kind = f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D16_UNORM_S8_UINT ? 0 :
+                   f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D32_SFLOAT_S8_UINT ? 1 : 2;
+   uint32_t imm[5] = { (uint32_t)base, (uint32_t)pitch, r->imageOffset.x, r->imageOffset.y, kind };
+   wgpuRenderPassEncoderSetPipeline(pass, rp);
+   wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
+   wgpuRenderPassEncoderSetImmediates(pass, 0, imm, sizeof(imm));
+   uint32_t x0 = MIN2(r->imageOffset.x, mw), y0 = MIN2(r->imageOffset.y, mh);
+   uint32_t x1 = MIN2(r->imageOffset.x + r->imageExtent.width, mw);
+   uint32_t y1 = MIN2(r->imageOffset.y + r->imageExtent.height, mh);
+   if (x1 > x0 && y1 > y0) {
+      wgpuRenderPassEncoderSetScissorRect(pass, x0, y0, x1 - x0, y1 - y0);
+      wgpuRenderPassEncoderDraw(pass, 4, 1, 0, 0);
+   }
+   wgpuRenderPassEncoderEnd(pass);
+   wgpuRenderPassEncoderRelease(pass);
+   wgpuBindGroupRelease(bg);
+   wgpuTextureViewRelease(view);
+}
+
 static void
 h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *img,
                      const VkBufferImageCopy2 *r, bool to_image)
@@ -577,6 +700,11 @@ h9_copy_buffer_image(struct h9_exec *x, struct h9_buffer *buf, struct h9_image *
       VkOffset3D off = r->imageOffset;
       if (img->vk.image_type == VK_IMAGE_TYPE_3D)
          off.z += layer;
+      if (to_image && (r->imageSubresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+          vk_format_has_depth(f) && f != VK_FORMAT_D16_UNORM) {
+         h9_upload_depth(x, buf, img, r, layer, layer_off, bpr);
+         continue;
+      }
       WGPUTexelCopyTextureInfo t = h9_tex_copy(img, &r->imageSubresource, off,
                                                img->vk.image_type == VK_IMAGE_TYPE_3D ? 0 : layer);
       WGPUExtent3D ext = { align(r->imageExtent.width, bw), align(r->imageExtent.height, bh), 1 };

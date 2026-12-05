@@ -1074,7 +1074,7 @@ h9_aspect(VkImageAspectFlags aspects, VkFormat format)
 }
 
 static WGPUTextureUsage
-h9_texture_usage(VkImageUsageFlags u, const struct h9_format *f)
+h9_texture_usage(VkImageUsageFlags u, VkFormat format, const struct h9_format *f)
 {
    WGPUTextureUsage w = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
    if (u & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
@@ -1085,6 +1085,9 @@ h9_texture_usage(VkImageUsageFlags u, const struct h9_format *f)
       w |= WGPUTextureUsage_RenderAttachment;
    /* Clears and blits draw into the image. */
    if ((u & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && f->renderable)
+      w |= WGPUTextureUsage_RenderAttachment;
+   /* Copies into depth draw (h9_upload_depth). */
+   if ((u & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && vk_format_has_depth(format))
       w |= WGPUTextureUsage_RenderAttachment;
    if (u & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
       w |= WGPUTextureUsage_TextureBinding;
@@ -1109,7 +1112,7 @@ h9_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    img->block_h = f->bh;
 
    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
-   td.usage = h9_texture_usage(img->vk.usage | img->vk.stencil_usage, f);
+   td.usage = h9_texture_usage(img->vk.usage | img->vk.stencil_usage, pCreateInfo->format, f);
    if (pCreateInfo->samples > 1)
       td.usage &= ~(WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst | WGPUTextureUsage_StorageBinding);
    td.format = f->tex;
