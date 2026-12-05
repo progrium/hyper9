@@ -82,12 +82,59 @@ void FlipY(core::ir::Module& mod) {
     }
 }
 
+// Changes the address space of `root`, a variable's pointer, and of every
+// access, let, and function parameter derived from it, from `from` to
+// read-only storage.
+void ToReadOnlyStorage(core::ir::Module& mod, core::ir::Value* root, core::AddressSpace from) {
+    auto& ty = mod.Types();
+    Vector<core::ir::Value*, 8> todo;
+    todo.Push(root);
+    while (!todo.IsEmpty()) {
+        auto* v = todo.Pop();
+        auto* p = v->Type()->As<core::type::Pointer>();
+        if (!p || p->AddressSpace() != from) continue;
+        v->SetType(ty.ptr(core::AddressSpace::kStorage, p->StoreType(), core::Access::kRead));
+        for (auto usage : v->UsagesUnsorted()) {
+            if (auto* call = usage->instruction->As<core::ir::UserCall>()) {
+                todo.Push(call->Target()->Params()[usage->operand_index - 1]);
+                continue;
+            }
+            if (usage->instruction->Is<core::ir::Let>() ||
+                usage->instruction->Is<core::ir::Access>())
+                todo.Push(usage->instruction->Result());
+        }
+    }
+}
+
+bool HasArray(const core::type::Type* t) {
+    if (t->Is<core::type::Array>()) return true;
+    if (auto* str = t->As<core::type::Struct>()) {
+        for (auto* m : str->Members())
+            if (HasArray(m->Type())) return true;
+    }
+    return false;
+}
+
+// Push constants WebGPU's immediates can't hold (past 64 bytes, or with
+// arrays, which WGSL doesn't allow there): a read-only storage buffer at
+// (group, 0), which the driver fills for each draw.
+void PushStorage(core::ir::Module& mod, uint32_t group) {
+    for (auto* inst : *mod.root_block) {
+        auto* var = inst->As<core::ir::Var>();
+        if (!var) continue;
+        auto* pt = var->Result()->Type()->As<core::type::Pointer>();
+        if (!pt || pt->AddressSpace() != core::AddressSpace::kImmediate) continue;
+        if (pt->StoreType()->Size() <= 64 && !HasArray(pt->StoreType())) continue;
+        ToReadOnlyStorage(mod, var->Result(), core::AddressSpace::kImmediate);
+        var->SetBindingPoint(group, 0);
+    }
+}
+
 // Uniform buffers WebGPU has no room for in a stage become read-only
 // storage buffers. SPIR-V's explicit layout already fits storage's rules,
 // so only the pointers' address space changes: the variable's, and that
 // of every access, let, and function parameter derived from it.
 void StorageUniforms(core::ir::Module& mod, const uint32_t* bps, uint32_t count) {
-    auto& ty = mod.Types();
     for (auto* inst : *mod.root_block) {
         auto* var = inst->As<core::ir::Var>();
         if (!var || !var->BindingPoint()) continue;
@@ -97,25 +144,7 @@ void StorageUniforms(core::ir::Module& mod, const uint32_t* bps, uint32_t count)
         bool want = false;
         for (uint32_t i = 0; i < count && !want; i++)
             want = bps[2 * i] == bp.group && bps[2 * i + 1] == bp.binding % 4096;
-        if (!want) continue;
-
-        Vector<core::ir::Value*, 8> todo;
-        todo.Push(var->Result());
-        while (!todo.IsEmpty()) {
-            auto* v = todo.Pop();
-            auto* p = v->Type()->As<core::type::Pointer>();
-            if (!p || p->AddressSpace() != core::AddressSpace::kUniform) continue;
-            v->SetType(ty.ptr(core::AddressSpace::kStorage, p->StoreType(), core::Access::kRead));
-            for (auto usage : v->UsagesUnsorted()) {
-                if (auto* call = usage->instruction->As<core::ir::UserCall>()) {
-                    todo.Push(call->Target()->Params()[usage->operand_index - 1]);
-                    continue;
-                }
-                if (usage->instruction->Is<core::ir::Let>() ||
-                    usage->instruction->Is<core::ir::Access>())
-                    todo.Push(usage->instruction->Result());
-            }
-        }
+        if (want) ToReadOnlyStorage(mod, var->Result(), core::AddressSpace::kUniform);
     }
 }
 
@@ -399,6 +428,7 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(cons
     if (opts->flat_outputs) FlatOutputs(ir.Get(), opts->flat_outputs);
     if (opts->storage_uniform_count)
         StorageUniforms(ir.Get(), opts->storage_uniforms, opts->storage_uniform_count);
+    if (flags & H9_TINT_PUSH_STORAGE) PushStorage(ir.Get(), opts->push_group);
     if (!h9_remap_buffer_arrays(ir.Get(), opts)) {
         out->error = Dup("an array of buffers the layout doesn't have");
         return -1;

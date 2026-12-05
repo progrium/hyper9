@@ -89,6 +89,11 @@ struct h9_shader_layout {
    uint32_t flat_outputs;  /* the vertex shader's, from the fragment shader */
    /* (set, binding, count, first WebGPU binding of elements past 0) */
    uint32_t buffer_arrays[4 * 64], buffer_array_count;
+   /* Push constants WebGPU's immediates can't hold: a storage buffer in
+    * this group, the one after the layout's sets (H9_TINT_PUSH_STORAGE),
+    * where push_storage allows it. */
+   bool push_storage;
+   uint32_t push_group;
 };
 
 void h9_vk_slot(const struct h9_shader_layout *sl, uint32_t group, uint32_t binding,
@@ -291,6 +296,7 @@ struct h9_pipeline {
    struct h9_group groups[H9_MAX_SETS];
    uint32_t group_count;
    uint32_t push_size;
+   bool push_bound;       /* a stage reads push constants from storage */
 
    WGPUComputePipeline compute;
 

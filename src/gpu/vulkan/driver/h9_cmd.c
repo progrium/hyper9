@@ -11,6 +11,7 @@
 #include "vk_cmd_enqueue_entrypoints.h"
 #include "vk_common_entrypoints.h"
 #include "vk_format.h"
+#include "util/format/u_format.h"
 #include "vk_util.h"
 
 /* ---- command buffers ---- */
@@ -234,6 +235,9 @@ struct h9_exec {
    uint32_t stencil_masks[2][2];   /* front, back: compare, write */
    float depth_bias[3];
    uint8_t push[H9_MAX_PUSH];
+   WGPUBuffer push_buf;            /* h9_bind_push */
+   WGPUBindGroup push_bg;
+   uint64_t push_off;
 
    struct util_dynarray written;  /* struct h9_buffer * */
 
@@ -396,6 +400,45 @@ static void
 h9_clear_view(struct h9_exec *x, struct h9_image *img, uint32_t level, uint32_t layer,
               VkImageAspectFlags aspects, const VkClearValue *value)
 {
+   const struct h9_format *hf = h9_format(img->vk.format);
+   if ((aspects & VK_IMAGE_ASPECT_COLOR_BIT) && hf && !hf->renderable &&
+       !vk_format_is_compressed(img->vk.format)) {
+      /* WebGPU clears only render attachments: copy the value in. */
+      enum pipe_format pf = vk_format_to_pipe_format(img->vk.format);
+      uint32_t bpp = util_format_get_blocksize(pf);
+      uint32_t w = MAX2(img->vk.extent.width >> level, 1), h = MAX2(img->vk.extent.height >> level, 1);
+      uint32_t pitch = align(w * bpp, 256);
+      uint8_t texel[16] = { 0 };
+      VkClearColorValue cv = value->color;
+      if (!vk_format_is_int(img->vk.format))
+         for (int i = 0; i < 4; i++)
+            if (isnan(cv.float32[i]))
+               cv.float32[i] = 0;
+      util_format_pack_rgba(pf, texel, &cv, 1);
+      WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+      bd.size = (uint64_t)pitch * h;
+      bd.usage = WGPUBufferUsage_CopySrc;
+      bd.mappedAtCreation = true;
+      WGPUBuffer b = wgpuDeviceCreateBuffer(x->dev->dev, &bd);
+      uint8_t *m = wgpuBufferGetMappedRange(b, 0, bd.size);
+      if (m) {
+         for (uint32_t y = 0; y < h; y++)
+            for (uint32_t i = 0; i < w; i++)
+               memcpy(m + (uint64_t)y * pitch + i * bpp, texel, bpp);
+      }
+      wgpuBufferUnmap(b);
+      WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+      src.buffer = b;
+      src.layout.bytesPerRow = pitch;
+      src.layout.rowsPerImage = h;
+      WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+      dst.texture = img->tex;
+      dst.mipLevel = level;
+      dst.origin = (WGPUOrigin3D){ 0, 0, layer };
+      wgpuCommandEncoderCopyBufferToTexture(x->enc, &src, &dst, &(WGPUExtent3D){ w, h, 1 });
+      wgpuBufferRelease(b);
+      return;
+   }
    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
    vd.dimension = img->vk.image_type == VK_IMAGE_TYPE_3D ? WGPUTextureViewDimension_3D
                                                          : WGPUTextureViewDimension_2D;
@@ -962,11 +1005,50 @@ h9_resolve_image(struct h9_exec *x, const VkResolveImageInfo2 *info)
    }
 }
 
+/* Push constants past WebGPU's immediates: each draw's copy goes in a
+ * slot of the submit's push buffer, bound with its offset. */
+static void
+h9_bind_push(struct h9_exec *x, int bp, uint32_t g, WGPUBindGroupLayout bgl)
+{
+   const uint64_t slot = 256, size = 256 * slot;
+   if (!x->push_buf || x->push_off + slot > size) {
+      if (x->push_bg)
+         wgpuBindGroupRelease(x->push_bg);
+      if (x->push_buf)
+         wgpuBufferRelease(x->push_buf);
+      WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+      bd.size = size;
+      bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+      x->push_buf = wgpuDeviceCreateBuffer(x->dev->dev, &bd);
+      WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+      e.binding = 0;
+      e.buffer = x->push_buf;
+      e.size = H9_MAX_PUSH;
+      WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+      gd.layout = bgl;
+      gd.entryCount = 1;
+      gd.entries = &e;
+      x->push_bg = wgpuDeviceCreateBindGroup(x->dev->dev, &gd);
+      x->push_off = 0;
+   }
+   uint32_t off = (uint32_t)x->push_off;
+   x->push_off += slot;
+   wgpuQueueWriteBuffer(x->dev->q, x->push_buf, off, x->push, H9_MAX_PUSH);
+   if (bp == 0)
+      wgpuRenderPassEncoderSetBindGroup(x->rp, g, x->push_bg, 1, &off);
+   else
+      wgpuComputePassEncoderSetBindGroup(x->cp, g, x->push_bg, 1, &off);
+}
+
 static void
 h9_bind_groups(struct h9_exec *x, int bp, struct h9_pipeline *p)
 {
    for (uint32_t g = 0; g < p->group_count; g++) {
       struct h9_group *grp = &p->groups[g];
+      if (p->push_bound && g == p->shader_layout.push_group) {
+         h9_bind_push(x, bp, g, grp->bgl);
+         continue;
+      }
       struct h9_descriptor_set *set = x->sets[bp][g];
       WGPUBindGroup bg = h9_descriptor_set_bind_group(x->dev, set, grp, 0, NULL);
       uint32_t offs[32];
@@ -2267,6 +2349,10 @@ h9_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       wgpuQueueSubmit(dev->q, 1, &cb);
       wgpuCommandBufferRelease(cb);
       wgpuCommandEncoderRelease(x.enc);
+      if (x.push_bg)
+         wgpuBindGroupRelease(x.push_bg);
+      if (x.push_buf)
+         wgpuBufferRelease(x.push_buf);
 
       h9_readback(dev, &x.written);
       util_dynarray_fini(&x.written);

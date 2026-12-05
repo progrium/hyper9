@@ -89,6 +89,9 @@ struct h9_tint_result {
 };
 
 #define H9_TINT_FLIP_Y 1u
+/* Push constants that WebGPU's immediates can't hold (past 64 bytes, or
+ * with arrays) are a read-only storage buffer at (push_group, 0). */
+#define H9_TINT_PUSH_STORAGE 2u
 
 struct h9_tint_options {
    /* (group, binding) pairs of combined image samplers: 2 * count words.
@@ -113,6 +116,7 @@ struct h9_tint_options {
     * first + i - 1, as WebGPU has no arrays of buffers. */
    const uint32_t *buffer_arrays;
    uint32_t buffer_array_count;
+   uint32_t push_group;  /* with H9_TINT_PUSH_STORAGE */
 };
 
 /* Translates SPIR-V words into WGSL for the entry point named `entry` at

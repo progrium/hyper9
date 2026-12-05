@@ -362,6 +362,8 @@ h9_shader_layout(struct h9_device *dev, struct vk_pipeline_layout *layout,
    out->sampler_count = 0;
    out->storage_uniform_count = 0;
    out->buffer_array_count = 0;
+   out->push_storage = layout->push_range_count && layout->set_count < H9_MAX_SETS;
+   out->push_group = layout->set_count;
    for (uint32_t s = 0; s < layout->set_count; s++) {
       if (!layout->set_layouts[s])
          continue;
@@ -427,6 +429,8 @@ h9_vk_slot(const struct h9_shader_layout *sl, uint32_t group, uint32_t binding,
 static struct h9_tint_options
 h9_tint_options(const struct h9_shader_layout *sl, uint32_t flags)
 {
+   if (sl->push_storage)
+      flags |= H9_TINT_PUSH_STORAGE;
    return (struct h9_tint_options){
       .samplers = sl->samplers,
       .sampler_count = sl->sampler_count,
@@ -436,6 +440,7 @@ h9_tint_options(const struct h9_shader_layout *sl, uint32_t flags)
       .flat_outputs = sl->flat_outputs,
       .buffer_arrays = sl->buffer_arrays,
       .buffer_array_count = sl->buffer_array_count,
+      .push_group = sl->push_group,
    };
 }
 
@@ -549,8 +554,11 @@ h9_pipeline_build_layout(struct h9_device *dev, struct h9_pipeline *p,
    }
 
    uint32_t ngroups = p->layout->set_count;
-   for (unsigned j = 0; j < nm; j++)
+   for (unsigned j = 0; j < nm; j++) {
       ngroups = MAX2(ngroups, merged[j].r.group + 1);
+      if (p->shader_layout.push_storage && merged[j].r.group == p->shader_layout.push_group)
+         p->push_bound = true;
+   }
    if (ngroups > H9_MAX_SETS)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    p->group_count = ngroups;
@@ -604,6 +612,13 @@ h9_pipeline_build_layout(struct h9_device *dev, struct h9_pipeline *p,
          case H9_TINT_READ_ONLY_STORAGE_BUFFER:
             e->buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
             e->buffer.hasDynamicOffset = ge->dynamic;
+            if (p->push_bound && g == p->shader_layout.push_group) {
+               /* The same layout in every pipeline, so the command
+                * buffer's push bind group fits them all. */
+               e->buffer.hasDynamicOffset = true;
+               e->visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment |
+                               WGPUShaderStage_Compute;
+            }
             break;
          case H9_TINT_SAMPLER:
             e->sampler.type = WGPUSamplerBindingType_Filtering;
