@@ -12,7 +12,7 @@
  * screen the process has, whichever of the two opened it.
  *
  * src/gfx.zig's `headless` hooks inject input, read the clipboard and the
- * screen's pixels, and close the "window".
+ * screen's pixels, resize and close the "window".
  */
 
 #include "u.h"
@@ -42,6 +42,38 @@ static ulong pal[256];
 static Lock cliplk;
 static char *clip;
 
+/* A resize asked for by the test hook, which hlresize, a kernel process,
+ * hands to screenresize as a window backend's event thread does. */
+static struct {
+	Lock	lk;
+	Rendez	z;
+	Rectangle	r;
+	int	f;
+} rsz;
+
+static int
+rszwanted(void *arg)
+{
+	USED(arg);
+	return rsz.f != 0;
+}
+
+static void
+hlresize(void *arg)
+{
+	Rectangle r;
+
+	USED(arg);
+	for(;;){
+		sleep(&rsz.z, rszwanted, nil);
+		lock(&rsz.lk);
+		r = rsz.r;
+		rsz.f = 0;
+		unlock(&rsz.lk);
+		screenresize(r);
+	}
+}
+
 void
 h9_hl_screeninit(void)
 {
@@ -56,6 +88,7 @@ h9_hl_screeninit(void)
 	qlock(&drawlock);
 	terminit();
 	qunlock(&drawlock);
+	kproc("hlresize", hlresize, nil);
 }
 
 void
@@ -202,6 +235,17 @@ h9_gfx_headless_pixels(uchar *buf, long n)
 		memmove(buf + 4L*dx*y, row, 4L*dx);
 	}
 	return 0;
+}
+
+/* The window resized to dx by dy, as a window system's resize does. */
+void
+h9_gfx_headless_resize(int dx, int dy)
+{
+	lock(&rsz.lk);
+	rsz.r = Rect(0, 0, dx, dy);
+	rsz.f = 1;
+	unlock(&rsz.lk);
+	wakeup(&rsz.z);
 }
 
 /* Closing the window, as a window system's close button does. */

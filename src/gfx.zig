@@ -287,6 +287,7 @@ pub const headless = struct {
         extern fn h9_gfx_headless_clipwrite(s: [*:0]const u8) void;
         extern fn h9_gfx_headless_size(dx: *c_int, dy: *c_int) c_int;
         extern fn h9_gfx_headless_pixels(buf: [*]u8, n: c_long) c_int;
+        extern fn h9_gfx_headless_resize(dx: c_int, dy: c_int) void;
         extern fn h9_gfx_headless_close() void;
         extern fn free(p: ?*anyopaque) void;
     };
@@ -342,6 +343,12 @@ pub const headless = struct {
     /// or read /dev/screen in the machine, which takes the draw lock.
     pub fn pixels(buf: []u8) bool {
         return h.h9_gfx_headless_pixels(buf.ptr, @intCast(buf.len)) == 0;
+    }
+
+    /// Resizes the window to dx by dy, as dragging its corner would: the
+    /// screen takes the new size, and scanout's claim is told it.
+    pub fn resize(dx: u32, dy: u32) void {
+        h.h9_gfx_headless_resize(@intCast(dx), @intCast(dy));
     }
 
     /// Closes the window, as its close button would.

@@ -789,7 +789,15 @@ static void xdgsurf_get_toplevel(struct wl_client *c, struct wl_resource *r, uin
 	}
 	x->role = XDG_TOPLEVEL;
 	wl_resource_set_implementation(x->role_res, &toplevel_impl, x, role_gone);
-	wl_list_insert(server.toplevels.prev, &x->link);
+	// Xwayland's root is the X11 desktop: it fills the output, under the
+	// Wayland windows. It runs rootful but not -fullscreen, since a
+	// fullscreen root keeps its first size and is only scaled; a windowed
+	// one takes the size of each configure, so it follows output_resized.
+	if (c == server.xwayland) {
+		x->desktop = x->fullscreen = true;
+		wl_list_insert(&server.toplevels, &x->link);
+	} else
+		wl_list_insert(server.toplevels.prev, &x->link);
 }
 
 static void xdgsurf_get_popup(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *parent, struct wl_resource *pos) {
@@ -1054,8 +1062,8 @@ void output_resized(int w, int h, int scale) {
 	render_resize(w, h);
 	struct wl_resource *r;
 	wl_resource_for_each(r, &server.outputs) output_send(r, false);
-	// Fullscreen and maximized windows, Xwayland's root among them, take
-	// the new size.
+	// Fullscreen and maximized windows take the new size, and Xwayland's
+	// root, a fullscreen window to h9wl, resizes the X screen to it.
 	struct xdgsurf *x;
 	wl_list_for_each(x, &server.toplevels, link) if (x->configured && (x->fullscreen || x->maximized)) send_configure(x, 0, 0);
 	schedule_repaint();
@@ -1208,7 +1216,7 @@ struct surface *surface_at(double px, double py, double *sx, double *sy) {
 
 void focus_toplevel(struct xdgsurf *x) {
 	if (!x || !x->surface) return;
-	if (x->role == XDG_TOPLEVEL) {
+	if (x->role == XDG_TOPLEVEL && !x->desktop) {
 		wl_list_remove(&x->link);
 		wl_list_insert(server.toplevels.prev, &x->link);
 	}

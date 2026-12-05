@@ -83,6 +83,7 @@ struct xdgsurf {
 	char *title, *app_id;
 	bool ssd;  // server-side decoration
 	bool fullscreen, maximized;
+	bool desktop;  // Xwayland's root: fullscreen, kept at the bottom
 	struct xdgsurf *parent;  // popups: the parent's xdg surface
 	struct box anchor;  // popup positioner
 	int pw, ph, ox, oy;
@@ -136,6 +137,7 @@ struct server {
 	const char *dump;  // offscreen: write each frame here as PPM
 	const char *socket;
 	bool scanout;
+	struct wl_client *xwayland;  // the client xwayland.c made, or NULL
 };
 
 extern struct server server;

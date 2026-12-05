@@ -3,9 +3,12 @@
 // h9wl listens on X11's socket for the display itself and starts Xwayland
 // when the first X11 client connects, handing it the listening sockets with
 // -listenfd and a Wayland connection of its own with WAYLAND_SOCKET.
-// Xwayland runs rootful and fullscreen: its root window is one h9wl window, and X11
-// programs' windows are inside it, managed by whatever X11 window manager
-// the guest runs (or none).
+// Xwayland runs rootful: its root window is one h9wl window, which h9wl
+// keeps fullscreen and under the Wayland windows, and X11 programs' windows
+// are inside it, managed by whatever X11 window manager the guest runs (or
+// none). It isn't -fullscreen, whose root keeps its first size and is
+// scaled to the output; a windowed root takes each configure's size, so
+// the X screen follows h9's window when it resizes.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -24,6 +27,11 @@
 static int xfd[2] = {-1, -1};
 static struct wl_event_source *xev[2];
 static int dispno;
+static struct wl_listener client_gone;
+
+static void on_client_gone(struct wl_listener *l, void *data) {
+	server.xwayland = NULL;
+}
 
 static int listen_unix(const char *path, bool abstract) {
 	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -57,13 +65,17 @@ static void start(void) {
 		fprintf(stderr, "h9wl: Xwayland: socketpair: %s\n", strerror(errno));
 		return;
 	}
-	if (!wl_client_create(server.display, sv[0])) {
+	struct wl_client *client = wl_client_create(server.display, sv[0]);
+	if (!client) {
 		close(sv[0]);
 		close(sv[1]);
 		return;
 	}
+	server.xwayland = client;
+	client_gone.notify = on_client_gone;
+	wl_client_add_destroy_listener(client, &client_gone);
 	char disp[16], geom[32];
-	// Fullscreen alone keeps a 640x480 root and scales it to the output.
+	// The root's first size, before h9wl's first configure.
 	snprintf(geom, sizeof geom, "%dx%d", server.mode.w, server.mode.h);
 	snprintf(disp, sizeof disp, ":%d", dispno);
 	pid_t pid = fork();
@@ -85,7 +97,6 @@ static void start(void) {
 		int a = 0;
 		argv[a++] = "Xwayland";
 		argv[a++] = disp;
-		argv[a++] = "-fullscreen";
 		argv[a++] = "-geometry";
 		argv[a++] = geom;
 		// h9wl takes wl_shm buffers, and the guest has no GL driver.
