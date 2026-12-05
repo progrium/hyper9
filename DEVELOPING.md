@@ -303,6 +303,11 @@ long a submit took to finish. Set in the guest's (`--env
 H9_GPU_PROFILE=1`), the library prints its time in calls, writing to the
 device, and waiting. On lavapipe, for example, llama.cpp's generation
 shows the GPU busy 92% of the time and the server's own work at 2%.
+`H9_GPU_UNSAFE=1`, also in h9's environment and for measuring only,
+gives devices the toggles llama.cpp asks for natively
+(`disable_robustness`, `disable_workgroup_init`, and
+`disable_polyfills_on_integer_div_and_mod`), which let a guest's shaders
+read outside their own buffers.
 
 `zig-out/gpu-client/include` also has `webgpu/webgpu.h` and
 `webgpu/webgpu_cpp.h` at the pin, for building guest programs against

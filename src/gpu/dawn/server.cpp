@@ -355,6 +355,26 @@ const char* const kDeviceDisabledToggles[] = {
     "disable_symbol_renaming", "disable_lazy_clear_for_mapped_at_creation_buffer",
 };
 
+// H9_GPU_UNSAFE=1 in h9's environment, for measuring only: the toggles
+// llama.cpp asks for natively, which take away the shader checks that keep
+// a guest inside its own buffers and workgroup memory.
+const char* const kUnsafeEnabledToggles[] = {"disallow_spirv", "disable_robustness", "disable_workgroup_init",
+                                             "disable_polyfills_on_integer_div_and_mod"};
+const char* const kUnsafeDisabledToggles[] = {
+    "skip_validation", "dump_shaders", "disable_symbol_renaming",
+    "disable_lazy_clear_for_mapped_at_creation_buffer",
+};
+
+bool unsafeToggles() {
+    static const bool on = [] {
+        const char* e = getenv("H9_GPU_UNSAFE");
+        bool v = e != nullptr && *e != 0 && strcmp(e, "0") != 0;
+        if (v) fprintf(stderr, "h9 gpu: H9_GPU_UNSAFE: shaders run without robustness checks\n");
+        return v;
+    }();
+    return on;
+}
+
 WGPUFuture wAdapterRequestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor* descriptor,
                                  WGPURequestDeviceCallbackInfo info) {
     h9gpu_conn* c = tlsConn;
@@ -388,6 +408,12 @@ WGPUFuture wAdapterRequestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor
     toggles.enabledToggleCount = sizeof kDeviceEnabledToggles / sizeof kDeviceEnabledToggles[0];
     toggles.disabledToggles = kDeviceDisabledToggles;
     toggles.disabledToggleCount = sizeof kDeviceDisabledToggles / sizeof kDeviceDisabledToggles[0];
+    if (unsafeToggles()) {
+        toggles.enabledToggles = kUnsafeEnabledToggles;
+        toggles.enabledToggleCount = sizeof kUnsafeEnabledToggles / sizeof kUnsafeEnabledToggles[0];
+        toggles.disabledToggles = kUnsafeDisabledToggles;
+        toggles.disabledToggleCount = sizeof kUnsafeDisabledToggles / sizeof kUnsafeDisabledToggles[0];
+    }
     d.nextInChain = &toggles.chain;
 
     auto* lr = new LostReq{c, d.deviceLostCallbackInfo};
