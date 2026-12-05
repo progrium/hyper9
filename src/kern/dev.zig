@@ -643,6 +643,8 @@ const natives = .{
     @import("dev/hidx.zig").Device,
     @import("dev/linux.zig").Device,
     @import("dev/machine.zig").Device,
+    // The GPU device (design/gpu-device.md).
+    @import("dev/gpu.zig").Device,
     // The host's network (src/host/devip.zig).
     @import("host_dev").ip.Device,
     // An embedder's trees in memory (src/host/devtree.zig).

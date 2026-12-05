@@ -28,6 +28,7 @@ pub const usage =
     \\           [--memory SIZE] [--timeout DURATION] [--pids N] [--cpus N]
     \\           [--ns 'LINE; LINE'|@FILE]... [--host-fs] [--no-guest-tools]
     \\           [--gfx[=noclip|=headless]] [--gfx-scale N] [--gfx-size WxH]
+    \\           [--gpu[=low-power]] [--gpu-memory SIZE]
     \\           [--serve unix!PATH|tcp!HOST!PORT|ws://HOST:PORT[/PATH]]...
     \\           [--serve-root PATH] [--serve-token @FILE] [--serve-origin ORIGIN]...
     \\           [--serve-net] [--children]
@@ -122,6 +123,9 @@ pub const Config = struct {
     /// --gfx, --gfx=noclip and --gfx-scale: a host window
     /// (design/epoch-0/gfx.md); null without --gfx.
     gfx: ?gfx.Options = null,
+    /// --gpu, --gpu=low-power and --gpu-memory: the host's GPU as `#G`
+    /// (design/gpu-device.md); null without --gpu.
+    gpu: ?policy.Gpu = null,
     print: bool = false,
     /// --serve addresses, checked (design/epoch-0/serve.md).
     serve: []const []const u8 = &.{},
@@ -175,6 +179,7 @@ pub fn parse(gpa: std.mem.Allocator, args: []const []const u8) Error!Config {
     var serve_addrs: std.ArrayList([]const u8) = .empty;
     var serve_origins: std.ArrayList([]const u8) = .empty;
     var ns: std.ArrayList([]const u8) = .empty;
+    var gpu_memory: ?u64 = null;
     var gfx_scale: ?u8 = null;
     var gfx_size: ?gfx.HeadlessSize = null;
     var gfx_window = false;
@@ -293,6 +298,16 @@ pub fn parse(gpa: std.mem.Allocator, args: []const []const u8) Error!Config {
             try net_allow.append(gpa, v orelse return error.Usage);
         } else if (value(args, &i, "--net")) |v| {
             c.net = try enumValue(policy.NetMode, v);
+        } else if (flag(a, "--gpu")) {
+            if (c.gpu == null) c.gpu = .{};
+        } else if (flag(a, "--gpu=low-power")) {
+            if (c.gpu == null) c.gpu = .{};
+            c.gpu.?.low_power = true;
+        } else if (std.mem.startsWith(u8, a, "--gpu=")) {
+            return error.Usage;
+        } else if (value(args, &i, "--gpu-memory")) |v| {
+            gpu_memory = policy.parseSize(v orelse return error.Usage) orelse return error.Usage;
+            if (gpu_memory.? == 0) return error.Usage;
         } else if (value(args, &i, "--memory")) |v| {
             c.memory = policy.parseSize(v orelse return error.Usage) orelse return error.Usage;
         } else if (value(args, &i, "--timeout")) |v| {
@@ -350,6 +365,11 @@ pub fn parse(gpa: std.mem.Allocator, args: []const []const u8) Error!Config {
             if (c.gfx == null) return error.Usage;
             c.gfx.?.scale = n;
         }
+    }
+    // --gpu-memory is --gpu's.
+    if (gpu_memory) |m| {
+        if (c.gpu == null) return error.Usage;
+        c.gpu.?.memory = m;
     }
     if (c.sandbox != null) {
         if (c.host_fs or c.cwd != null) return error.Usage;
@@ -426,6 +446,7 @@ pub fn flagSpec(c: Config) policy.Spec {
             .scale = if (g.screen == .headless or g.scale == 1) null else g.scale,
             .size = if (g.size) |sz| .{ sz.dx, sz.dy } else null,
         } else null,
+        .gpu = c.gpu,
         .serve = c.serve,
         .serve_root = c.serve_root,
         .serve_token = c.serve_token,
@@ -484,6 +505,7 @@ pub fn withPlan(gpa: std.mem.Allocator, c: Config, text: []const u8) Error!Confi
         .scale = g.scale orelse 1,
         .size = if (g.size) |sz| .{ .dx = sz[0], .dy = sz[1] } else null,
     } else null;
+    r.gpu = p.gpu;
     r.serve = p.serve;
     for (r.serve) |addr| _ = serve.Listen.parse(addr) catch {
         why = try std.fmt.allocPrint(gpa, "--plan {s}: serve {s}: not an address h9 can listen on", .{ c.plan orelse "", addr });

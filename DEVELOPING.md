@@ -219,6 +219,32 @@ always builds `web`, the web host's canvas backend
 ([browser-gfx](design/epoch-0/browser-gfx.md)), unless `-Dgfx=none` leaves it
 out.
 
+### GPU
+
+`-Dgpu` picks the backend behind the GPU device, `#G`
+([gpu-device](design/gpu-device.md)), whose C interface is
+`src/gpu/h9gpu.h`. `echo` (the default) is `src/gpu/echo.c`, which needs no
+Dawn and hands every frame back, so the device's own cases (tagged
+`[gpu-device]`, with the Linux fixture `tests/fixtures/linux/gpu.c`) run in
+any build; `dawn` is Dawn's wire server; `none` builds the device but makes
+`--gpu` fail. `zig build proposal -Dp=gpu-device` runs the cases, which need
+the Alpine root (`scripts/fetch.sh alpine-<arch>`).
+
+The GPU device ([gpu-device](design/gpu-device.md)) links Dawn, pinned
+by `DAWN_REV` in `scripts/pins.sh`. `scripts/fetch.sh dawn` clones
+Dawn's source at the pin with its dependencies into `.local/src/dawn`,
+and unpacks the host's prebuilt libraries into `.local/dawn/<target>`
+from `$H9_DAWN_DIST`. `scripts/dawn-build.sh` builds those libraries
+from the source with Zig's clang and libc++ (about 15 minutes on 4
+cores), so they link into h9 with no other C++ runtime; C++ that
+uses them is compiled `-std=c++20 -fno-rtti`, as Dawn is. On Linux,
+Dawn's Vulkan backend needs a glibc target and a Vulkan driver:
+Mesa's lavapipe or SwiftShader, chosen with `VK_ICD_FILENAMES`.
+`zig build gpu-dawn-test` runs the Dawn server's host tests
+(`src/gpu/dawn/server_test.cpp`) with Dawn's wire client in the same
+process; `H9_GPU_BACKEND=vulkan` or `null` picks the adapter, and Null
+validates but doesn't execute, so the readback cases need Vulkan.
+
 ### Wine
 
 `scripts/wine-root.sh` makes an Alpine amd64 root with Wine 11 in it, at

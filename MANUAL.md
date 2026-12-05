@@ -2018,6 +2018,35 @@ In rio, hold button 3 on the grey background and choose New, then sweep out
 a window with button 3; it runs rc. Type `echo hi > /dev/snarf` in it, then
 paste in a host program.
 
+**The GPU.** `--gpu` gives the machine the host's GPU as WebGPU, through the
+GPU device, `#G`, bound on `/dev`
+([gpu-device](design/gpu-device.md)). A program opens `/dev/gpu/clone`, or
+`/9/dev/gpu/clone` from Linux, which makes a connection `N`: its `ctl`
+takes `version REV` (the client's Dawn revision, which must match h9's) and
+then `instance ID GEN`, and `N/wire` carries Dawn Wire, as a stream of
+frames, each a 4-byte little-endian length and that many bytes, in both
+directions. `N/status` says the connection's state, the backend, the
+adapter, and the GPU memory the machine's connections hold. Programs
+written against Dawn's `webgpu.h` use a guest library that does all of
+this.
+
+- Without `--gpu`, `#G` is masked, and `--print` lists it in the devmask.
+- `--gpu=low-power` picks the low-power adapter, and `--gpu-memory SIZE`
+  caps the GPU memory the machine's connections hold together; an object
+  over it fails as out of memory, and the connection keeps working.
+- The plan line is `gpu [low-power] [adapter=generic|full] [memory=SIZE]`.
+  `adapter=full` tells the guest the adapter's name and driver; by default
+  it learns only the backend and vendor family. A child machine gets `#G`
+  only with a `gpu` line of its own, which can't ask for more than its
+  parent has.
+- `--print` lists a caveat: the guest reaches the host's GPU driver through
+  Dawn's validation, as a web page does.
+- When the GPU is lost (a driver reset), the machine's connections read 0
+  and their `status` says why; a new `clone` makes a fresh device.
+- An h9 built without a GPU backend (`-Dgpu=none`) exits 125 with `--gpu`,
+  as it does when the backend can't start, with its reason. `h9 --version`
+  says which backend is built in. The web host has no GPU device.
+
 ### 18. Building software inside h9
 
 **In Plan 9**
@@ -2487,6 +2516,8 @@ Debugging (chapter 28):
 | `--gfx=headless` | Give the machine a screen in memory instead of a window: no display, and `/dev/snarf` private (chapter 17) |
 | `--gfx-scale N` | The window's scale on macOS: 1 points, 0 backing pixels, N backing pixels divided by N |
 | `--gfx-size WxH` | The headless screen's size, `1024x768` by default; only with `--gfx=headless` |
+| `--gpu[=low-power]` | Give the machine the host's GPU as `/dev/gpu`, WebGPU over Dawn Wire (chapter 17) |
+| `--gpu-memory SIZE` | Cap the GPU memory the machine's connections hold; only with `--gpu` |
 
 Tools:
 
@@ -2837,6 +2868,7 @@ run mk test
 | `memory`, `pids`, `cpus`, `timeout`, `engine`, `arch`, `env NAME=VALUE` | The flags of the same names |
 | `cwd PATH rw\|ro` | `--cwd`, and whether it's writable |
 | `gfx window [noclip] [scale=N]`, `gfx headless [WxH]` | `--gfx`, `--gfx-scale`, `--gfx=headless`, `--gfx-size` |
+| `gpu [low-power] [adapter=generic\|full] [memory=SIZE]` | `--gpu`, `--gpu=low-power`, `--gpu-memory` |
 | `serve`, `serveroot`, `servetoken @FILE`, `serveorigin`, `servenet` | The `--serve` flags |
 | `run PROG ARGS...` | The program, or `--rc` |
 

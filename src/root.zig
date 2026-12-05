@@ -49,6 +49,8 @@ pub const build_info = struct {
     pub const drawterm_rev: []const u8 = o.drawterm_rev;
     /// The GUI backend for --gfx (design/epoch-0/gfx.md), or "none".
     pub const gfx: []const u8 = o.gfx;
+    /// The GPU device's backend (design/gpu-device.md): dawn, echo, or none.
+    pub const gpu: []const u8 = o.gpu;
     /// The built-in root (design/epoch-0/builtin-root.md).
     pub const builtin_root = @import("machine.zig").builtin_root;
 };

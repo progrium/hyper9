@@ -46,6 +46,7 @@ extern Dev linuxdevtab;
 extern Dev evdevtab;
 extern Dev ptydevtab;
 extern Dev machinedevtab;	/* #μ, child machines (src/kern/dev/machine.zig) */
+extern Dev gpudevtab;	/* #G, the GPU device (src/kern/dev/gpu.zig) */
 extern Dev treedevtab;	/* #ū, an embedder's trees in memory (src/host/devtree.zig) */
 
 
@@ -78,6 +79,7 @@ Dev *devtab[] = {
 	&ptydevtab,
 	&machinedevtab,
 	&treedevtab,
+	&gpudevtab,
 	0
 };
 

@@ -139,3 +139,14 @@ ZEROFS_REV=9e5497ff22641531bafcb6b0d3072cf0df636f85
 # Binaryen for the web build's Asyncify pass (scripts/fetch.sh binaryen):
 # 133 can't read the DWARF in a Debug build's module.
 BINARYEN_VERSION=132.0.0
+
+# Dawn, for the GPU device (design/gpu-device.md, -Dgpu=dawn) and the
+# guest's wire client (zig build gpu-client). The head of Dawn's
+# chromium/8202 branch. The wire format changes between revisions, so
+# the server h9 links and every guest client are built from this one.
+# `scripts/fetch.sh dawn` clones it into .local/src/dawn with its DEPS,
+# and unpacks the prebuilt host libraries scripts/dawn-build.sh makes
+# into .local/dawn/<target>, from $H9_DAWN_DIST (during the gpu-spike,
+# the project's shared folder).
+DAWN_REPO=https://dawn.googlesource.com/dawn
+DAWN_REV=a8085ae401b810dd83014e3170a0523382193c82
