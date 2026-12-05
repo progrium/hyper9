@@ -46,7 +46,9 @@ Other DRM ioctls fail with `EINVAL`, as an unknown one does on Linux. `/sys/dev/
 
 ### Dmabufs
 
-A dmabuf fd is a file of its own in the Linux layer, which holds a reference to the shared texture: it dups, passes over Unix sockets, and is closed like any fd, and the memory is freed when the last fd, handle, and importing connection are gone. `fstat` gives a size, and `lseek(SEEK_END)` the same, as drivers use to check an import. `mmap` maps a copy: h9 reads the texture into guest memory at the map, and writes it back when it's unmapped or `DMA_BUF_IOCTL_SYNC` ends a write, which is slow but correct, for programs that touch pixels with the CPU (GBM's `gbm_bo_map`, and Chrome's shared images for video and canvas). `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` gives a sync file that's already signaled, and `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` accepts one and does nothing, since the handover below orders access.
+A dmabuf fd is a file of its own in the Linux layer, which holds a reference to the shared texture: it dups, passes over Unix sockets, and is closed like any fd, and the memory is freed when the last fd, handle, and importing connection are gone. `fstat` gives a size, and `lseek(SEEK_END)` the same, as drivers use to check an import. `mmap` maps a copy: h9 reads the texture into guest memory at the map, and writes it back when it's unmapped or `DMA_BUF_IOCTL_SYNC` ends a write, which is slow but correct, for programs that touch pixels with the CPU (GBM's `gbm_bo_map`, and Chrome's shared images for video and canvas). `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` gives a sync file that's already signaled, and `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` accepts one and does nothing, since the handover below orders access. Chrome's browser process imports a sync file into each buffer it attaches, every frame.
+
+A sync file is a file of its own too, which polls readable once signaled and answers `SYNC_IOC_FILE_INFO` (Chrome checks each one it's given with it) and `SYNC_IOC_MERGE`. The Vulkan driver finishes each submit before `vkQueueSubmit` returns, so every sync file h9 gives is already signaled; one that waits on the GPU comes with a driver that submits without waiting.
 
 Formats are `DRM_FORMAT_ARGB8888`, `XRGB8888`, `ABGR8888`, and `XBGR8888` (the `bgra8unorm` and `rgba8unorm` textures gpu-sharing makes), with one modifier, `DRM_FORMAT_MOD_LINEAR`. The layout is a fiction kept for the APIs: the texture lives on the host in whatever layout its GPU wants, and only `mmap` sees the linear one.
 
@@ -64,18 +66,18 @@ A dmabuf has gpu-sharing's single holder. Each user ends its access when it hand
 
 ### The Vulkan driver
 
-The driver adds `VK_KHR_external_memory_fd` and `VK_EXT_external_memory_dma_buf` for images and buffers, `VK_EXT_image_drm_format_modifier` with the linear modifier, and `VK_EXT_queue_family_foreign`. Importing a dmabuf asks the render node for its token and imports it on the driver's `#G` connection; exporting allocates through the render node. With these, Mesa's Wayland WSI takes its dmabuf path, and Vulkan programs present to h9wl through `zwp_linux_dmabuf_v1` with no copy. ANGLE's dmabuf import, which Chrome's GPU process uses for its window's buffers, needs the same extensions.
+The driver adds `VK_KHR_external_memory_fd` and `VK_EXT_external_memory_dma_buf` for images and buffers, `VK_EXT_image_drm_format_modifier` with the linear modifier, `VK_EXT_queue_family_foreign`, and `VK_KHR_external_semaphore_fd` and `VK_KHR_external_fence_fd` with sync files (`SYNC_FD`), which it exports signaled and waits on at import. Importing a dmabuf asks the render node for its token and imports it on the driver's `#G` connection; exporting allocates through the render node. With these, Mesa's Wayland WSI takes its dmabuf path, and Vulkan programs present to h9wl through `zwp_linux_dmabuf_v1` with no copy. ANGLE's dmabuf import, which Chrome's GPU process uses for its window's buffers, needs the same extensions for `EGL_EXT_image_dma_buf_import`, and the sync-file ones for `EGL_ANDROID_native_fence_sync`: on ANGLE's Vulkan backend, Chrome takes buffers that both GL and the compositor use only with GPU fences, and without them it finds no way to make its window's buffers and falls back to the CPU.
 
 ### h9wl
 
-h9wl offers `zwp_linux_dmabuf_v1` (version 4, with feedback naming the render node as its main device, and the formats above), imports each dmabuf's token on its own connection once, and composites the texture as it does an `h9_gpu_buffer_v1` buffer. `h9_gpu_buffer_v1` stays, for WebGPU programs, which have no render node to allocate from.
+h9wl offers `zwp_linux_dmabuf_v1` (version 4, with feedback naming the render node as its main device, and the formats above; Chrome needs only version 3's format and modifier events), imports each dmabuf's token on its own connection once, and composites the texture as it does an `h9_gpu_buffer_v1` buffer. `h9_gpu_buffer_v1` stays, for WebGPU programs, which have no render node to allocate from.
 
 ## Rationale
 
 - **A render node rather than Chrome speaking `h9_gpu_buffer_v1`.** Chrome, Electron, GTK, and every Vulkan WSI already present through GBM and dmabufs, and none of them can be taught another protocol without rebuilding them. A render node is the one interface they all use, so one implementation gives all of them zero copy.
 - **Our own GBM backend rather than Mesa's `dri` one.** The `dri` backend needs a Mesa GL driver for the device. Zink over the Vulkan driver would be one, but it needs much of Vulkan that WebGPU can't express, and the backend needs only to allocate and pass fds, which is a few hundred lines.
 - **h9 allocates, not the driver.** Buffers outlive the process and the `#G` connection that made them (Chrome's GPU process allocates them, and its browser process and h9wl use them), so they belong to the machine, as gpu-sharing's memory does.
-- **A waiting `begin` rather than explicit fences in the guest.** Chrome and Mesa's WSI can use explicit sync (`linux-drm-syncobj-v1`, sync files), but all of them fall back to implicit sync, and gpu-sharing already orders access on the host's GPU. Syncobjs can come later if a program needs them.
+- **A waiting `begin` rather than explicit fences in the guest.** Chrome and Mesa's WSI can use explicit sync (`linux-drm-syncobj-v1`), but all of them fall back to implicit sync, and gpu-sharing already orders access on the host's GPU. Syncobjs can come later if a program needs them. Chrome does insist on sync files existing, as GPU fences between GL and its compositor, so they exist, but signaled, which is true of them while the driver finishes each submit before returning.
 - **Only linear modifiers.** The modifier describes memory the guest never sees except through `mmap`. Advertising one keeps every consumer's checks simple; the host is free to tile.
 - **Virtio-gpu and Venus.** They give a guest kernel a real DRM device over shared memory, which h9's guests don't have, and pass the host's Vulkan through unfiltered (see vulkan-driver's Rationale).
 
@@ -92,6 +94,7 @@ The render node is reachable only from a machine with `--gpu`, and allocates onl
 - [ ] Integration: "drmGetDevices2 finds the h9 render node, and drmGetVersion names it h9".
 - [ ] Integration: "a dmabuf created by one process and passed over a Unix socket imports in another, and shows the first one's color".
 - [ ] Integration: "a GBM buffer mapped with gbm_bo_map reads back what the GPU drew".
+- [ ] Integration: "a dmabuf's memory outlives the process that made it while another process holds its fd".
 - [ ] Integration: "vkcube presents to h9wl through zwp_linux_dmabuf_v1, with no upload".
 - [ ] By hand: Chromium on Wayland under h9wl, with `--use-angle=vulkan`, shows "Compositing: Hardware accelerated" in `chrome://gpu`, and its frames reach h9wl as dmabufs.
 - [ ] By hand on macOS and Windows: the same, in the window.
@@ -107,7 +110,19 @@ The render node is reachable only from a machine with `--gpu`, and allocates onl
 
 ## Open issues
 
-- **What else Chrome asks of the node.** Chrome also checks for DRM syncobjs (`DRM_CAP_SYNCOBJ_TIMELINE`) and may use them for explicit sync with the compositor; whether it works with them absent, as on older kernels, needs trying.
+- **What else Chrome asks of the node without `--render-node-override`.** The spike passed it, so `drmGetDevices2` and the `/sys` entries are untried; so is `DRM_IOCTL_GET_CAP`, which the spike's stand-in node (`/dev/null`) failed with no harm, so Chrome works without syncobjs.
 - **Formats beyond RGBA.** Video decode and camera capture want NV12 and P010, which gpu-sharing can't make yet.
 - **Xwayland.** Its zero-copy path for X11 programs (DRI3 with glamor) needs a GL driver on the node, which this doesn't give. X11 programs keep copying.
-- **The CPU path's cost.** How often Chrome maps its buffers with the CPU, and whether a copy at each map is fast enough.
+- **The CPU path's cost.** How often Chrome maps its buffers with the CPU, and whether a copy at each map is fast enough. Chrome mapped none in the spike (its window, a CSS animation, the new tab page, and `chrome://gpu`); video and canvas are where it would.
+- **Frame rate on a real GPU.** The spike ran on SwiftShader, where Chrome's CPU compositing beats any GPU path; the numbers that matter are on a host GPU.
+
+## Updates
+
+- 2026-12-05: A spike of the whole path, with stand-ins for the parts of the Linux layer (patch in the project files, `gpu-spike/dmabuf`). A "dmabuf" was a memfd whose first bytes name a gpu-sharing token; the render node was `/dev/null` (libgbm takes only a character device) named with `--render-node-override`, with an `LD_PRELOAD` shim answering `drmGetVersion`; `h9_gbm.so` made buffers by gpu-sharing's `export` on its own `#G` connection; the driver imported them and exported signaled sync files; and h9wl took them through `zwp_linux_dmabuf_v1` version 3. Chromium 142 on Wayland under h9wl, on SwiftShader, then showed "Compositing: Hardware accelerated" (with rasterization, canvas, and WebGL) in `chrome://gpu`, and its window's frames reached h9wl as dmabufs and were shown with no copy. A CSS animation ran at 33 frames a second, against 4 over X11 through Xwayland, which copies each frame; Chrome's CPU compositing on Wayland ran it at 67, as SwiftShader is itself the CPU. What it found, now in the proposal:
+  - Chrome exits at startup if `drmGetVersion` fails on the node, so `DRM_IOCTL_VERSION` is needed even with `--render-node-override`.
+  - On ANGLE's Vulkan backend, Chrome makes its window's buffers only with `EGL_EXT_image_dma_buf_import` and `EGL_ANDROID_native_fence_sync`, so the driver needs sync-file semaphores and fences as well as the dmabuf extensions. Without the fences it finds no backing for them, its GPU process crashes, and it falls back to software.
+  - Chrome's browser process runs `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` on each buffer and `SYNC_IOC_FILE_INFO` on each sync file every frame. On the stand-ins both fail, which it logs and survives.
+  - Chrome destroys buffers it has handed to the compositor before the compositor imports them (its menus' first buffers), so a buffer's memory has to live while any fd does, as proposed, not while its maker's texture does. The spike kept the last few destroyed buffers alive to get by.
+  - The driver can't begin every imported image at each submit, as the spike first did: one the compositor is showing then waits for the compositor, and Chrome stalls for seconds a frame. It has to begin only what a submit uses, as proposed; the spike skipped images another connection held.
+  - Chrome asks GBM for `ABGR8888` buffers with the linear modifier, for scanout, at its window's size, at the largest display size (1280 by 1024 here), and 1 by 1, and never calls `gbm_bo_map` or makes a `gbm_surface`.
+  - Some of ANGLE's shaders fail in the driver's translation (`fwidth` in non-uniform control flow, which WGSL rejects), as they do over X11, a driver issue apart from this.
