@@ -1,3 +1,7 @@
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 /*
  * Instance, physical device, device, queue, memory, and resources.
  */
@@ -175,6 +179,31 @@ h9_sync_wait(struct vk_device *d, struct vk_sync *vs, uint64_t v,
    return r;
 }
 
+/* Sync files (design/gpu-dmabuf.md). Each submit finishes before
+ * vkQueueSubmit returns, so a sync file is only ever exported signaled:
+ * the spike hands out /dev/null, which polls readable as a signaled sync
+ * file does, instead of a real one from #G. */
+static VkResult
+h9_sync_export_sync_file(struct vk_device *d, struct vk_sync *vs, int *fd)
+{
+   VkResult r = h9_sync_wait(d, vs, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+   if (r != VK_SUCCESS)
+      return r;
+   *fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+   return *fd < 0 ? VK_ERROR_TOO_MANY_OBJECTS : VK_SUCCESS;
+}
+
+static VkResult
+h9_sync_import_sync_file(struct vk_device *d, struct vk_sync *vs, int fd)
+{
+   if (fd >= 0) {
+      struct pollfd p = {.fd = fd, .events = POLLIN};
+      while (poll(&p, 1, -1) < 0 && errno == EINTR)
+         ;
+   }
+   return h9_sync_signal(d, vs, 0);
+}
+
 const struct vk_sync_type h9_sync_type = {
    .size = sizeof(struct h9_sync),
    .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_GPU_WAIT |
@@ -187,6 +216,8 @@ const struct vk_sync_type h9_sync_type = {
    .reset = h9_sync_reset,
    .move = h9_sync_move,
    .wait = h9_sync_wait,
+   .import_sync_file = h9_sync_import_sync_file,
+   .export_sync_file = h9_sync_export_sync_file,
 };
 
 /* ---- instance ---- */
@@ -617,6 +648,15 @@ h9_physical_device_try_create(struct h9_instance *instance)
       .EXT_transform_feedback = true,
       .EXT_primitive_topology_list_restart = true,
    };
+   /* Dmabuf import (h9_dmabuf.c), in a guest, where h9's library is. */
+   if (h9_dmabuf_sym("h9gpuCtl")) {
+      pdev->vk.supported_extensions.KHR_external_memory_fd = true;
+      pdev->vk.supported_extensions.EXT_external_memory_dma_buf = true;
+      pdev->vk.supported_extensions.EXT_image_drm_format_modifier = true;
+      pdev->vk.supported_extensions.EXT_queue_family_foreign = true;
+      pdev->vk.supported_extensions.KHR_external_semaphore_fd = true;
+      pdev->vk.supported_extensions.KHR_external_fence_fd = true;
+   }
 
    h9_get_features(pdev, &pdev->vk.supported_features);
    h9_get_properties(pdev, &pdev->vk.properties);
@@ -750,6 +790,7 @@ h9_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCrea
    simple_mtx_init(&dev->mutex, mtx_plain);
    list_inithead(&dev->host_buffers);
    list_inithead(&dev->host_images);
+   list_inithead(&dev->shared_images);
 
    WGPUFeatureName want[] = {
       WGPUFeatureName_TextureCompressionBC, WGPUFeatureName_TextureCompressionETC2,
@@ -898,6 +939,11 @@ h9_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    list_inithead(&mem->buffers);
+   VkResult ir = h9_dmabuf_import_memory(dev, mem, pAllocateInfo);
+   if (ir != VK_SUCCESS) {
+      vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+      return vk_error(dev, ir);
+   }
 
    if (pAllocateInfo->memoryTypeIndex == 1) {
       if (mem->vk.host_ptr) {
@@ -1235,6 +1281,17 @@ h9_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    td.viewFormatCount = nview;
    td.viewFormats = view_formats;
 
+   /* An image for a dmabuf gets its texture when it's bound (h9_dmabuf.c). */
+   const VkExternalMemoryImageCreateInfo *ext = vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+   if ((ext && ext->handleTypes) || pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      img->external = true;
+      img->td = td;
+      memcpy(img->td_views, view_formats, nview * sizeof view_formats[0]);
+      img->td.viewFormats = img->td_views;
+      *pImage = h9_image_to_handle(img);
+      return VK_SUCCESS;
+   }
+
    img->tex = wgpuDeviceCreateTexture(dev->dev, &td);
    *pImage = h9_image_to_handle(img);
    return VK_SUCCESS;
@@ -1252,8 +1309,13 @@ h9_DestroyImage(VkDevice _device, VkImage _image, const VkAllocationCallbacks *p
       list_del(&img->host_link);
       simple_mtx_unlock(&dev->mutex);
    }
-   wgpuTextureDestroy(img->tex);
-   wgpuTextureRelease(img->tex);
+   h9_dmabuf_destroy_image(dev, img);
+   if (img->tex) {
+      /* A shared texture is the dmabuf's: released, not destroyed. */
+      if (!img->shared)
+         wgpuTextureDestroy(img->tex);
+      wgpuTextureRelease(img->tex);
+   }
    vk_image_destroy(&dev->vk, pAllocator, &img->vk);
 }
 
@@ -1329,6 +1391,11 @@ h9_BindImageMemory2(VkDevice _device, uint32_t count, const VkBindImageMemoryInf
    for (uint32_t i = 0; i < count; i++) {
       VK_FROM_HANDLE(h9_image, img, infos[i].image);
       VK_FROM_HANDLE(h9_device_memory, mem, infos[i].memory);
+      if (img && mem && img->external) {
+         VkResult r = h9_dmabuf_bind_image(dev, img, mem);
+         if (r != VK_SUCCESS)
+            return vk_error(dev, r);
+      }
       if (img && mem && mem->map && img->vk.tiling == VK_IMAGE_TILING_LINEAR &&
           !vk_format_is_depth_or_stencil(img->vk.format)) {
          img->mem = mem;
@@ -1355,6 +1422,9 @@ h9_GetImageSubresourceLayout2KHR(VkDevice _device, VkImage _image,
    VK_FROM_HANDLE(h9_image, img, _image);
    uint32_t w = img->vk.extent.width, h = img->vk.extent.height;
    uint64_t row = align64(DIV_ROUND_UP(w, img->block_w) * img->bpp, 256);
+   /* A dmabuf's layout is h9_gbm.so's: rows packed. */
+   if (img->external)
+      row = (uint64_t)w * img->bpp;
    pLayout->subresourceLayout = (VkSubresourceLayout){
       .offset = row * DIV_ROUND_UP(h, img->block_h) * pSubresource->imageSubresource.arrayLayer, .size = row * DIV_ROUND_UP(h, img->block_h),
       .rowPitch = row, .arrayPitch = row * h, .depthPitch = row * h,

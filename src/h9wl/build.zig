@@ -19,13 +19,14 @@ pub const arches = [_]Arch{
     .{ .dir = "arm64-musl", .arch = .aarch64, .root = "gui-arm64" },
 };
 
-const sources = [_][]const u8{ "main.c", "render.c", "input.c", "xwayland.c", "gpubuf.c" };
+const sources = [_][]const u8{ "main.c", "render.c", "input.c", "xwayland.c", "gpubuf.c", "dmabuf.c" };
 const protocols = [_][]const u8{
     "xdg-shell-protocol.c",
     "xdg-decoration-unstable-v1-protocol.c",
     "viewporter-protocol.c",
     "presentation-time-protocol.c",
     "h9-gpu-buffer-v1-protocol.c",
+    "linux-dmabuf-v1-protocol.c",
 };
 const flags = [_][]const u8{ "-std=gnu11", "-Wall", "-Wno-unused-parameter" };
 

@@ -146,6 +146,7 @@ struct h9_device {
    WGPUBindGroupLayout depth_read_bgl;
    WGPUBindGroupLayout rewrite_bgl;
    WGPUComputePipeline xfb_advance;  /* h9_xfb.c's */
+   struct list_head shared_images;   /* struct h9_image, shared_link */
    bool lost;
 };
 VK_DEFINE_HANDLE_CASTS(h9_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -157,6 +158,9 @@ struct h9_device_memory {
    bool owns_map;
    bool mapped;        /* vkMapMemory'd: upload at every submit */
    bool dirty;         /* changed since its last upload */
+   /* Imported from a dmabuf (h9_dmabuf.c): its gpu-sharing token. */
+   char token[72];
+   uint32_t dmabuf_w, dmabuf_h, dmabuf_fourcc;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_device_memory, vk.base, VkDeviceMemory,
                                VK_OBJECT_TYPE_DEVICE_MEMORY)
@@ -199,8 +203,30 @@ struct h9_image {
    uint64_t offset;
    struct list_head host_link;
    bool on_host_list;
+   /* An image for external memory (a dmabuf, gpu-dmabuf) has no texture
+    * until it's bound: then it's the shared texture, imported on this
+    * device behind handle, and begun and ended around each submit. */
+   bool external;
+   bool shared;
+   bool held;
+   uint32_t handle[4];
+   WGPUTextureDescriptor td;
+   WGPUTextureFormat td_views[8];
+   struct list_head shared_link;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+
+/* h9_dmabuf.c */
+void *h9_dmabuf_sym(const char *name);
+VkResult h9_dmabuf_import_memory(struct h9_device *dev, struct h9_device_memory *mem,
+                                 const VkMemoryAllocateInfo *info);
+VkResult h9_dmabuf_bind_image(struct h9_device *dev, struct h9_image *img, struct h9_device_memory *mem);
+void h9_dmabuf_destroy_image(struct h9_device *dev, struct h9_image *img);
+void h9_dmabuf_begin(struct h9_device *dev);
+void h9_dmabuf_end(struct h9_device *dev);
+bool h9_dmabuf_format(VkFormat format);
+void h9_dmabuf_format_properties(struct h9_physical_device *pdev, VkFormat format,
+                                 VkFormatFeatureFlags2 optimal, VkFormatProperties2 *props);
 
 struct h9_image_view {
    struct vk_image_view vk;

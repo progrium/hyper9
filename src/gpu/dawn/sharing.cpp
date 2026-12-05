@@ -7,6 +7,7 @@
 //   export ID GEN DEVICE DEVGEN W H FORMAT   reply: the token
 //   import TOKEN ID GEN DEVICE DEVGEN
 //   begin ID GEN
+//   trybegin ID GEN    begin, failing "in use" at once instead of waiting
 //   end ID GEN
 //
 // ID GEN is the texture handle the client reserved with ReserveTexture,
@@ -41,6 +42,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <string>
@@ -124,6 +127,9 @@ struct Shared {
 };
 
 std::recursive_mutex gmu;
+// Signaled when a texture's access ends or its entry goes, for a begin
+// waiting on another connection's end (gpu-dmabuf).
+std::condition_variable_any gcv;
 std::unordered_map<std::string, Shared*> gTokens;
 // Each connection's entries, by texture handle (id << 32 | generation).
 std::unordered_map<h9gpu_conn*, std::map<uint64_t, Entry*>> gConns;
@@ -451,6 +457,7 @@ bool end(Entry* e, char* err, size_t nerr) {
     WGPUStatus rc = P().sharedTextureMemoryEndAccess(e->stm, e->tex, &st);
     e->access = false;
     if (s->holder == e) s->holder = nullptr;
+    gcv.notify_all();
     if (rc != WGPUStatus_Success) {
         seterr(err, nerr, "EndAccess failed (does the driver export semaphores?)");
         return false;
@@ -506,6 +513,8 @@ void drop(Entry* e) {
     if (e->stm != nullptr) P().sharedTextureMemoryRelease(e->stm);
     gByTex.erase(e->tex);
     std::erase(s->entries, e);
+    if (s->holder == e) s->holder = nullptr;
+    gcv.notify_all();
     if (--s->refs == 0) {
         if (s->payer != nullptr) s->payer->charge(-s->bytes);
         gTokens.erase(s->token);
@@ -538,7 +547,19 @@ Entry* attach(h9gpu_conn* c, Shared* s, uint32_t id, uint32_t gen, uint32_t did,
         seterr(err, nerr, "importing the shared memory failed");
         return nullptr;
     }
-    WGPUTexture tex = P().sharedTextureMemoryCreateTexture(stm, nullptr);
+    // With its sRGB twin as a view format, as Vulkan programs view a
+    // dmabuf's image either way (gpu-dmabuf). The usages are the memory's.
+    WGPUSharedTextureMemoryProperties props = WGPU_SHARED_TEXTURE_MEMORY_PROPERTIES_INIT;
+    P().sharedTextureMemoryGetProperties(stm, &props);
+    WGPUTextureFormat srgb = s->format == WGPUTextureFormat_BGRA8Unorm ? WGPUTextureFormat_BGRA8UnormSrgb
+                                                                       : WGPUTextureFormat_RGBA8UnormSrgb;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.usage = props.usage;
+    td.size = props.size;
+    td.format = props.format;
+    td.viewFormatCount = 1;
+    td.viewFormats = &srgb;
+    WGPUTexture tex = P().sharedTextureMemoryCreateTexture(stm, &td);
     if (tex == nullptr) {
         P().sharedTextureMemoryRelease(stm);
         seterr(err, nerr, "making a texture from the shared memory failed");
@@ -675,9 +696,9 @@ int h9gpu_dawn_sharing_ctl(h9gpu_conn* c, int argc, const char* const* argv, cha
     if (argc < 1) return H9GPU_EUNKNOWN;
     const char* cmd = argv[0];
     bool ours = strcmp(cmd, "export") == 0 || strcmp(cmd, "import") == 0 || strcmp(cmd, "begin") == 0 ||
-                strcmp(cmd, "end") == 0;
+                strcmp(cmd, "trybegin") == 0 || strcmp(cmd, "end") == 0;
     if (!ours) return H9GPU_EUNKNOWN;
-    std::lock_guard<std::recursive_mutex> l(gmu);
+    std::unique_lock<std::recursive_mutex> l(gmu);
     if (strcmp(cmd, "export") == 0) return doExport(c, argc, argv, err, nerr);
     if (strcmp(cmd, "import") == 0) return doImport(c, argc, argv, err, nerr);
     if (argc != 3) {
@@ -694,9 +715,25 @@ int h9gpu_dawn_sharing_ctl(h9gpu_conn* c, int argc, const char* const* argv, cha
         return end(e, err, nerr) ? 0 : -1;
     }
     if (e->access) return 0;
-    if (e->s->holder != nullptr) {
+    if (strcmp(cmd, "trybegin") == 0 && e->s->holder != nullptr) {
         seterr(err, nerr, "in use");
         return -1;
+    }
+    // Another connection has it: wait for its end, which comes on its own
+    // kproc. A program handing a buffer on (a dmabuf, gpu-dmabuf) writes
+    // its end and passes the buffer at once, so the next user's begin can
+    // reach h9 first. This waits on the CPU, on this connection's kproc
+    // only, and gives up after a while, as a program that never ends its
+    // access would otherwise hang the other.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (e->s->holder != nullptr) {
+        if (gcv.wait_until(l, deadline) == std::cv_status::timeout && e->s->holder != nullptr) {
+            seterr(err, nerr, "in use");
+            return -1;
+        }
+        e = find(c, argv[1], argv[2], err, nerr);  // it may have gone meanwhile
+        if (e == nullptr) return -1;
+        if (e->access) return 0;
     }
     return begin(e, err, nerr) ? 0 : -1;
 }

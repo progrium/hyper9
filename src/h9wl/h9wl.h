@@ -159,6 +159,11 @@ bool gpubuf_take(struct gpubuf *b);
 void gpubuf_attach(struct gpubuf *b, struct surface *s);
 void gpubuf_drop(struct gpubuf *b);
 void gpubuf_after_frame(void);
+struct wl_resource *gpubuf_new(struct wl_client *c, uint32_t id, struct rtex *tex);
+
+// dmabuf.c: zwp_linux_dmabuf_v1 for buffers of GBM's h9 backend
+// (design/gpu-dmabuf.md), shown like h9_gpu_buffer_v1's.
+void dmabuf_init(void);
 struct surface *surface_at(double x, double y, double *sx, double *sy);
 void focus_toplevel(struct xdgsurf *x);
 void resize_motion(double x, double y);

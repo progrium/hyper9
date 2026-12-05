@@ -265,6 +265,7 @@ h9_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat 
       p3->optimalTilingFeatures = optimal;
       p3->bufferFeatures = buffer;
    }
+   h9_dmabuf_format_properties(pdev, format, optimal, pProps);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -282,7 +283,12 @@ h9_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
-   if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+   /* Dmabufs (h9_dmabuf.c): linear 2D color images of gpu-sharing's formats. */
+   const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *modinfo =
+      vk_find_struct_const(info->pNext, PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+   if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       (!pdev->vk.supported_extensions.EXT_image_drm_format_modifier || !h9_dmabuf_format(info->format) ||
+        info->type != VK_IMAGE_TYPE_2D || (modinfo && modinfo->drmFormatModifier != 0)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    /* WebGPU's depth and stencil textures are 2D only. */
    if (info->type == VK_IMAGE_TYPE_3D && vk_format_is_depth_or_stencil(info->format))
@@ -299,7 +305,10 @@ h9_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    const VkPhysicalDeviceExternalImageFormatInfo *ext =
       vk_find_struct_const(info->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
-   if (ext && ext->handleType)
+   if (ext && ext->handleType &&
+       (ext->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
+        !pdev->vk.supported_extensions.EXT_external_memory_dma_buf || !h9_dmabuf_format(info->format) ||
+        info->type != VK_IMAGE_TYPE_2D))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    const WGPULimits *l = &pdev->limits;
@@ -332,5 +341,15 @@ h9_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    VkExternalImageFormatProperties *ep = vk_find_struct(pProps->pNext, EXTERNAL_IMAGE_FORMAT_PROPERTIES);
    if (ep)
       ep->externalMemoryProperties = (VkExternalMemoryProperties){ 0 };
+   if (ep && ext && ext->handleType) {
+      ep->externalMemoryProperties = (VkExternalMemoryProperties){
+         .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+         .exportFromImportedHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+         .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      p->maxMipLevels = 1;
+      p->maxArrayLayers = 1;
+      p->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+   }
    return VK_SUCCESS;
 }

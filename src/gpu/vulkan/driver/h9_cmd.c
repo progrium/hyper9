@@ -3194,6 +3194,7 @@ h9_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    simple_mtx_lock(&dev->mutex);
    if (submit->command_buffer_count) {
       h9_upload_host_memory(dev);
+      h9_dmabuf_begin(dev);
 
       struct h9_exec x = { .dev = dev };
       util_dynarray_init(&x.written, NULL);
@@ -3227,6 +3228,7 @@ h9_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       wgpuQueueOnSubmittedWorkDone(dev->q, (WGPUQueueWorkDoneCallbackInfo){
          .mode = WGPUCallbackMode_AllowProcessEvents, .callback = h9_done_cb, .userdata1 = &done });
       h9_wait(dev->instance, &done);
+      h9_dmabuf_end(dev);
    }
    simple_mtx_unlock(&dev->mutex);
 

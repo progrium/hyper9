@@ -82,6 +82,22 @@ void gpubuf_after_frame(void) {
 	}
 }
 
+// gpubuf_new makes wl_buffer id of c (0 for a new id) showing tex, which
+// it then owns.
+struct wl_resource *gpubuf_new(struct wl_client *c, uint32_t id, struct rtex *tex) {
+	struct gpubuf *b = calloc(1, sizeof *b);
+	b->res = wl_resource_create(c, &wl_buffer_interface, 1, id);
+	if (!b->res) {
+		rtex_free(tex);
+		free(b);
+		wl_client_post_no_memory(c);
+		return NULL;
+	}
+	b->tex = tex;
+	wl_resource_set_implementation(b->res, &buffer_impl, b, buffer_gone);
+	return b->res;
+}
+
 static void mgr_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
 
 static void mgr_create_buffer(struct wl_client *c, struct wl_resource *r, uint32_t id, const char *token, int32_t w, int32_t h, uint32_t format) {
@@ -98,16 +114,7 @@ static void mgr_create_buffer(struct wl_client *c, struct wl_resource *r, uint32
 		wl_resource_post_error(r, H9_GPU_BUFFER_V1_ERROR_IMPORT_FAILED, "importing the texture failed");
 		return;
 	}
-	struct gpubuf *b = calloc(1, sizeof *b);
-	b->res = wl_resource_create(c, &wl_buffer_interface, 1, id);
-	if (!b->res) {
-		rtex_free(tex);
-		free(b);
-		wl_client_post_no_memory(c);
-		return;
-	}
-	b->tex = tex;
-	wl_resource_set_implementation(b->res, &buffer_impl, b, buffer_gone);
+	gpubuf_new(c, id, tex);
 }
 
 static const struct h9_gpu_buffer_v1_interface mgr_impl = {mgr_destroy, mgr_create_buffer};

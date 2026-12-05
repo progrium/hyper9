@@ -1363,6 +1363,7 @@ int main(int argc, char **argv) {
 	seat_init();
 	data_init();
 	gpubuf_init();
+	dmabuf_init();
 
 	server.repaint_timer = wl_event_loop_add_timer(server.loop, repaint_timer, NULL);
 	server.poll_timer = wl_event_loop_add_timer(server.loop, poll_timer, NULL);
