@@ -3,7 +3,7 @@
 # with zig cc, for zig build vulkan-driver (src/gpu/vulkan/build.zig):
 #
 #   mesa-cross.sh mesa build zig-target cpu-family dawn-gen \
-#     dawn-version dawn-include webgpu-libdir tint-libdir out
+#     dawn-version dawn-include webgpu-libdir tint-libdir out [wayland-root]
 #
 # mesa is Mesa's source with mesa.patch applied and src/h9 linked, build
 # a directory to build in (kept, so a rebuild is incremental),
@@ -16,11 +16,14 @@
 # manifest, h9_icd.<cpu>.json, which names /usr/lib/libvulkan_h9.so,
 # go into out.
 #
-# The build is headless (no X11 or Wayland WSI) and without DRM, zlib,
-# zstd, Expat, or LLVM, so the driver needs only libc,
-# libwebgpu_h9.so, and libh9_tint.so, which it finds beside itself.
+# The build is without X11, DRM, zlib, zstd, Expat, or LLVM, so the driver
+# needs only libc, libwebgpu_h9.so, and libh9_tint.so, which it finds
+# beside itself. With wayland-root, a Linux root for the same target with
+# libwayland-client and its headers (such as h9wl's gui-<arch>), it has
+# Wayland WSI too and needs libwayland-client.so.0 from the guest; without
+# it, it's headless (VK_EXT_headless_surface).
 set -eu
-mesa=$1 build=$2 target=$3 family=$4 gen=$5 ver=$6 inc=$7 webgpu=$8 tint=$9 out=${10}
+mesa=$1 build=$2 target=$3 family=$4 gen=$5 ver=$6 inc=$7 webgpu=$8 tint=$9 out=${10} wl=${11:-}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$build/pc" "$build/deps/lib" "$out"
 
@@ -46,6 +49,42 @@ Description: SPIR-V to WGSL for the h9 Vulkan driver
 Version: 0
 Libs: -L$build/deps/lib -lh9_tint
 PC
+platforms=
+rm -f "$build/pc/wayland-"*.pc "$build/pc/libffi.pc" "$build/native.ini"
+if [ -n "$wl" ]; then
+	# The root's .pc files, made to name it: a pkg-config sysroot would
+	# apply to the ones above too.
+	for p in wayland-client wayland-server; do
+		sed "s|^prefix=.*|prefix=$wl/usr|" "$wl/usr/lib/pkgconfig/$p.pc" >"$build/pc/$p.pc"
+	done
+	# libwayland-client.so's own dependency, for the linker, and a .pc for
+	# it, which the root (without libffi-dev) lacks.
+	cp -L "$wl"/usr/lib/libffi.so.* "$build/deps/lib/"
+	printf 'Name: libffi\nDescription: libffi\nVersion: 3\n' >"$build/pc/libffi.pc"
+	platforms=wayland
+	# A wayland-scanner of the root's libwayland version, which Mesa
+	# requires: the build machine's, or else the Alpine root's for the
+	# build machine (gui-amd64 or gui-arm64 beside wl), run by its own
+	# musl loader.
+	want=$(sed -n 's/^Version: *//p' "$wl/usr/lib/pkgconfig/wayland-client.pc")
+	scanner=$(command -v wayland-scanner || true)
+	if [ -z "$scanner" ] || [ "$("$scanner" --version 2>&1)" != "wayland-scanner $want" ]; then
+		case $(uname -m) in x86_64) h=amd64 l=x86_64 ;; aarch64) h=arm64 l=aarch64 ;; *) h= ;; esac
+		r=$(dirname "$wl")/gui-$h
+		[ -n "$h" ] && [ -x "$r/usr/bin/wayland-scanner" ] ||
+			{ echo "mesa-cross: needs wayland-scanner $want, or $r" >&2; exit 1; }
+		scanner=$build/wayland-scanner
+		printf '#!/bin/sh\nexec "%s" --library-path "%s" "%s" "$@"\n' \
+			"$r/lib/ld-musl-$l.so.1" "$r/usr/lib:$r/lib" "$r/usr/bin/wayland-scanner" >"$scanner"
+		chmod +x "$scanner"
+	fi
+	# Meson's Wayland module asks the build machine's pkg-config first.
+	mkdir -p "$build/pc-native"
+	printf 'wayland_scanner=%s\nName: Wayland Scanner\nDescription: x\nVersion: %s\n' \
+		"$scanner" "$want" >"$build/pc-native/wayland-scanner.pc"
+	printf "[binaries]\nwayland-scanner = '%s'\n\n[built-in options]\npkg_config_path = '%s'\n" \
+		"$scanner" "$build/pc-native" >"$build/native.ini"
+fi
 cat >"$build/cross.ini" <<INI
 [binaries]
 c = ['$here/zigcc.sh', 'cc', '$target']
@@ -70,23 +109,29 @@ INI
 
 # Meson reads the cross file and the .pc files only when it configures, so
 # a change to them configures again, from scratch (a --reconfigure keeps
-# the dependencies it found).
-config=$(cat "$build/cross.ini" "$build/pc/"*.pc)
+# the dependencies it found, and a --wipe the options it was given).
+native=
+[ -f "$build/native.ini" ] && native="--native-file $build/native.ini"
+config=$(cat "$build/cross.ini" "$build/pc/"*.pc; echo "$platforms $native")
 if [ ! -f "$build/meson/build.ninja" ]; then setup=
-elif [ "$config" != "$(cat "$build/config" 2>/dev/null)" ]; then setup=--wipe
+elif [ "$config" != "$(cat "$build/config" 2>/dev/null)" ]; then rm -rf "$build/meson"; setup=
 else setup=skip
 fi
-[ "$setup" = skip ] || meson setup $setup "$build/meson" "$mesa" --cross-file "$build/cross.ini" \
+[ "$setup" = skip ] || meson setup $setup $native "$build/meson" "$mesa" --cross-file "$build/cross.ini" \
 	--prefix=/usr --libdir=lib -Dbuildtype=release -Db_ndebug=true \
-	-Dvulkan-drivers=h9 -Dh9-webgpu=webgpu_h9 -Dgallium-drivers= -Dplatforms= \
+	-Dvulkan-drivers=h9 -Dh9-webgpu=webgpu_h9 -Dgallium-drivers= -Dplatforms=$platforms \
 	-Dvulkan-layers= -Dtools= -Dvideo-codecs= -Dllvm=disabled -Dglx=disabled \
 	-Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
 	-Dzlib=disabled -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled \
 	-Dshader-cache=disabled -Dlibunwind=disabled -Dvalgrind=disabled \
 	-Dlmsensors=disabled >"$build/setup.log" || { cat "$build/setup.log" >&2; exit 1; }
 printf '%s' "$config" >"$build/config"
-# Installing takes off the build tree's RUNPATH entries, leaving $ORIGIN.
+# Only the driver: wayland-protocols' own headers need a newer
+# wayland-scanner than Alpine's. Installing takes off the build tree's
+# RUNPATH entries, leaving $ORIGIN.
+ninja -C "$build/meson" src/h9/driver/libvulkan_h9.so src/h9/driver/h9_icd.$family.json >"$build/ninja.log" ||
+	{ cat "$build/ninja.log" >&2; exit 1; }
 rm -rf "$build/dest"
-meson install -C "$build/meson" --destdir "$build/dest" --tags runtime --quiet >"$build/install.log" 2>&1 ||
+meson install -C "$build/meson" --no-rebuild --destdir "$build/dest" --tags runtime --quiet >"$build/install.log" 2>&1 ||
 	{ cat "$build/install.log" >&2; exit 1; }
 cp "$build/dest/usr/lib/libvulkan_h9.so" "$build/dest/usr/share/vulkan/icd.d/h9_icd.$family.json" "$out/"
