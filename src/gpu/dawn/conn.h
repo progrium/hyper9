@@ -101,6 +101,8 @@ struct h9gpu_conn {
         uint64_t tick = 0, ticks = 0;  // ns in InstanceProcessEvents
         uint64_t gpu = 0, gpudone = 0;  // ns from submit to its work done, and how many
         uint64_t busy = 0, lastdone = 0;  // ns the queue was busy, and when it last finished
+        uint64_t outstanding = 0;         // submits not yet done
+        uint64_t idle = 0, longidle = 0, longidles = 0;  // ns the queue sat empty before a submit
     } prof;
 
     // The last ctl command's reply (h9gpu_conn_reply), such as an export's

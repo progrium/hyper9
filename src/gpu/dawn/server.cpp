@@ -131,15 +131,17 @@ void profileReport(h9gpu_conn* c) {
     fprintf(stderr,
             "h9 gpu profile: %.1f s: %llu frames (%.0f KB/s); handle %.1f ms/s (submit %.1f, finish %.1f, "
             "bind groups %.1f, writes %.1f), tick %.1f ms/s (%llu ticks); %llu submits, %llu bind groups, "
-            "%llu writes; GPU busy %.1f ms/s, submit to GPU done %.0f us on average\n",
+            "%llu writes; GPU busy %.1f ms/s, submit to GPU done %.0f us on average; GPU idle %.1f ms/s, %.1f ms/s of it in %llu gaps of 1 ms or more\n",
             sw, (unsigned long long)p.frames, double(p.bytes) / 1024 / sw, ms(p.handle) / sw, ms(p.submit) / sw,
             ms(p.finish) / sw, ms(p.bindgroup) / sw, ms(p.write) / sw, ms(p.tick) / sw,
             (unsigned long long)p.ticks, (unsigned long long)p.submits, (unsigned long long)p.bindgroups,
-            (unsigned long long)p.writes, ms(p.busy) / sw, p.gpudone ? double(p.gpu) / 1e3 / double(p.gpudone) : 0.0);
-    uint64_t last = p.lastdone;
+            (unsigned long long)p.writes, ms(p.busy) / sw, p.gpudone ? double(p.gpu) / 1e3 / double(p.gpudone) : 0.0, ms(p.idle) / sw, ms(p.longidle) / sw,
+            (unsigned long long)p.longidles);
+    uint64_t last = p.lastdone, out = p.outstanding;
     p = {};
     p.since = now;
     p.lastdone = last;
+    p.outstanding = out;
 }
 
 // ---- sizes, for the accounting --------------------------------------
@@ -522,9 +524,22 @@ void wQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer* cbs) {
         // this submit and the one before it finishing.
         p.busy += now - std::max(start, std::min(p.lastdone, now));
         p.lastdone = now;
+        if (p.outstanding > 0) p.outstanding--;
     };
     info.userdata1 = tlsConn;
-    info.userdata2 = reinterpret_cast<void*>(uintptr_t(nowNs()));
+    uint64_t now = nowNs();
+    auto& p = tlsConn->prof;
+    // Idle: the queue had finished everything before this submit.
+    if (p.lastdone != 0 && p.outstanding == 0 && now > p.lastdone) {
+        uint64_t gap = now - p.lastdone;
+        p.idle += gap;
+        if (gap >= 1000000) {
+            p.longidle += gap;
+            p.longidles++;
+        }
+    }
+    p.outstanding++;
+    info.userdata2 = reinterpret_cast<void*>(uintptr_t(now));
     g.native.queueOnSubmittedWorkDone(q, info);
 }
 
