@@ -3101,8 +3101,6 @@ test "an X11 program's window shows through Xwayland [wayland-compositor]" {
 test "a WebGPU client's frames reach h9wl through h9_gpu_buffer_v1, with no upload [wayland-compositor]" {
     var pb: [2][std.fs.max_path_bytes]u8 = undefined;
     const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
-    // It needs gpu-sharing's export, which macOS (IOSurface) doesn't have yet.
-    if (builtin.os.tag == .macos) return error.SkipZigTest;
     var g: GfxRun = .{};
     defer g.deinit();
     // wlgpu shows two exported textures in turn; H9WL_DEBUG logs every
