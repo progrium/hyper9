@@ -3209,6 +3209,22 @@ test "an interactive resize from a client's frame resizes its window [wayland-co
     try std.testing.expect(try waitPixel(300, 210, 0x20c040, 5000));
 }
 
+test "damage in a window's coordinates covers a buffer scaled by a viewport [wayland-compositor]" {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    var g: GfxRun = .{};
+    defer g.deinit();
+    // wlfill's 200x150 window, at 32, 32 with its own frame, shows a
+    // 400x300 buffer through a viewport, as Chromium's windows do on a
+    // scale-2 output, then refills it and damages the window's 200x150.
+    // That damage is the whole buffer, not its top-left quarter.
+    if (!try startH9wl(&g, paths, "./wlfill -t 20 -c 20c040 -csd -vp 2060e0")) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    try std.testing.expect(waitOut(&g, "refilled", 30000));
+    try std.testing.expect(try waitPixel(212, 172, 0x2060e0, 5000));
+    try std.testing.expect(try waitPixel(60, 60, 0x2060e0, 1000));
+}
+
 test "/dev/screen in the machine shows h9wl's frames on the headless screen [wayland-compositor]" {
     var pb: [2][std.fs.max_path_bytes]u8 = undefined;
     const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
