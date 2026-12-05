@@ -58,6 +58,8 @@
 //! - `dev/hstream.zig`: devhstream.c, #ℏ, host streams.
 //! - `dev/hidx.zig`: devhidx.c, #ι, metadata indexes for 9P mounts.
 //! - `dev/dotl.zig`: devdotl.c, h9's 9P2000.L translation device, `#ℓ`.
+//! - `dev/gpu.zig`: `#G`, the GPU device (design/gpu-device.md), new in
+//!   Zig, over src/gpu/h9gpu.h's backend.
 //! - `dev/machine.zig`: `#μ`, child machines (design/child-machines.md),
 //!   new in Zig.
 //!
@@ -113,6 +115,7 @@ pub const devmachine = @import("dev/machine.zig");
 /// has none of h9's devices for running programs (#y, for one).
 pub const nskernel = @hasDecl(c, "H9_NSKERNEL");
 pub const devdotl = @import("dev/dotl.zig");
+pub const devgpu = @import("dev/gpu.zig");
 
 comptime {
     qio.exportC();
@@ -147,6 +150,7 @@ comptime {
     devhstream.exportC();
     if (!nskernel) devhidx.exportC();
     if (!nskernel) devmachine.exportC();
+    if (!nskernel) devgpu.exportC();
     devsrv.exportC();
     devoverlay.exportC();
     kserve.exportC();

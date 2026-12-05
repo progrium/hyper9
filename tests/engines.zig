@@ -2950,6 +2950,50 @@ test "with -Dgpu=dawn, devdraw's screen reaches the headless screen through the 
     }.check);
 }
 
+test "scanout's claim shows its frames on the headless screen until it's released [gpu-screen]" {
+    // After the case above, so devdraw's screen has the red square.
+    if (!gfx.has_headless or !gfx.present.active()) return error.SkipZigTest;
+    const sz = gfx.headless.size() orelse return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const Owner = struct {
+        w: std.atomic.Value(u32) = .init(0),
+        h: std.atomic.Value(u32) = .init(0),
+        fn resized(o: *anyopaque, w: c_int, h: c_int, scale: c_int) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(o));
+            _ = scale;
+            self.w.store(@intCast(w), .release);
+            self.h.store(@intCast(h), .release);
+        }
+    };
+    var a: Owner = .{};
+    var b: Owner = .{};
+    var err: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("", try gfx.present.claim(&a, Owner.resized, &err));
+    try std.testing.expectEqual(sz.dx, a.w.load(.acquire));
+    try std.testing.expectEqual(sz.dy, a.h.load(.acquire));
+    try std.testing.expectEqualStrings("screen in use", try gfx.present.claim(&b, Owner.resized, &err));
+
+    // A green frame, as a scanout client's ring texture read back.
+    const green = try gpa.alloc(u8, sz.dx * sz.dy * 4);
+    defer gpa.free(green);
+    var i: usize = 0;
+    while (i < green.len) : (i += 4) @memcpy(green[i..][0..4], &[_]u8{ 0, 0xFF, 0, 0xFF });
+    gfx.present.frame(&a, green, sz.dx, sz.dy);
+    const px = try gpa.alloc(u8, sz.dx * sz.dy * 4);
+    defer gpa.free(px);
+    try std.testing.expect(gfx.headless.pixels(px));
+    try std.testing.expectEqual(0x00FF00, pixelAt(px, sz.dx, 10, 10));
+    try std.testing.expectEqual(0x00FF00, pixelAt(px, sz.dx, sz.dx - 1, sz.dy - 1));
+
+    // Released, devdraw's screen is back.
+    gfx.present.release(&a);
+    try std.testing.expect(gfx.headless.pixels(px));
+    try std.testing.expectEqual(0xFF0000, pixelAt(px, sz.dx, 10, 10));
+    try std.testing.expect(pixelAt(px, sz.dx, sz.dx - 1, sz.dy - 1) != 0x00FF00);
+    try std.testing.expectEqualStrings("", try gfx.present.claim(&b, Owner.resized, &err));
+    gfx.present.release(&b);
+}
+
 test "a key injected into the window reaches /dev/kbd [gfx]" {
     try expectGfx(@embedFile("gfx_kbd"), true, struct {
         fn act() void {

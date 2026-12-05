@@ -25,7 +25,7 @@
 // before calling Dawn, and the last release or a destroy gives it
 // back.
 
-#include "../h9gpu.h"
+#include "conn.h"
 
 #include <dawn/dawn_proc_table.h>
 #include <dawn/native/DawnNative.h>
@@ -75,116 +75,7 @@ Global g;
 // The connection whose kproc is in a h9gpu_conn_* call on this thread.
 thread_local h9gpu_conn* tlsConn = nullptr;
 
-struct Out final : dawn::wire::CommandSerializer {
-    // Return frames, handed to cfg.out only from inside a conn call on
-    // the kproc. Dawn can serialize a callback from another thread (an
-    // AllowSpontaneous callback on a worker), so this is locked.
-    std::mutex mu;
-    std::vector<std::byte> cur;
-    std::vector<std::vector<std::byte>> ready;
-
-    Out() { cur.reserve(H9GPU_FRAME_MAX); }
-
-    size_t GetMaximumAllocationSize() const override { return H9GPU_FRAME_MAX; }
-
-    std::optional<std::span<volatile std::byte>> GetCommandSpace(size_t size) override {
-        std::lock_guard<std::mutex> l(mu);
-        if (size > H9GPU_FRAME_MAX) return std::nullopt;
-        if (cur.size() + size > H9GPU_FRAME_MAX) flushLocked();
-        size_t off = cur.size();
-        cur.resize(off + size);
-        return std::span<volatile std::byte>(cur.data() + off, size);
-    }
-
-    bool Flush() override {
-        std::lock_guard<std::mutex> l(mu);
-        flushLocked();
-        return true;
-    }
-
-    void flushLocked() {
-        if (cur.empty()) return;
-        ready.emplace_back(cur.begin(), cur.end());
-        cur.clear();
-    }
-
-    std::vector<std::vector<std::byte>> take() {
-        std::lock_guard<std::mutex> l(mu);
-        flushLocked();
-        return std::move(ready);
-    }
-};
-
 }  // namespace
-
-struct h9gpu_conn {
-    h9gpu_conn_config cfg{};
-    WGPUInstance instance = nullptr;
-    Out out;
-    std::unique_ptr<dawn::wire::WireServer> server;
-    bool injected = false;
-
-    std::mutex lostMu;
-    std::string lost;  // empty: not lost
-
-    // Accounting: what each live buffer, texture, and query set was
-    // charged, and the references the server holds on it.
-    struct Charged {
-        int64_t bytes;
-        int refs;
-    };
-    std::unordered_map<void*, Charged> charged;
-    int64_t held = 0;
-
-    std::unordered_set<WGPUDevice> devices;
-
-    void setLost(const std::string& why) {
-        std::lock_guard<std::mutex> l(lostMu);
-        if (lost.empty()) lost = why.empty() ? "device lost" : why;
-    }
-
-    bool charge(int64_t delta) {
-        if (cfg.charge != nullptr && cfg.charge(cfg.ctx, delta) < 0) return false;
-        held += delta;
-        return true;
-    }
-
-    void track(void* obj, int64_t bytes) {
-        if (obj == nullptr) {
-            charge(-bytes);
-            return;
-        }
-        charged[obj] = Charged{bytes, 1};
-    }
-
-    void addRef(void* obj) {
-        auto it = charged.find(obj);
-        if (it != charged.end()) it->second.refs++;
-    }
-
-    // A release: gives the charge back on the last reference.
-    void release(void* obj) {
-        auto it = charged.find(obj);
-        if (it == charged.end()) return;
-        if (--it->second.refs > 0) return;
-        if (it->second.bytes > 0) charge(-it->second.bytes);
-        charged.erase(it);
-    }
-
-    // A destroy: the memory is freed now, though the handle lives on.
-    void destroy(void* obj) {
-        auto it = charged.find(obj);
-        if (it == charged.end() || it->second.bytes == 0) return;
-        charge(-it->second.bytes);
-        it->second.bytes = 0;
-    }
-
-    void drain() {
-        for (auto& f : out.take()) {
-            if (cfg.out != nullptr) cfg.out(cfg.ctx, reinterpret_cast<const uint8_t*>(f.data()), f.size());
-        }
-    }
-};
 
 namespace {
 
@@ -640,6 +531,8 @@ void doInit() {
 
 }  // namespace
 
+const DawnProcTable& h9gpu_dawn_native_procs() { return g.native; }
+
 extern "C" {
 
 int h9gpu_init(const h9gpu_config* cfg, char* err, size_t nerr) {
@@ -717,12 +610,10 @@ int h9gpu_conn_handle(h9gpu_conn* c, const uint8_t* frame, size_t len, char* err
 }
 
 int h9gpu_conn_ctl(h9gpu_conn* c, int argc, const char* const* argv, char* err, size_t nerr) {
-    (void)c;
-    (void)argc;
-    (void)argv;
-    (void)err;
-    (void)nerr;
-    return H9GPU_EUNKNOWN;
+    Scope s(c);
+    int rc = h9gpu_dawn_scanout_ctl(c, argc, argv, err, nerr);
+    c->drain();
+    return rc;
 }
 
 int h9gpu_conn_tick(h9gpu_conn* c) {
@@ -804,3 +695,8 @@ void h9gpu_conn_free(h9gpu_conn* c) {
 }
 
 }  // extern "C"
+
+// Replaced by scanout.cpp's, once gpu-screen's commands are built.
+__attribute__((weak)) int h9gpu_dawn_scanout_ctl(h9gpu_conn*, int, const char* const*, char*, size_t) {
+    return H9GPU_EUNKNOWN;
+}

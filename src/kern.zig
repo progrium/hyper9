@@ -1675,6 +1675,7 @@ comptime {
         @export(&h9_plan_get, .{ .name = "h9_plan_get" });
         @export(&h9_plan_set, .{ .name = "h9_plan_set" });
         @export(&h9_net_check, .{ .name = "h9_net_check" });
+        @export(&h9_plan_gpu, .{ .name = "h9_plan_gpu" });
         @export(&h9_net_lookup, .{ .name = "h9_net_lookup" });
         @export(&h9_net_resolved, .{ .name = "h9_net_resolved" });
         @export(&h9_dns_target, .{ .name = "h9_dns_target" });
@@ -2021,6 +2022,20 @@ fn netPort(port: c_int) ?u16 {
 /// process, such as #ℓ's reader when it redials (src/kern/dev/dotl.zig).
 fn h9_plan_get() callconv(.c) ?*const anyopaque {
     return fs_plan;
+}
+
+/// The calling thread's plan's GPU (design/gpu-device.md), for #G's
+/// clone (src/kern/dev/gpu.zig): 0 with it in out, or -1 when the plan
+/// has none. h9's own threads, which have no plan, get the defaults.
+/// src/kern/dev/gpu.zig's GpuPlan.
+const GpuPlan = extern struct { low_power: c_int = 0, adapter_full: c_int = 0, memory: u64 = 0 };
+
+fn h9_plan_gpu(out: *GpuPlan) callconv(.c) c_int {
+    out.* = .{};
+    const p = fs_plan orelse return 0;
+    const g = p.gpu orelse return -1;
+    out.* = .{ .low_power = @intFromBool(g.low_power), .adapter_full = @intFromBool(g.adapter_full), .memory = g.memory orelse 0 };
+    return 0;
 }
 
 fn h9_plan_set(p: ?*const anyopaque) callconv(.c) void {

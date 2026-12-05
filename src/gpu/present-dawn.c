@@ -575,6 +575,23 @@ dawnpresent(H9pdev *d, H9frame *f, char *err, int nerr)
 }
 
 static int
+dawnhold(H9pdev *d, int held, char *err, int nerr)
+{
+	Dawn *g;
+
+	USED(err);
+	USED(nerr);
+	g = d->aux;
+	if(g->surface == nil)
+		return 0;
+	if(held)
+		wgpuSurfaceUnconfigure(g->surface);
+	else
+		configure(g, g->dx, g->dy);
+	return 0;
+}
+
+static int
 dawnreadback(H9pdev *d, uchar *buf, long n, char *err, int nerr)
 {
 	Dawn *g;
@@ -652,6 +669,7 @@ static H9pdev dawndev = {
 	.resize = dawnresize,
 	.upload = dawnupload,
 	.present = dawnpresent,
+	.hold = dawnhold,
 	.readback = dawnreadback,
 	.close = dawnclose,
 	.aux = &dawn,

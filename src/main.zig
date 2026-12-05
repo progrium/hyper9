@@ -307,6 +307,7 @@ fn run(init: std.process.Init, cfg: cli.Config) !u8 {
         .policy = pol,
         .guest_tools = cfg.guest_tools,
         .gfx = cfg.gfx,
+        .gpu = cfg.gpu,
         .serve = so.listens,
         .serve_root = cfg.serve_root orelse "/",
         .serve_token = so.token,
@@ -411,13 +412,22 @@ fn run(init: std.process.Init, cfg: cli.Config) !u8 {
         .err = &err_w.interface,
         .raw = host.raw(),
     };
-    var machine = h9.Machine.init(init.gpa, io, opts) catch |err| {
+    var gpu_why: []const u8 = "";
+    var machine = h9.Machine.initExplained(init.gpa, io, opts, &gpu_why) catch |err| {
         switch (err) {
             error.GfxNotBuilt => {
                 if (cfg.gfx != null and cfg.gfx.?.screen == .window and h9.gfx.has_headless)
                     std.debug.print("h9: --gfx: this h9 has no window, only the headless screen (--gfx=headless)\n", .{})
                 else
                     std.debug.print("h9: graphics aren't built into this h9\n", .{});
+                return exit_failed;
+            },
+            error.GpuNotBuilt => {
+                std.debug.print("h9: --gpu: the GPU device isn't built into this h9\n", .{});
+                return exit_failed;
+            },
+            error.GpuUnavailable => {
+                std.debug.print("h9: --gpu: no GPU: {s}\n", .{if (gpu_why.len > 0) gpu_why else "the backend didn't start"});
                 return exit_failed;
             },
             error.GfxInUse => {

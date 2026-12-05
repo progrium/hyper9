@@ -348,6 +348,11 @@ fn prepare(a: std.mem.Allocator, cv: *Conv, caller: Machine.Caller, lines: []con
     base.env = &.{};
     base.run = null;
     base.gfx = null;
+    // The GPU only with a gpu line, and only as the parent has it
+    // (design/gpu-device.md).
+    if (base.gpu) |*g| {
+        if (pm.plan.gpu) |pg| g.memory = pg.memory;
+    }
     base.serve = &.{};
     base.serve_root = null;
     base.serve_token = null;
@@ -423,6 +428,7 @@ fn prepare(a: std.mem.Allocator, cv: *Conv, caller: Machine.Caller, lines: []con
         .ns = spec.ns,
         .policy = pol,
         .guest_tools = r.guest_tools,
+        .gpu = if (spec.gpu != null) r.gpu else null,
         .env = env,
         .nameservers = pm.opts.nameservers,
         .tmp_dir = pm.opts.tmp_dir,
@@ -441,6 +447,7 @@ fn prepare(a: std.mem.Allocator, cv: *Conv, caller: Machine.Caller, lines: []con
         ps.arch = pm.arch;
         ps.env = spec.env;
         ps.cwd = null;
+        if (spec.gpu == null) ps.gpu = null;
         so.* = ps;
     }
     return .{ .opts = opts, .argv = spec.run orelse &.{}, .cwd = cwd };

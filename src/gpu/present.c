@@ -55,8 +55,23 @@ static struct {
 	long	rbn;
 	H9sink	*sinks;
 	uvlong	seq;
+	void	*window;	/* the native window, or nil for the headless screen */
+	/* scanout's claim (design/gpu-screen.md): a #G connection has the
+	 * screen, and the presenter has given up its surface */
+	void	*owner;
+	void	(*resizedcb)(void*, int, int, int);
+	int	claimreq;	/* 1 take it, -1 give it back */
+	int	claimdone;
+	/* on the headless screen, the claim's frames, staged here */
+	uchar	*sbuf;
+	int	sdx, sdy;
+	Rectangle	sdamage[H9maxdamage];
+	int	snd;
+	int	spending;
 
 	/* the kproc's own */
+	int	held;
+	int	toldx, toldy;	/* the size the claim was last told */
 	H9pdev	*dev;
 	Rendez	pace;
 	uvlong	last;	/* when the last frame was presented */
@@ -133,7 +148,7 @@ static int
 haswork(void *a)
 {
 	USED(a);
-	return P.all || P.ndamage > 0 || P.resized || P.rbreq;
+	return P.all || P.ndamage > 0 || P.resized || P.rbreq || P.claimreq || P.spending;
 }
 
 void
@@ -177,6 +192,165 @@ fail(char *what, char *err)
 }
 
 /*
+ * The backend's display scale for scanout's size event: the Cocoa
+ * window's backing scale (src/host/present-cocoa.m), else 1.
+ */
+__attribute__((weak)) int
+h9_present_scale(void)
+{
+	return 1;
+}
+
+/* Presents the screen texture as a frame with damage f->damage. */
+static int
+show(H9frame *f, int all)
+{
+	char err[128];
+	H9sink *s;
+
+	if(all)
+		f->ndamage = 0;
+	f->dx = P.texdx;
+	f->dy = P.texdy;
+	f->seq = P.seq + 1;
+	if(P.dev->present(P.dev, f, err, sizeof err) < 0){
+		fail("present", err);
+		return -1;
+	}
+	P.seq = f->seq;
+	P.last = h9_tnow();
+	for(s = P.sinks; s != nil; s = s->next)
+		s->present(s, f);
+	return 0;
+}
+
+static void
+markshown(uvlong mark)
+{
+	lock(&P.lk);
+	if(mark > P.shown)
+		P.shown = mark;
+	unlock(&P.lk);
+}
+
+/* Resizes the screen texture to gscreen's size if it changed. */
+static int
+fitscreen(int *changed)
+{
+	char err[128];
+	int dx, dy;
+
+	*changed = 0;
+	if(gscreen == nil)
+		return 0;
+	dx = Dx(gscreen->r);
+	dy = Dy(gscreen->r);
+	if(dx == P.texdx && dy == P.texdy)
+		return 0;
+	if(P.dev->resize(P.dev, dx, dy, err, sizeof err) < 0){
+		fail("resize", err);
+		return -1;
+	}
+	P.texdx = dx;
+	P.texdy = dy;
+	*changed = 1;
+	return 0;
+}
+
+/* Takes or gives back the screen for scanout's claim, on request. */
+static int
+claim(void)
+{
+	char err[128];
+	int req, changed;
+
+	lock(&P.lk);
+	req = P.claimreq;
+	unlock(&P.lk);
+	if(req == 0)
+		return 0;
+	if(P.dev->hold(P.dev, req > 0, err, sizeof err) < 0){
+		fail("hold", err);
+		return -1;
+	}
+	P.held = req > 0;
+	if(P.held){
+		qlock(&drawlock);
+		if(fitscreen(&changed) < 0){
+			qunlock(&drawlock);
+			return -1;
+		}
+		qunlock(&drawlock);
+		P.toldx = P.texdx;
+		P.toldy = P.texdy;
+		P.resizedcb(P.owner, P.texdx, P.texdy, h9_present_scale());
+	}
+	lock(&P.lk);
+	if(!P.held){
+		/* devdraw's whole screen again */
+		P.all = 1;
+		P.spending = 0;
+		P.snd = 0;
+	}
+	P.claimreq = 0;
+	P.claimdone = 1;
+	unlock(&P.lk);
+	return 0;
+}
+
+/*
+ * A frame while scanout holds the screen: devdraw's damage waits for the
+ * release, which redraws the whole screen; a resize is told to the
+ * claim; on the headless screen, the claim's staged frame is uploaded
+ * and presented.
+ */
+static int
+heldframe(void)
+{
+	H9frame f;
+	uvlong mark;
+	int i, n, changed;
+
+	qlock(&drawlock);
+	if(fitscreen(&changed) < 0){
+		qunlock(&drawlock);
+		return -1;
+	}
+	qunlock(&drawlock);
+	if(P.texdx != P.toldx || P.texdy != P.toldy){
+		P.toldx = P.texdx;
+		P.toldy = P.texdy;
+		P.resizedcb(P.owner, P.texdx, P.texdy, h9_present_scale());
+	}
+	memset(&f, 0, sizeof f);
+	lock(&P.lk);
+	P.ndamage = 0;
+	P.all = 0;
+	P.resized = 0;
+	mark = P.flushes;
+	n = 0;
+	if(P.spending){
+		for(i = 0; i < P.snd; i++){
+			Rectangle r = P.sdamage[i];
+
+			if(!rectclip(&r, Rect(0, 0, P.texdx, P.texdy)))
+				continue;
+			P.dev->upload(P.dev, r, P.sbuf + 4L*(r.min.y*P.sdx + r.min.x), 4L*P.sdx);
+			f.damage[n++] = r;
+		}
+		P.spending = 0;
+		P.snd = 0;
+	}
+	f.capture = h9_tnow();
+	unlock(&P.lk);
+	f.ndamage = n;
+	if(n > 0 && show(&f, 0) < 0)
+		return -1;
+	markshown(mark);
+	return 0;
+}
+
+/*
  * One frame: the resize, the damaged rows into the texture, the present,
  * and the sinks. Returns 0, or -1 if the device failed.
  */
@@ -188,9 +362,12 @@ frame(void)
 	int i, n, all, resized, dx, dy;
 	uvlong mark;
 	char err[128];
-	H9sink *s;
 
 	memset(&f, 0, sizeof f);
+	if(claim() < 0)
+		return -1;
+	if(P.held)
+		return heldframe();
 	qlock(&drawlock);
 	lock(&P.lk);
 	resized = P.resized;
@@ -248,24 +425,10 @@ frame(void)
 	qunlock(&drawlock);
 	if(f.ndamage == 0)
 		goto done;
-	if(all)
-		f.ndamage = 0;	/* the whole texture */
-	f.dx = P.texdx;
-	f.dy = P.texdy;
-	f.seq = P.seq + 1;
-	if(P.dev->present(P.dev, &f, err, sizeof err) < 0){
-		fail("present", err);
+	if(show(&f, all) < 0)
 		return -1;
-	}
-	P.seq = f.seq;
-	P.last = h9_tnow();
-	for(s = P.sinks; s != nil; s = s->next)
-		s->present(s, &f);
 done:
-	lock(&P.lk);
-	if(mark > P.shown)
-		P.shown = mark;
-	unlock(&P.lk);
+	markshown(mark);
 	return 0;
 }
 
@@ -395,6 +558,7 @@ h9_present_start(int dx, int dy, void *window, char *err, int nerr)
 		return -1;
 	}
 	P.dev = d;
+	P.window = window;
 	P.texdx = P.dx = dx;
 	P.texdy = P.dy = dy;
 	P.all = 1;
@@ -402,4 +566,133 @@ h9_present_start(int dx, int dy, void *window, char *err, int nerr)
 	kproc("present", presentproc, nil);
 	wakeup(&P.work);
 	return 0;
+}
+
+/*
+ * Scanout's hooks (design/gpu-screen.md), for #G's scanout file: a
+ * connection claims the screen, and the presenter gives up the window's
+ * surface so the connection's device can configure its own on the same
+ * native window (h9_present_native). On the headless screen, which has
+ * no surface, the connection hands its frames in with h9_present_frame.
+ * Releasing gives the screen back, and devdraw's whole screen is shown
+ * again. Claim and release are called from a Proc, and wait for the
+ * presenter's kproc.
+ */
+
+static int
+waitclaim(void)
+{
+	int i;
+
+	for(i = 0; i < Readbackms; i++){
+		lock(&P.lk);
+		if(P.claimdone){
+			P.claimdone = 0;
+			unlock(&P.lk);
+			return 0;
+		}
+		unlock(&P.lk);
+		osmsleep(1);
+	}
+	return -1;
+}
+
+int
+h9_present_claim(void *owner, void (*resized)(void*, int w, int h, int scale), char *err, int nerr)
+{
+	lock(&P.lk);
+	if(!P.active){
+		unlock(&P.lk);
+		snprint(err, nerr, "no screen");
+		return -1;
+	}
+	if(P.owner != nil){
+		unlock(&P.lk);
+		snprint(err, nerr, "screen in use");
+		return -1;
+	}
+	P.owner = owner;
+	P.resizedcb = resized;
+	P.claimdone = 0;
+	P.claimreq = 1;
+	unlock(&P.lk);
+	wakeup(&P.work);
+	if(waitclaim() < 0){
+		snprint(err, nerr, "the presenter didn't answer");
+		return -1;
+	}
+	return 0;
+}
+
+void
+h9_present_release(void *owner)
+{
+	lock(&P.lk);
+	if(P.owner != owner || !P.active){
+		if(P.owner == owner)
+			P.owner = nil;
+		unlock(&P.lk);
+		return;
+	}
+	P.claimdone = 0;
+	P.claimreq = -1;
+	unlock(&P.lk);
+	wakeup(&P.work);
+	waitclaim();
+	lock(&P.lk);
+	P.owner = nil;
+	P.resizedcb = nil;
+	unlock(&P.lk);
+}
+
+void*
+h9_present_native(void)
+{
+	return P.window;
+}
+
+void
+h9_present_frame(void *owner, uchar *bgra, int w, int h, long stride, Rectangle *rects, int nrects)
+{
+	Rectangle all[1], r;
+	int i, y;
+
+	lock(&P.lk);
+	if(P.owner != owner || P.window != nil){
+		unlock(&P.lk);
+		return;
+	}
+	if(P.sbuf == nil || P.sdx != w || P.sdy != h){
+		free(P.sbuf);
+		P.sbuf = mallocz(4L*w*h, 1);
+		P.sdx = w;
+		P.sdy = h;
+		P.snd = 0;
+		if(P.sbuf == nil){
+			unlock(&P.lk);
+			return;
+		}
+	}
+	if(nrects == 0){
+		all[0] = Rect(0, 0, w, h);
+		rects = all;
+		nrects = 1;
+	}
+	for(i = 0; i < nrects; i++){
+		r = rects[i];
+		if(!rectclip(&r, Rect(0, 0, w, h)))
+			continue;
+		for(y = r.min.y; y < r.max.y; y++)
+			memmove(P.sbuf + 4L*(y*w + r.min.x), bgra + stride*y + 4L*r.min.x, 4L*Dx(r));
+		if(P.snd < H9maxdamage)
+			P.sdamage[P.snd++] = r;
+		else{
+			P.sdamage[0] = Rect(0, 0, w, h);
+			P.snd = 1;
+		}
+	}
+	P.spending = 1;
+	P.flushes++;
+	unlock(&P.lk);
+	wakeup(&P.work);
 }

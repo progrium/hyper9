@@ -7,6 +7,9 @@ const h9 = @import("h9");
 const hello = @import("hello");
 const engine = h9.engine;
 const build_options = h9.build_info;
+// src/kern/dev/gpu.zig
+extern fn h9_gpu_revision() [*:0]const u8;
+extern fn h9_gpu_backend() [*:0]const u8;
 
 /// Exit status of a check that found a problem: h9 itself can't work.
 pub const exit_failed = 125;
@@ -38,6 +41,12 @@ pub fn version(w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("gfx: {s}\n", .{g})
     else
         try w.print("gfx: {s}, headless\n", .{g});
+    // The GPU device's backend (design/gpu-device.md): its Dawn revision
+    // and backend once it runs, or echo, which needs no Dawn.
+    if (!std.mem.eql(u8, build_options.gpu, "dawn"))
+        try w.print("gpu: {s}\n", .{build_options.gpu})
+    else
+        try w.print("gpu: {s} {s} ({s})\n", .{ build_options.gpu, std.mem.span(h9_gpu_revision()), std.mem.span(h9_gpu_backend()) });
     const br = build_options.builtin_root;
     if (br.arches.len == 0) {
         try w.writeAll("built-in root: skeleton only\n");

@@ -96,6 +96,16 @@ refpresent(H9pdev *d, H9frame *f, char *err, int nerr)
 }
 
 static int
+refhold(H9pdev *d, int held, char *err, int nerr)
+{
+	USED(d);
+	USED(held);
+	USED(err);
+	USED(nerr);
+	return 0;
+}
+
+static int
 refreadback(H9pdev *d, uchar *buf, long n, char *err, int nerr)
 {
 	Rdev *t;
@@ -133,6 +143,7 @@ H9pdev h9_pref = {
 	.resize = refresize,
 	.upload = refupload,
 	.present = refpresent,
+	.hold = refhold,
 	.readback = refreadback,
 	.close = refclose,
 	.aux = &ref,

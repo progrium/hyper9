@@ -65,3 +65,10 @@ h9_present_surface_source(void *window)
 	source.layer = window;
 	return &source;
 }
+
+/* The window's backing scale, for scanout's size event. */
+int
+h9_present_scale(void)
+{
+	return layer != nil ? (int)layer.contentsScale : 1;
+}

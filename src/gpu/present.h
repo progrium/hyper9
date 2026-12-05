@@ -74,6 +74,9 @@ struct H9pdev {
 	/* Shows the screen texture: on the window's surface, or into the
 	 * headless screen's offscreen texture. Fills f->tex. */
 	int	(*present)(H9pdev*, H9frame *f, char *err, int nerr);
+	/* Gives up (held) or takes back the window's surface, for scanout's
+	 * claim; nothing on the headless screen. */
+	int	(*hold)(H9pdev*, int held, char *err, int nerr);
 	/* The last presented frame's pixels, XRGB32 rows, into buf (n
 	 * bytes, at least 4*dx*dy). Waits for the GPU. */
 	int	(*readback)(H9pdev*, uchar *buf, long n, char *err, int nerr);
@@ -111,3 +114,21 @@ void	h9_present_addsink(H9sink*);
 int	h9_present_readback(uchar *buf, long n);
 /* The sequence number of the last frame presented. */
 uvlong	h9_present_seq(void);
+
+/*
+ * Scanout (design/gpu-screen.md), for #G. h9_present_claim gives a
+ * connection the screen ("no screen" without one, "screen in use" when
+ * another has it): the presenter gives up the window's surface, and
+ * resized is called, on the presenter's kproc, with the screen's size in
+ * pixels and its scale, before claim returns and on each resize.
+ * h9_present_native is the window's native handle (a CAMetalLayer on
+ * macOS) for the connection's own surface, or nil for the headless
+ * screen, where the connection hands its frames in with h9_present_frame
+ * instead: w by h BGRA pixels, rows stride bytes apart, with the
+ * damaged rectangles (none is all of it), copied before it returns.
+ * h9_present_release gives the screen back to devdraw.
+ */
+int	h9_present_claim(void *owner, void (*resized)(void *owner, int w, int h, int scale), char *err, int nerr);
+void	h9_present_release(void *owner);
+void	*h9_present_native(void);
+void	h9_present_frame(void *owner, uchar *bgra, int w, int h, long stride, Rectangle *rects, int nrects);

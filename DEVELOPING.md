@@ -231,11 +231,19 @@ reference device otherwise. Without a GPU, Dawn runs on Vulkan through
 SwiftShader or lavapipe (`VK_ICD_FILENAMES`), and `H9_GPU_BACKEND` (`vulkan`,
 `metal`, or `null`) picks the backend. The step uses SwiftShader from
 `/opt/swiftshader-llvm-fast` when nothing else is named, since lavapipe's
-adapter prints warnings that fail a test run. During the gpu-spike,
-`-Dpresent-dawn` links the presenter's Dawn device from
-`.local/dawn/<target>`, as below.
+adapter prints warnings that fail a test run. `-Dgpu=dawn` builds in the
+presenter's Dawn device with the GPU device's Dawn, below.
 
 ### GPU
+
+`-Dgpu` picks the backend behind the GPU device, `#G`
+([gpu-device](design/gpu-device.md)), whose C interface is
+`src/gpu/h9gpu.h`. `echo` (the default) is `src/gpu/echo.c`, which needs no
+Dawn and hands every frame back, so the device's own cases (tagged
+`[gpu-device]`, with the Linux fixture `tests/fixtures/linux/gpu.c`) run in
+any build; `dawn` is Dawn's wire server; `none` builds the device but makes
+`--gpu` fail. `zig build proposal -Dp=gpu-device` runs the cases, which need
+the Alpine root (`scripts/fetch.sh alpine-<arch>`).
 
 The GPU device ([gpu-device](design/gpu-device.md)) links Dawn, pinned
 by `DAWN_REV` in `scripts/pins.sh`. `scripts/fetch.sh dawn` clones

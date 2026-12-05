@@ -314,6 +314,8 @@ pub const Plan = struct {
     guest_cwd: ?[]const u8,
     /// The machine's window, with --gfx (design/epoch-0/gfx.md).
     gfx: ?Gfx = null,
+    /// The host's GPU, with --gpu (design/gpu-device.md): `#G` on /dev.
+    gpu: ?Gpu = null,
     /// Whether the root is under a copy-on-write overlay
     /// (design/epoch-0/overlay.md): the bind of `#O` onto `/`. The builder
     /// makes `$home` in it, and the machine reports the guest's changes.
@@ -403,6 +405,11 @@ pub const Plan = struct {
             try w.print("gfx:      headless {d}x{d}\n", .{ sz.dx, sz.dy })
         else
             try w.print("gfx:      {s} scale={d} clipboard={s}\n", .{ g.backend, g.scale, if (!g.clipboard) "private" else if (g.isWeb()) "page" else "host" });
+        if (p.gpu) |g| {
+            try w.print("gpu:      {s} adapter={s}", .{ if (g.low_power) "low-power" else "high-performance", if (g.adapter_full) "full" else "generic" });
+            if (g.memory) |m| try w.print(" memory={f}", .{fmtSize(m)});
+            try w.writeAll("\n");
+        }
         if (p.net_allow.len > 0) {
             try w.writeAll("net-allow:\n");
             for (p.net_allow) |pat| try w.print("  {s}\n", .{pat.text});
@@ -587,6 +594,19 @@ pub const Gfx = struct {
     }
 };
 
+/// A machine's GPU (design/gpu-device.md): the plan's `gpu` line, and
+/// `--gpu`, `--gpu=low-power`, and `--gpu-memory`.
+pub const Gpu = struct {
+    /// The adapter Dawn picks: the low-power one, not the high-performance.
+    low_power: bool = false,
+    /// What the guest learns of the adapter: all of it (`adapter=full`),
+    /// or only the backend and vendor family.
+    adapter_full: bool = false,
+    /// The cap on the GPU memory the machine's connections hold; null is
+    /// the backend's default.
+    memory: ?u64 = null,
+};
+
 pub const Inputs = struct {
     /// The mounts, in the order given (design/epoch-0/mounts.md). `.dir` sources
     /// are absolute host paths with symlinks resolved, and `.archive`
@@ -608,6 +628,9 @@ pub const Inputs = struct {
     /// A host window: `#i`, `#m` and `#b` on /dev. Without one they're
     /// masked (design/epoch-0/gfx.md).
     gfx: ?Gfx = null,
+    /// The host's GPU: `#G` on /dev. Without it, it's masked
+    /// (design/gpu-device.md).
+    gpu: ?Gpu = null,
     /// What the plan says about the built-in root beside its bind.
     builtin_note: ?[]const u8 = null,
     /// `--serve` listeners (design/epoch-0/serve.md).
@@ -806,6 +829,9 @@ pub fn compile(arena: std.mem.Allocator, in: Inputs, pol: Policy, err_msg: *[]co
     if (in.gfx != null) for ([_][]const u8{ "#i", "#m", "#b" }) |d| {
         try binds.append(arena, .{ .from = d, .to = "/dev", .flag = .after });
     };
+    // The GPU device (design/gpu-device.md): /dev/gpu, and /9/dev/gpu
+    // for a Linux program.
+    if (in.gpu != null and !web) try binds.append(arena, .{ .from = "#G", .to = "/dev", .flag = .after, .note = "the host's GPU, under --gpu" });
     try binds.append(arena, .{ .from = "#e", .to = "/env", .create = true, .optional = true });
     try binds.append(arena, .{ .from = "#d", .to = "/fd", .optional = true });
     try binds.append(arena, .{ .from = "#p", .to = "/proc", .optional = true });
@@ -960,6 +986,8 @@ pub fn compile(arena: std.mem.Allocator, in: Inputs, pol: Policy, err_msg: *[]co
     // Without a window, a guest can neither open one nor reach the screen
     // another machine in the process has.
     if (in.gfx == null) try devmask.appendSlice(arena, "bim");
+    // The GPU only with --gpu, and never on the web host (design/gpu-device.md).
+    if (in.gpu == null or web) try devmask.append(arena, 'G');
     if (!children) try devmask.appendSlice(arena, machine_dev);
 
     var enforces: CapSet = .initMany(&.{ .@"env.scrub", .@"ipc.restrict", .@"kernel.isolation", .@"fs.write.scope" });
@@ -1048,6 +1076,7 @@ pub fn compile(arena: std.mem.Allocator, in: Inputs, pol: Policy, err_msg: *[]co
             try caveats.append(arena, "the guest can draw anything in its window, including what looks like a host dialog");
         }
     }
+    if (in.gpu != null and !web) try caveats.append(arena, "the guest reaches the host's GPU driver through Dawn's validation, as a web page does");
     if (pol.host_fs) try caveats.append(arena, "--host-fs exposes the whole host filesystem");
     var serve_plan = in.serve;
     if (serve_plan) |*sv| {
@@ -1086,6 +1115,7 @@ pub fn compile(arena: std.mem.Allocator, in: Inputs, pol: Policy, err_msg: *[]co
         .root_overlay = root_overlay,
         .nameservers = nameservers.items,
         .gfx = in.gfx,
+        .gpu = if (web) null else in.gpu,
         .serve = serve_plan,
     };
 }
@@ -1762,6 +1792,7 @@ pub const Lines = struct {
     arch: u32 = 0,
     cwd: u32 = 0,
     gfx: u32 = 0,
+    gpu: u32 = 0,
     serve_root: u32 = 0,
     serve_net: u32 = 0,
     /// One per item of the list of the same name.
@@ -1803,6 +1834,8 @@ pub const Spec = struct {
     /// is `policy.cwd_writable`.
     cwd: ?[]const u8 = null,
     gfx: ?GfxSpec = null,
+    /// `gpu [low-power] [adapter=generic|full] [memory=SIZE]`.
+    gpu: ?Gpu = null,
     /// `serve ADDR` lines, as `--serve` takes them.
     serve: []const []const u8 = &.{},
     serve_root: ?[]const u8 = null,
@@ -1942,6 +1975,13 @@ pub const Spec = struct {
                 if (!g.clipboard) try w.writeAll(" noclip");
                 if (g.scale) |n| try w.print(" scale={d}", .{n});
             }
+            try w.writeAll("\n");
+        }
+        if (s.gpu) |g| {
+            try w.writeAll("gpu");
+            if (g.low_power) try w.writeAll(" low-power");
+            if (g.adapter_full) try w.writeAll(" adapter=full");
+            if (g.memory) |m| try w.print(" memory={f}", .{fmtSize(m)});
             try w.writeAll("\n");
         }
         for (s.serve) |a| {
@@ -2211,6 +2251,9 @@ const PlanParser = struct {
         } else if (std.mem.eql(u8, cmd, "gfx")) {
             p.s.gfx = try p.gfx(w);
             p.s.lines.gfx = p.line;
+        } else if (std.mem.eql(u8, cmd, "gpu")) {
+            p.s.gpu = try p.gpu(w);
+            p.s.lines.gpu = p.line;
         } else if (std.mem.eql(u8, cmd, "serve")) {
             const v = try p.one(w);
             if (!std.mem.startsWith(u8, v, "unix!") and !std.mem.startsWith(u8, v, "tcp!") and !std.mem.startsWith(u8, v, "ws://"))
@@ -2240,6 +2283,23 @@ const PlanParser = struct {
             if (w.len < 2) return p.fail("run needs a program", .{});
             p.s.run = try a.dupe([]const u8, w[1..]);
         } else return p.fail("unknown line '{s}'", .{cmd});
+    }
+
+    fn gpu(p: *PlanParser, w: []const []const u8) PlanParseError!Gpu {
+        var g: Gpu = .{};
+        for (w[1..]) |o| {
+            if (std.mem.eql(u8, o, "low-power")) {
+                g.low_power = true;
+            } else if (std.mem.eql(u8, o, "adapter=generic")) {
+                g.adapter_full = false;
+            } else if (std.mem.eql(u8, o, "adapter=full")) {
+                g.adapter_full = true;
+            } else if (std.mem.startsWith(u8, o, "memory=")) {
+                g.memory = parseSize(o["memory=".len..]) orelse return p.fail("gpu '{s}': not memory=SIZE", .{o});
+                if (g.memory.? == 0) return p.fail("gpu '{s}': memory must be more than 0", .{o});
+            } else return p.fail("gpu '{s}': not low-power, adapter=generic, adapter=full, or memory=SIZE", .{o});
+        }
+        return g;
     }
 
     fn gfx(p: *PlanParser, w: []const []const u8) PlanParseError!GfxSpec {
@@ -2528,6 +2588,19 @@ const Narrowing = struct {
                 return n.widens(try n.str("gfx {s}{s}", .{ if (g.headless) "headless" else "window", if (g.clipboard or g.headless) "" else " noclip" }), base.lines.gfx, try n.str("gfx {s}{s}", .{ if (had.headless) "headless" else "window", if (had.clipboard or had.headless) "" else " noclip" }));
             r.gfx = g;
         }
+        // The GPU only as the plan has it: no adapter=full it doesn't
+        // grant, and no more memory.
+        if (by.gpu) |g| {
+            const had = base.gpu orelse return n.widens("gpu", 0, "no gpu");
+            if (g.adapter_full and !had.adapter_full) return n.widens("gpu adapter=full", base.lines.gpu, "gpu adapter=generic");
+            var ng = g;
+            if (had.memory) |hm| {
+                if (g.memory) |m| {
+                    if (m > hm) return n.widens(try n.str("gpu memory={f}", .{fmtSize(m)}), base.lines.gpu, try n.str("gpu memory={f}", .{fmtSize(hm)}));
+                } else ng.memory = hm;
+            }
+            r.gpu = ng;
+        }
         for (by.serve) |s| {
             const known = for (base.serve) |b| {
                 if (std.mem.eql(u8, b, s)) break true;
@@ -2698,13 +2771,13 @@ test "compile: default and tight profiles" {
     const d = try compile(arena.allocator(), in, .{}, &msg);
     try t.expectEqual(Verdict.allow, d.check("/w/f", .create));
     try t.expectEqual(Verdict.read_only, d.check("/r/f", .create));
-    try t.expectEqualStrings("CU" ++ tree_dev ++ hidx_dev ++ "bim" ++ machine_dev, d.devmask);
+    try t.expectEqualStrings("CU" ++ tree_dev ++ hidx_dev ++ "bimG" ++ machine_dev, d.devmask);
     try t.expect(!d.enforces.contains(.@"net.disable"));
     try t.expectEqual(@as(?u64, null), d.timeout_ns);
 
     const tt = try compile(arena.allocator(), in, .{ .profile = .tight }, &msg);
     try t.expectEqual(Verdict.read_only, tt.check("/w/f", .create));
-    try t.expectEqualStrings("CI" ++ hstream_dev ++ "U" ++ tree_dev ++ hidx_dev ++ "bim" ++ machine_dev, tt.devmask);
+    try t.expectEqualStrings("CI" ++ hstream_dev ++ "U" ++ tree_dev ++ hidx_dev ++ "bimG" ++ machine_dev, tt.devmask);
     try t.expect(tt.enforces.contains(.@"net.disable"));
     try t.expect(tt.enforces.contains(.@"proc.timeout"));
 
@@ -3108,6 +3181,53 @@ test "compile: #H/bin after /rc/bin in both profiles, and guest_tools = false ma
         for (off.binds) |b| try t.expect(!std.mem.startsWith(u8, b.from, "#H"));
         try t.expect(std.mem.indexOfScalar(u8, off.devmask, 'H') != null);
     }
+}
+
+test "compile: --gpu binds #G on /dev with a caveat, and masks it without it [gpu-device]" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var msg: []const u8 = "";
+    const off = try compile(arena.allocator(), .{ .mounts = &r_mounts, .cwd = "/w", .arch = .arm64 }, .{}, &msg);
+    try t.expect(std.mem.indexOfScalar(u8, off.devmask, 'G') != null);
+    for (off.binds) |b| try t.expect(!std.mem.eql(u8, b.from, "#G"));
+    try t.expect(off.gpu == null);
+
+    const on = try compile(arena.allocator(), .{ .mounts = &r_mounts, .cwd = "/w", .arch = .arm64, .gpu = .{ .memory = 64 << 20 } }, .{}, &msg);
+    try t.expect(std.mem.indexOfScalar(u8, on.devmask, 'G') == null);
+    const bound = for (on.binds) |b| {
+        if (std.mem.eql(u8, b.from, "#G") and std.mem.eql(u8, b.to, "/dev") and b.flag == .after) break true;
+    } else false;
+    try t.expect(bound);
+    const caveat = for (on.caveats) |cv| {
+        if (std.mem.indexOf(u8, cv, "GPU driver") != null) break true;
+    } else false;
+    try t.expect(caveat);
+    var out: std.Io.Writer.Allocating = .init(arena.allocator());
+    try on.print(&out.writer);
+    try t.expect(std.mem.indexOf(u8, out.written(), "gpu:      high-performance adapter=generic memory=64M\n") != null);
+}
+
+test "plan: gpu lines parse, print, and narrow only to less [gpu-device]" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var perr: PlanError = .{};
+    const s = try parsePlan(a, "gpu low-power adapter=full memory=256m\n", &perr);
+    try t.expectEqual(Gpu{ .low_power = true, .adapter_full = true, .memory = 256 << 20 }, s.gpu.?);
+    try t.expect(std.mem.indexOf(u8, try s.text(a), "gpu low-power adapter=full memory=256M\n") != null);
+    try t.expectError(error.Syntax, parsePlan(a, "gpu adapter=some\n", &perr));
+    try t.expectError(error.Syntax, parsePlan(a, "gpu memory=0\n", &perr));
+
+    var why: []const u8 = "";
+    const base = try parsePlan(a, "gpu memory=256m\n", &perr);
+    // Without a gpu line, the narrowing keeps the plan's.
+    try t.expectEqual(base.gpu, (try narrow(a, base, .{}, &why)).gpu);
+    // Less memory, and the plan's memory when none is given.
+    try t.expectEqual(@as(?u64, 64 << 20), (try narrow(a, base, .{ .gpu = .{ .memory = 64 << 20 } }, &why)).gpu.?.memory);
+    try t.expectEqual(@as(?u64, 256 << 20), (try narrow(a, base, .{ .gpu = .{} }, &why)).gpu.?.memory);
+    try t.expectError(error.Widens, narrow(a, base, .{ .gpu = .{ .memory = 1 << 30 } }, &why));
+    try t.expectError(error.Widens, narrow(a, base, .{ .gpu = .{ .adapter_full = true } }, &why));
+    try t.expectError(error.Widens, narrow(a, .{}, .{ .gpu = .{} }, &why));
 }
 
 test "compile: --gfx binds #i, #m and #b after the console, and masks them without it" {

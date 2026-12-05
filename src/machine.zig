@@ -45,6 +45,9 @@ const gfx = @import("gfx.zig");
 const hostpty = @import("hostpty.zig");
 const handles = @import("host/host.zig");
 const child = @import("child.zig");
+const build_options = @import("build_options");
+// src/kern/dev/gpu.zig
+extern fn h9_gpu_init(low_power: c_int, err: [*]u8, nerr: usize) c_int;
 
 pub const Status = union(enum) {
     /// The `exits` string; empty means success.
@@ -288,6 +291,11 @@ pub const Machine = struct {
         /// process can have it at a time; closing the window is a hangup.
         /// On macOS the program must run `h9.gfx.main` on its main thread.
         gfx: ?Gfx = null,
+        /// The host's GPU, as WebGPU over Dawn Wire (design/gpu-device.md):
+        /// `#G` on /dev, masked without it. Init fails with GpuNotBuilt
+        /// when h9 has no GPU backend, and GpuUnavailable when the backend
+        /// can't start.
+        gpu: ?Gpu = null,
         /// Listeners that serve the machine's namespace over 9P while a run
         /// is in progress, each connection served by the kernel's 9P server
         /// (design/epoch-0/serve.md, design/epoch-0/kernel-serve.md). With an empty `argv`, `run` only serves,
@@ -350,6 +358,7 @@ pub const Machine = struct {
                     .scale = if (g.screen == .headless or g.scale == 1) null else g.scale,
                     .size = if (g.size) |sz| .{ sz.dx, sz.dy } else null,
                 } else null,
+                .gpu = o.gpu,
                 .serve = listen,
                 .serve_root = if (std.mem.eql(u8, o.serve_root, "/")) null else o.serve_root,
                 .serve_origins = o.serve_origins,
@@ -405,6 +414,7 @@ pub const Machine = struct {
                 .scale = g.scale orelse 1,
                 .size = if (g.size) |sz| .{ .dx = sz[0], .dy = sz[1] } else null,
             } else null;
+            r.gpu = s.gpu;
             const listen = try arena.alloc(Listen, s.serve.len);
             for (s.serve, listen) |a, *out| out.* = Listen.parse(a) catch {
                 why.* = try std.fmt.allocPrint(arena, "plan: serve {s}: not an address h9 can listen on", .{a});
@@ -431,6 +441,7 @@ pub const Machine = struct {
     pub const Pty = hostpty.Pty;
 
     pub const Gfx = gfx.Options;
+    pub const Gpu = policy.Gpu;
 
     /// Host events an embedder delivers to a running machine, from any
     /// thread, including a signal handler's watcher (SPEC.md, "Signals
@@ -483,7 +494,7 @@ pub const Machine = struct {
         }
     };
 
-    pub const InitError = engine.CreateError || gfx.Error || error{ PolicyConflict, BadPlan };
+    pub const InitError = engine.CreateError || gfx.Error || error{ PolicyConflict, BadPlan, GpuNotBuilt, GpuUnavailable };
 
     /// Host streams behind the guest's console: reads from `in` (none means
     /// EOF), writes to fd 1 go to `out` and to fd 2 to `err`. They're the
@@ -788,6 +799,7 @@ pub const Machine = struct {
                 in.gfx.?.headless = .{ .dx = sz.dx, .dy = sz.dy };
             }
         }
+        in.gpu = opts.gpu;
         if (opts.root_index != null) {
             var any = false;
             for (opts.mounts) |mt| if (mt.kind == .url or mt.kind == .fd) if (mt.stack()) |st| if (st[0] == .root) {
@@ -911,6 +923,9 @@ pub const Machine = struct {
                 return error.PolicyConflict;
             },
         };
+        // The GPU device's backend starts now, so --gpu fails before the
+        // guest runs (design/gpu-device.md).
+        if (plan.gpu) |g| try gpuInit(g, conflict);
         var o = opts;
         // The host's handles read the plan through a pointer, so they get
         // a copy of it in the arena, which stays put when the Machine is
@@ -951,6 +966,23 @@ pub const Machine = struct {
         const backend = try gpa.create(Backend);
         backend.* = .{ .gpa = gpa, .engine = eng };
         return .{ .gpa = gpa, .io = io, .opts = o, .arch = arch, .engine = eng.withQuota(quota), .backend = backend, .quota = quota, .plan = pl, .host = hst_at.*, .owns_dirs = owns_dirs, .arena = arena, .gfx_claim = claim, .plan_run = plan_run };
+    }
+
+    /// Whether this h9 has a GPU backend (-Dgpu, design/gpu-device.md).
+    pub const gpu_built = !std.mem.eql(u8, build_options.gpu, "none");
+
+    /// Starts the GPU device's backend for a machine with `g`: GpuNotBuilt
+    /// without one, or GpuUnavailable with the backend's reason in
+    /// `conflict`.
+    fn gpuInit(g: Gpu, conflict: ?*[]const u8) InitError!void {
+        if (!gpu_built or web.enabled) return error.GpuNotBuilt;
+        const S = struct {
+            var why: [128]u8 = @splat(0);
+        };
+        if (h9_gpu_init(@intFromBool(g.low_power), &S.why, S.why.len) != 0) {
+            if (conflict) |c| c.* = std.mem.sliceTo(&S.why, 0);
+            return error.GpuUnavailable;
+        }
     }
 
     /// Entropy from the machine's host (design/host-handles.md), for

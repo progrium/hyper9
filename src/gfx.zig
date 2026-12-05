@@ -381,6 +381,31 @@ pub const present = struct {
         return p.h9_present_seq();
     }
 
+    const Rectangle = extern struct { min: [2]c_int, max: [2]c_int };
+    const sc = struct {
+        extern fn h9_present_claim(o: *anyopaque, resized: *const fn (*anyopaque, c_int, c_int, c_int) callconv(.c) void, err: [*]u8, nerr: c_int) c_int;
+        extern fn h9_present_release(o: *anyopaque) void;
+        extern fn h9_present_frame(o: *anyopaque, bgra: [*]const u8, w: c_int, h: c_int, stride: c_long, rects: ?[*]const Rectangle, nrects: c_int) void;
+    };
+
+    /// Scanout's claim (design/gpu-screen.md), as #G makes it: `resized`
+    /// is called with the screen's size and scale, before this returns
+    /// and on each resize. Fails with the reason in `err`.
+    pub fn claim(who: *anyopaque, resized: *const fn (*anyopaque, c_int, c_int, c_int) callconv(.c) void, err: []u8) ![]const u8 {
+        if (sc.h9_present_claim(who, resized, err.ptr, @intCast(err.len)) == 0) return "";
+        return std.mem.sliceTo(err, 0);
+    }
+
+    pub fn release(who: *anyopaque) void {
+        sc.h9_present_release(who);
+    }
+
+    /// A claim's frame on the headless screen: w by h BGRA pixels, all of
+    /// it damaged.
+    pub fn frame(who: *anyopaque, bgra: []const u8, w: u32, h: u32) void {
+        sc.h9_present_frame(who, bgra.ptr, @intCast(w), @intCast(h), @intCast(w * 4), null, 0);
+    }
+
     /// On the reference device, the bytes uploaded into the screen
     /// texture so far, which damage keeps to the rows that changed.
     pub fn refUploaded() u64 {
