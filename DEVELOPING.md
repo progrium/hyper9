@@ -320,7 +320,7 @@ buffers), `uniforms` (16 uniform buffers in one stage, more than
 WebGPU allows), `provoking` (flat shading with each provoking vertex
 mode and topology, triangle fans included, written as a PPM to compare
 with lavapipe's), and `xfb` (transform feedback captures across
-topologies, resumed from counter buffers, and overflowing, printed to
+topologies, resumed from counter buffers, and overflowing, with stream queries, printed to
 compare with lavapipe's). Build their shaders with `glslangValidator -V`.
 `H9VK_DEBUG=1` prints each shader's WGSL.
 `src/gpu/vulkan/test/deqp-subset.py` runs the driver's dEQP-VK subset from

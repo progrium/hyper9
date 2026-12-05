@@ -9,6 +9,8 @@
 
 #include "h9_private.h"
 
+#include "util/u_dynarray.h"
+
 #define H9_XFB_BUFFERS 4
 
 struct h9_xfb_state {
@@ -16,6 +18,13 @@ struct h9_xfb_state {
    struct h9_buffer *buf[H9_XFB_BUFFERS];
    uint64_t offset[H9_XFB_BUFFERS], size[H9_XFB_BUFFERS];
    WGPUBuffer counts;  /* the running byte counts, one u32 a buffer */
+
+   /* Transform feedback stream queries: each begun one takes a slot of
+    * two u32 in queries (primitives written and needed) that the
+    * advance pass adds to; slot 0 takes captures outside any query. */
+   WGPUBuffer queries;
+   uint32_t query_slot, query_slots_used;
+   struct util_dynarray ended;  /* struct h9_xfb_query */
 };
 
 /* One draw, as h9_cmd.c's state has it. */
@@ -45,6 +54,10 @@ void h9_xfb_end(struct h9_device *dev, struct h9_xfb_state *s, WGPUCommandEncode
  * buffers it wrote (to read back to host memory), or 0. */
 uint32_t h9_xfb_capture(struct h9_device *dev, struct h9_xfb_state *s, WGPUCommandEncoder enc,
                         const struct h9_xfb_draw *d);
+void h9_xfb_query_begin(struct h9_device *dev, struct h9_xfb_state *s);
+void h9_xfb_query_end(struct h9_xfb_state *s, struct h9_query_pool *pool, uint32_t q);
+/* After the submit: the queries ended in it, read into their pools. */
+void h9_xfb_readback_queries(struct h9_device *dev, struct h9_xfb_state *s);
 void h9_xfb_state_finish(struct h9_xfb_state *s);
 void h9_xfb_pipeline_free(struct h9_pipeline *p);
 

@@ -1,6 +1,7 @@
 /* VK_EXT_transform_feedback: captures across topologies, indexed and
  * instanced draws, a capture resumed from counter buffers, rasterizer
- * discard, and a buffer that overflows, printed as text to compare
+ * discard, a buffer that overflows, and stream queries counting the
+ * primitives written and needed, printed as text to compare
  * across drivers (design/vulkan-driver.md).
  * Usage: xfb <device-name-prefix> [xfb.vert.spv xfb.frag.spv] */
 #include <stdio.h>
@@ -167,20 +168,29 @@ int main(int argc, char **argv) {
          .layout = pl, .renderPass = rp }, NULL, &pipes[i]));
    }
 
+   VkQueryPool qp;
+   CHECK(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT, .queryCount = 2 }, NULL, &qp));
+
    VkCommandPool cp;
    CHECK(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO }, NULL, &cp));
    VkCommandBuffer cb;
    CHECK(vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp, .commandBufferCount = 1 }, &cb));
    CHECK(vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }));
+   vkCmdResetQueryPool(cb, qp, 0, 2);
    VkClearValue clear = { .color = { { 0, 0, 0, 1 } } };
    vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){ .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
       .renderArea = { { 0, 0 }, { W, H } }, .clearValueCount = 1, .pClearValues = &clear }, VK_SUBPASS_CONTENTS_INLINE);
    vkCmdBindVertexBuffers(cb, 0, 2, (VkBuffer[]){ vb, instb }, (VkDeviceSize[]){ 0, 0 });
    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, NULL);
-   float bias = 0.125f;
-   vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &bias);
    /* Buffer 1 starts 16 bytes in. */
    bind_xfb(cb, 0, 2, (VkBuffer[]){ x0, x1 }, (VkDeviceSize[]){ 0, 16 }, (VkDeviceSize[]){ VK_WHOLE_SIZE, VK_WHOLE_SIZE });
+
+   /* Query 0 counts cases 1 to 3, and query 1 case 4. */
+   vkCmdBeginQuery(cb, qp, 0, 0);
+   /* Pushed after the query begins: lavapipe forgets earlier ones. */
+   float bias = 0.125f;
+   vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &bias);
 
    /* 1: two triangles, two instances from the second. */
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TRIS]);
@@ -205,6 +215,7 @@ int main(int argc, char **argv) {
    begin_xfb(cb, 0, 2, (VkBuffer[]){ cnt, cnt }, (VkDeviceSize[]){ 8, 12 });
    vkCmdDraw(cb, 3, 1, 4, 3);
    end_xfb(cb, 0, 2, (VkBuffer[]){ cnt, cnt }, (VkDeviceSize[]){ 16, 20 });
+   vkCmdEndQuery(cb, qp, 0);
 
    /* 4: in a render pass of its own, buffer 0 with room for four
     * vertices: one triangle fits, and the second is written to neither
@@ -215,9 +226,11 @@ int main(int argc, char **argv) {
       .renderArea = { { 0, 0 }, { W, H } }, .clearValueCount = 1, .pClearValues = &clear }, VK_SUBPASS_CONTENTS_INLINE);
    bind_xfb(cb, 0, 2, (VkBuffer[]){ x2, x1 }, (VkDeviceSize[]){ 0, 16 }, (VkDeviceSize[]){ VK_WHOLE_SIZE, VK_WHOLE_SIZE });
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TRIS]);
+   vkCmdBeginQuery(cb, qp, 1, 0);
    begin_xfb(cb, 0, 2, (VkBuffer[]){ VK_NULL_HANDLE, cnt }, (VkDeviceSize[]){ 0, 20 });
    vkCmdDraw(cb, 6, 1, 0, 0);
    end_xfb(cb, 0, 2, (VkBuffer[]){ cnt, cnt }, (VkDeviceSize[]){ 24, 28 });
+   vkCmdEndQuery(cb, qp, 1);
    vkCmdEndRenderPass(cb);
    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
       &(VkMemoryBarrier){ .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
@@ -228,6 +241,12 @@ int main(int argc, char **argv) {
    CHECK(vkQueueSubmit(q, 1, &(VkSubmitInfo){ .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb }, fence));
    CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
 
+   uint64_t qr[2][3];
+   VkResult qres = vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(qr), qr, sizeof(qr[0]),
+                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   for (int i = 0; i < 2; i++)
+      printf("query %d: %d written %llu needed %llu available %llu\n", i, qres, (unsigned long long)qr[i][0],
+             (unsigned long long)qr[i][1], (unsigned long long)qr[i][2]);
    dump("counters", cmap, 32);
    dump("buffer 0", x0map, x0size);
    dump("buffer 1", x1map, x1size);

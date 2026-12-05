@@ -372,7 +372,7 @@ h9_get_properties(const struct h9_physical_device *pdev, struct vk_properties *p
       .maxTransformFeedbackStreamDataSize = 512,
       .maxTransformFeedbackBufferDataSize = 512,
       .maxTransformFeedbackBufferDataStride = 512,
-      .transformFeedbackQueries = false,
+      .transformFeedbackQueries = true,
       .transformFeedbackStreamsLinesTriangles = false,
       .transformFeedbackRasterizationStreamSelect = false,
       .transformFeedbackDraw = false,
@@ -399,7 +399,9 @@ h9_get_properties(const struct h9_physical_device *pdev, struct vk_properties *p
       .maxDescriptorSetSampledImages = l->maxSampledTexturesPerShaderStage * 2,
       .maxDescriptorSetStorageImages = l->maxStorageTexturesPerShaderStage * 2,
       .maxDescriptorSetInputAttachments = 4,
-      .maxVertexInputAttributes = l->maxVertexAttributes,
+      /* No more attributes than bindings: ANGLE gives each attribute a
+       * binding of its own, and asserts it can. */
+      .maxVertexInputAttributes = MIN2(l->maxVertexAttributes, MIN2(l->maxVertexBuffers, H9_MAX_VBUFS)),
       .maxVertexInputBindings = MIN2(l->maxVertexBuffers, H9_MAX_VBUFS),
       .maxVertexInputAttributeOffset = 2047,
       .maxVertexInputBindingStride = l->maxVertexBufferArrayStride,

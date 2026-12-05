@@ -86,6 +86,7 @@ h9_add_enqueue_cmd_entrypoints(struct vk_device_dispatch_table *disp)
    E(CmdExecuteCommands) E(CmdSetEvent) E(CmdResetEvent) E(CmdWaitEvents) E(CmdSetEvent2)
    E(CmdResetEvent2) E(CmdWaitEvents2)
    E(CmdBindTransformFeedbackBuffersEXT) E(CmdBeginTransformFeedbackEXT) E(CmdEndTransformFeedbackEXT)
+   E(CmdBeginQueryIndexedEXT) E(CmdEndQueryIndexedEXT)
 #undef E
 }
 
@@ -94,19 +95,27 @@ h9_add_enqueue_cmd_entrypoints(struct vk_device_dispatch_table *disp)
  * Occlusion queries are WebGPU occlusion query sets, begun and ended in
  * the render pass (restarted with the pool's set when it has another),
  * resolved after each submit and read back into the pool's results.
+ * Transform feedback stream queries are h9_xfb.c's, two values each.
  * Timestamp queries are accepted and read zero. */
+
+static uint32_t
+h9_query_values(const struct h9_query_pool *pool)
+{
+   return pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 2 : 1;
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL
 h9_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *ci,
                    const VkAllocationCallbacks *pAllocator, VkQueryPool *pPool)
 {
    VK_FROM_HANDLE(h9_device, dev, _device);
-   if (ci->queryType != VK_QUERY_TYPE_OCCLUSION && ci->queryType != VK_QUERY_TYPE_TIMESTAMP)
+   if (ci->queryType != VK_QUERY_TYPE_OCCLUSION && ci->queryType != VK_QUERY_TYPE_TIMESTAMP &&
+       ci->queryType != VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)
       return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
    struct h9_query_pool *pool = vk_query_pool_create(&dev->vk, ci, pAllocator, sizeof(*pool));
    if (!pool)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-   pool->results = calloc(ci->queryCount, sizeof(uint64_t));
+   pool->results = calloc(ci->queryCount * h9_query_values(pool), sizeof(uint64_t));
    pool->avail = calloc(ci->queryCount, sizeof(bool));
    if (ci->queryType == VK_QUERY_TYPE_OCCLUSION) {
       WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
@@ -154,17 +163,21 @@ h9_GetQueryPoolResults(VkDevice device, VkQueryPool _pool, uint32_t first, uint3
       bool write = avail || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
       if (!avail)
          result = VK_NOT_READY;
-      uint64_t v = pool->results[q];
-      if (flags & VK_QUERY_RESULT_64_BIT) {
-         if (write)
-            ((uint64_t *)dst)[0] = v;
-         if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-            ((uint64_t *)dst)[1] = avail;
-      } else {
-         if (write)
-            ((uint32_t *)dst)[0] = (uint32_t)v;
-         if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-            ((uint32_t *)dst)[1] = avail;
+      uint32_t nv = h9_query_values(pool);
+      for (uint32_t k = 0; k < nv; k++) {
+         uint64_t v = pool->results[q * nv + k];
+         if (!write)
+            continue;
+         if (flags & VK_QUERY_RESULT_64_BIT)
+            ((uint64_t *)dst)[k] = v;
+         else
+            ((uint32_t *)dst)[k] = (uint32_t)v;
+      }
+      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+         if (flags & VK_QUERY_RESULT_64_BIT)
+            ((uint64_t *)dst)[nv] = avail;
+         else
+            ((uint32_t *)dst)[nv] = avail;
       }
    }
    return result;
@@ -174,8 +187,10 @@ VKAPI_ATTR void VKAPI_CALL
 h9_ResetQueryPool(VkDevice device, VkQueryPool _pool, uint32_t first, uint32_t count)
 {
    VK_FROM_HANDLE(h9_query_pool, pool, _pool);
+   uint32_t nv = h9_query_values(pool);
    for (uint32_t i = 0; i < count; i++) {
-      pool->results[first + i] = 0;
+      for (uint32_t k = 0; k < nv; k++)
+         pool->results[(first + i) * nv + k] = 0;
       pool->avail[first + i] = false;
    }
 }
@@ -1316,6 +1331,8 @@ h9_copy_query_results(struct h9_exec *x, const struct vk_cmd_copy_query_pool_res
    VK_FROM_HANDLE(h9_query_pool, pool, c->query_pool);
    VK_FROM_HANDLE(h9_buffer, buf, c->dst_buffer);
    struct h9_device *dev = x->dev;
+   if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)
+      fprintf(stderr, "h9vk: vkCmdCopyQueryPoolResults of transform feedback queries isn't supported\n");
    if (!pool->set || !c->query_count)
       return;
    uint32_t n = c->query_count;
@@ -1665,8 +1682,27 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
       h9_ResetQueryPool(NULL, r->query_pool, r->first_query, r->query_count);
       break;
    }
+   case VK_CMD_BEGIN_QUERY_INDEXED_EXT:
+   case VK_CMD_END_QUERY_INDEXED_EXT: {
+      /* Only stream 0. */
+      bool begin = c->type == VK_CMD_BEGIN_QUERY_INDEXED_EXT;
+      VK_FROM_HANDLE(h9_query_pool, pool, begin ? c->u.begin_query_indexed_ext.query_pool
+                                                : c->u.end_query_indexed_ext.query_pool);
+      uint32_t q = begin ? c->u.begin_query_indexed_ext.query : c->u.end_query_indexed_ext.query;
+      if (pool->vk.query_type != VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)
+         fprintf(stderr, "h9vk: indexed queries only count transform feedback\n");
+      else if (begin)
+         h9_xfb_query_begin(x->dev, &x->xfb);
+      else
+         h9_xfb_query_end(&x->xfb, pool, q);
+      break;
+   }
    case VK_CMD_BEGIN_QUERY: {
       VK_FROM_HANDLE(h9_query_pool, pool, c->u.begin_query.query_pool);
+      if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+         h9_xfb_query_begin(x->dev, &x->xfb);
+         break;
+      }
       if (!pool->set || !x->rp || x->active_pool)
          break;
       if (x->occ_set != pool->set) {
@@ -1681,6 +1717,10 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
    }
    case VK_CMD_END_QUERY: {
       VK_FROM_HANDLE(h9_query_pool, pool, c->u.end_query.query_pool);
+      if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+         h9_xfb_query_end(&x->xfb, pool, c->u.end_query.query);
+         break;
+      }
       if (!x->active_pool || x->active_pool != pool)
          break;
       if (x->rp)
@@ -2152,6 +2192,7 @@ h9_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
       h9_readback(dev, &x.written);
       util_dynarray_fini(&x.written);
+      h9_xfb_readback_queries(dev, &x.xfb);
       h9_xfb_state_finish(&x.xfb);
       h9_readback_images(dev);
       h9_readback_queries(&x);

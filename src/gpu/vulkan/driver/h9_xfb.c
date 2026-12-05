@@ -14,6 +14,10 @@
  * whose values only the GPU knows, carries on where it stopped. Begin
  * and End copy between it and the counter buffers.
  *
+ * Transform feedback stream queries count in the same pass: each query
+ * takes a slot of a storage buffer that the advance pass adds the draw's
+ * primitives written and needed to, read back after the submit.
+ *
  * Only direct draws capture; indirect draws during a capture draw
  * without capturing.
  */
@@ -220,11 +224,97 @@ h9_xfb_end(struct h9_device *dev, struct h9_xfb_state *s, WGPUCommandEncoder enc
    s->active = false;
 }
 
+#define H9_XFB_QUERY_SLOTS 256
+
+static void
+h9_xfb_queries_buffer(struct h9_device *dev, struct h9_xfb_state *s)
+{
+   if (s->queries)
+      return;
+   WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+   bd.size = H9_XFB_QUERY_SLOTS * 8;
+   bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
+   s->queries = wgpuDeviceCreateBuffer(dev->dev, &bd);  /* zeroed */
+   util_dynarray_init(&s->ended, NULL);
+   s->query_slots_used = 1;
+}
+
+void
+h9_xfb_query_begin(struct h9_device *dev, struct h9_xfb_state *s)
+{
+   h9_xfb_queries_buffer(dev, s);
+   if (s->query_slots_used < H9_XFB_QUERY_SLOTS) {
+      s->query_slot = s->query_slots_used++;
+   } else {
+      fprintf(stderr, "h9vk: more than %d transform feedback queries in a submit\n", H9_XFB_QUERY_SLOTS - 1);
+      s->query_slot = 0;
+   }
+}
+
+struct h9_xfb_query {
+   struct h9_query_pool *pool;
+   uint32_t q, slot;
+};
+
+void
+h9_xfb_query_end(struct h9_xfb_state *s, struct h9_query_pool *pool, uint32_t q)
+{
+   if (!s->queries)
+      return;
+   struct h9_xfb_query e = { pool, q, s->query_slot };
+   util_dynarray_append(&s->ended, e);
+   s->query_slot = 0;
+}
+
+static void
+h9_xfb_map_cb(WGPUMapAsyncStatus status, WGPUStringView msg, void *u1, void *u2)
+{
+   if (status != WGPUMapAsyncStatus_Success)
+      fprintf(stderr, "h9vk: transform feedback query readback failed: %.*s\n", (int)msg.length, msg.data);
+   *(bool *)u1 = true;
+}
+
+void
+h9_xfb_readback_queries(struct h9_device *dev, struct h9_xfb_state *s)
+{
+   if (!s->queries || !util_dynarray_num_elements(&s->ended, struct h9_xfb_query))
+      return;
+   WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+   bd.size = H9_XFB_QUERY_SLOTS * 8;
+   bd.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+   WGPUBuffer staging = wgpuDeviceCreateBuffer(dev->dev, &bd);
+   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev->dev, NULL);
+   wgpuCommandEncoderCopyBufferToBuffer(enc, s->queries, 0, staging, 0, bd.size);
+   WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+   wgpuQueueSubmit(dev->q, 1, &cb);
+   wgpuCommandBufferRelease(cb);
+   wgpuCommandEncoderRelease(enc);
+   bool done = false;
+   wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0, WGPU_WHOLE_MAP_SIZE,
+      (WGPUBufferMapCallbackInfo){ .mode = WGPUCallbackMode_AllowProcessEvents,
+                                   .callback = h9_xfb_map_cb, .userdata1 = &done });
+   h9_wait(dev->instance, &done);
+   const uint32_t *v = wgpuBufferGetConstMappedRange(staging, 0, bd.size);
+   util_dynarray_foreach(&s->ended, struct h9_xfb_query, e) {
+      if (e->q >= e->pool->vk.query_count)
+         continue;
+      e->pool->results[2 * e->q] = v && e->slot ? v[2 * e->slot] : 0;
+      e->pool->results[2 * e->q + 1] = v && e->slot ? v[2 * e->slot + 1] : 0;
+      e->pool->avail[e->q] = true;
+   }
+   wgpuBufferUnmap(staging);
+   wgpuBufferRelease(staging);
+}
+
 void
 h9_xfb_state_finish(struct h9_xfb_state *s)
 {
    if (s->counts)
       wgpuBufferRelease(s->counts);
+   if (s->queries) {
+      wgpuBufferRelease(s->queries);
+      util_dynarray_fini(&s->ended);
+   }
    memset(s, 0, sizeof(*s));
 }
 
@@ -305,6 +395,7 @@ h9_xfb_capture(struct h9_device *dev, struct h9_xfb_state *s, WGPUCommandEncoder
    if (!prm.prims)
       return 0;
    prm.count = d->count;
+   prm.query = s->query_slot;
    prm.instances = d->instances;
    prm.first_instance = d->first_instance;
    prm.first = d->first;
@@ -392,16 +483,20 @@ h9_xfb_capture(struct h9_device *dev, struct h9_xfb_state *s, WGPUCommandEncoder
    }
 
    WGPUComputePipeline adv = h9_xfb_advance_pipeline(dev);
-   WGPUBindGroupEntry ae[2] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
+   h9_xfb_queries_buffer(dev, s);
+   WGPUBindGroupEntry ae[3] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
    ae[0].binding = H9_XFB_BINDING_PARAMS;
    ae[0].buffer = params;
    ae[0].size = sizeof(prm);
    ae[1].binding = H9_XFB_BINDING_STATE;
    ae[1].buffer = s->counts;
    ae[1].size = 16;
+   ae[2].binding = H9_XFB_BINDING_QUERY;
+   ae[2].buffer = s->queries;
+   ae[2].size = H9_XFB_QUERY_SLOTS * 8;
    WGPUBindGroupDescriptor abd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
    abd.layout = wgpuComputePipelineGetBindGroupLayout(adv, 0);
-   abd.entryCount = 2;
+   abd.entryCount = 3;
    abd.entries = ae;
    WGPUBindGroup adv_bg = wgpuDeviceCreateBindGroup(dev->dev, &abd);
    wgpuBindGroupLayoutRelease(abd.layout);

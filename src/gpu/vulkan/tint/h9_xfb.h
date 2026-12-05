@@ -28,6 +28,8 @@ extern "C" {
 #define H9_XFB_BINDING_PARAMS 960u  /* uniform struct h9_xfb_params */
 #define H9_XFB_BINDING_STATE 961u   /* storage: u32 bytes written, per buffer */
 #define H9_XFB_BINDING_INDEX 962u   /* read-only storage: the index buffer */
+#define H9_XFB_BINDING_QUERY 963u   /* storage, the advance pass's: u32 primitives
+                                     * written and needed, per query slot */
 #define H9_XFB_BINDING_OUT 964u     /* + b: storage, transform feedback buffer b */
 #define H9_XFB_BINDING_VERTEX 968u  /* + n: read-only storage, vertex binding n */
 #define H9_XFB_MAX_BUFFERS 4u
@@ -72,7 +74,8 @@ struct h9_xfb_params {
    uint32_t prims;           /* primitives per instance */
    uint32_t vpp;             /* vertices per primitive */
    uint32_t row;             /* invocations in one row of the dispatch */
-   uint32_t pad[2];
+   uint32_t query;           /* the advance pass's query slot (0: none) */
+   uint32_t pad;
    uint32_t vb_offset[H9_XFB_MAX_VBUFS];  /* bytes, per vertex binding */
    uint32_t xfb_offset[H9_XFB_MAX_BUFFERS];  /* the binding's offset in its buffer, bytes */
    uint32_t xfb_size[H9_XFB_MAX_BUFFERS];    /* bytes from there */

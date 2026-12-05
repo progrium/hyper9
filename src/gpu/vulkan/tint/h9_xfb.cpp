@@ -228,7 +228,7 @@ const char kParamsWgsl[] = R"(
 struct H9XfbParams {
   first : u32, count : u32, instances : u32, first_instance : u32,
   base_vertex : i32, index_mode : u32, topology : u32, prims : u32,
-  vpp : u32, row : u32, pad0 : u32, pad1 : u32,
+  vpp : u32, row : u32, query : u32, pad1 : u32,
   vb : array<vec4u, 4>,
   xfb_offset : vec4u, xfb_size : vec4u, xfb_stride : vec4u,
 }
@@ -324,11 +324,14 @@ void ReplaceAll(std::string& s, const std::string& from, const std::string& to) 
 static const char kAdvanceWgsl[] = R"(
 @group(0) @binding(960) var<uniform> h9p : H9XfbParams;
 @group(0) @binding(961) var<storage, read_write> h9s : array<u32>;
+@group(0) @binding(963) var<storage, read_write> h9q : array<u32>;
 @compute @workgroup_size(1) fn main() {
   let n = min(h9p.prims * h9p.instances, h9_xfb_fit());
   for (var b = 0u; b < 4u; b++) {
     if (h9p.xfb_stride[b] != 0u) { h9s[b] = min(h9s[b], h9p.xfb_size[b]) + n * h9p.vpp * h9p.xfb_stride[b]; }
   }
+  h9q[2u * h9p.query] += n;
+  h9q[2u * h9p.query + 1u] += h9p.prims * h9p.instances;
 }
 )";
 
