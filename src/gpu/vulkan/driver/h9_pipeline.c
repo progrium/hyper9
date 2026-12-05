@@ -106,6 +106,8 @@ h9_set_free(struct h9_device *dev, struct h9_descriptor_set *set)
    for (unsigned i = 0; i < H9_BG_CACHE; i++)
       if (set->cache[i].group)
          wgpuBindGroupRelease(set->cache[i].group);
+   if (set->wraps)
+      wgpuBufferRelease(set->wraps);
    list_del(&set->pool_link);
    vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
    vk_object_free(&dev->vk, NULL, set);
@@ -281,6 +283,34 @@ h9_UpdateDescriptorSetWithTemplate(VkDevice _device, VkDescriptorSet descriptorS
 
 /* ---- bind groups ---- */
 
+/* The set's samplers' wrap words (H9_TINT_WRAP_BINDING), written as the bind
+ * group is made, which is after the set's last update. */
+WGPUBuffer
+h9_set_wraps(struct h9_device *dev, struct h9_descriptor_set *set)
+{
+   if (!set->wraps) {
+      WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+      bd.size = H9_TINT_WRAP_SIZE;
+      bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+      set->wraps = wgpuDeviceCreateBuffer(dev->dev, &bd);
+   }
+   uint32_t words[H9_TINT_WRAP_SIZE / 4] = { 0 };
+   const struct h9_descriptor_set_layout *l = set->layout;
+   for (uint32_t b = 0; b < l->binding_count; b++) {
+      if (!l->bindings[b].count)
+         continue;
+      const struct h9_descriptor *d = &set->descriptors[l->bindings[b].first];
+      uint32_t slot = l->bindings[b].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ?
+                      b + H9_TINT_SAMPLER_OFFSET : b;
+      if ((l->bindings[b].type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+           l->bindings[b].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
+          d->sampler && slot < ARRAY_SIZE(words))
+         words[slot] = d->sampler->wrap;
+   }
+   wgpuQueueWriteBuffer(dev->q, set->wraps, 0, words, sizeof(words));
+   return set->wraps;
+}
+
 WGPUBindGroup
 h9_descriptor_set_bind_group(struct h9_device *dev, struct h9_descriptor_set *set,
                              struct h9_group *group, uint32_t push_size, WGPUBuffer push_buf)
@@ -298,10 +328,16 @@ h9_descriptor_set_bind_group(struct h9_device *dev, struct h9_descriptor_set *se
       WGPUBindGroupEntry *e = &entries[n++];
       *e = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
       e->binding = ge->binding;
+      if (ge->wraps) {
+         e->buffer = set ? h9_set_wraps(dev, set) : dev->dummy_buffer;
+         e->size = H9_TINT_WRAP_SIZE;
+         continue;
+      }
       struct h9_descriptor *d = set ? h9_set_descriptor(set, ge->vk_binding, ge->vk_element) : NULL;
       if (ge->sampler_half || (d && d->type == VK_DESCRIPTOR_TYPE_SAMPLER)) {
          if (d && d->sampler)
-            e->sampler = d->sampler->sampler;
+            e->sampler = ge->plain_sampler && d->sampler->plain ? d->sampler->plain
+                                                                : d->sampler->sampler;
       } else if (d && d->buffer) {
          e->buffer = d->buffer->buf;
          e->offset = d->offset;
@@ -579,13 +615,18 @@ h9_pipeline_build_layout(struct h9_device *dev, struct h9_pipeline *p,
          const struct h9_tint_resource *r = &merged[j].r;
          if (r->group != g || n >= ARRAY_SIZE(entries))
             continue;
-         bool is_sampler_half = r->binding >= H9_TINT_SAMPLER_OFFSET;
-         if ((pass == 0) == is_sampler_half)
+         bool wraps = r->binding == H9_TINT_WRAP_BINDING;
+         bool is_sampler_half = r->binding >= H9_TINT_SAMPLER_OFFSET && !wraps;
+         if ((pass == 0) == (is_sampler_half || wraps))
             continue;
          struct h9_bgl_entry *ge = &grp->entries[grp->entry_count++];
          ge->binding = r->binding;
          ge->sampler_half = is_sampler_half;
+         ge->wraps = wraps;
+         ge->plain_sampler = r->type == H9_TINT_SAMPLER;
          h9_vk_slot(&p->shader_layout, g, r->binding, &ge->vk_binding, &ge->vk_element);
+         if (wraps)
+            ge->vk_binding = UINT32_MAX;
          ge->dynamic_index = -1;
          ge->min_size = r->type == H9_TINT_UNIFORM_BUFFER ? align64(r->min_size, 16) : r->min_size;
          VkDescriptorType vtype = sl && ge->vk_binding < sl->binding_count ?

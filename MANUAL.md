@@ -3693,8 +3693,7 @@ server works too (chapter 16), and so does a Linux root, such as Alpine's
   [section 8](https://fqa.9front.org/fqa8.html) (using 9front: rc, rio, text
   editors, the internet).
 - [9front man pages](https://man.9front.org/), the same pages as `/sys/man`.
-- [9front source](http://git.9front.org/plan9front/9front/HEAD/info.html),
-  and its [GitHub mirror](https://github.com/9front/9front).
+- [9front source](https://git.9front.org/plan9front/9front/HEAD/info.html).
 
 **Papers.** These are in `/sys/doc` on a 9front system, which h9's root tree
 leaves out; the [9p.io copies](https://9p.io/sys/doc/) are the Bell Labs

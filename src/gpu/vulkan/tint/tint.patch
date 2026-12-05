@@ -81,6 +81,22 @@ index 490cc8af8..67537e792 100644
              } else if (inst->Is<core::ir::Load>()) {
                  // Load instructions are OK.
              } else if (auto* let = inst->As<core::ir::Let>()) {
+diff --git a/src/tint/lang/spirv/reader/lower/texture.cc b/src/tint/lang/spirv/reader/lower/texture.cc
+index 827a6ff33..e6464a00c 100644
+--- a/src/tint/lang/spirv/reader/lower/texture.cc
++++ b/src/tint/lang/spirv/reader/lower/texture.cc
+@@ -679,6 +679,11 @@ struct State {
+             // New coords
+             new_args.Push(swizzle);
+             // Array index
++            if (last->Type()->IsFloatScalar()) {
++                // h9: Vulkan rounds the layer to the nearest, ties to even, as WGSL's round
++                // does; a conversion alone would truncate it.
++                last = b.Call(last->Type(), core::BuiltinFn::kRound, last);
++            }
+             if (!last->Type()->Is<core::type::I32>()) {
+                 last = b.Convert(ty.i32(), last);
+             }
 diff --git a/src/tint/lang/spirv/reader/lower/transpose_row_major.cc b/src/tint/lang/spirv/reader/lower/transpose_row_major.cc
 index cf9536ff5..9490204e1 100644
 --- a/src/tint/lang/spirv/reader/lower/transpose_row_major.cc
@@ -105,7 +121,7 @@ index cf9536ff5..9490204e1 100644
                      new_member->SetMatrixStride(member->MatrixStride());
                  }
 diff --git a/src/tint/lang/spirv/reader/parser/parser.cc b/src/tint/lang/spirv/reader/parser/parser.cc
-index bc9906357..06fd449b2 100644
+index bc9906357..48930e733 100644
 --- a/src/tint/lang/spirv/reader/parser/parser.cc
 +++ b/src/tint/lang/spirv/reader/parser/parser.cc
 @@ -254,6 +254,9 @@ class Parser {
@@ -118,7 +134,7 @@ index bc9906357..06fd449b2 100644
          TINT_CHECK_RESULT(EmitEntryPointAttributes());
  
          RemapSamplers();
-@@ -884,6 +887,13 @@ class Parser {
+@@ -884,6 +887,19 @@ class Parser {
                                                       : type::Multisampled::kSingleSampled;
                      auto sampled = static_cast<type::Sampled>(img->sampled());
                      auto texel_format = ToTexelFormat(img->format()).Get();
@@ -129,10 +145,16 @@ index bc9906357..06fd449b2 100644
 +                        dim = type::Dim::kD2;
 +                        arrayed = type::Arrayed::kArrayed;
 +                    }
++                    // h9: WebGPU's 1D textures have no levels, layers, or depth form, so a 1D
++                    // image is a 2D texture one texel high, and the image instructions take
++                    // its middle row (Widen1D). The driver creates them so.
++                    if (img->dim() == spv::Dim::Dim1D) {
++                        dim = type::Dim::kD2;
++                    }
  
                      // If the access mode is undefined then default to read/write for the image
                      access_mode = access_mode == core::Access::kUndefined ? core::Access::kReadWrite
-@@ -1047,9 +1057,7 @@ class Parser {
+@@ -1047,9 +1063,7 @@ class Parser {
                      if (IsHandleType(arr_ty->element_type())) {
                          return Failure("arrays of handle types are not supported");
                      }
@@ -143,7 +165,64 @@ index bc9906357..06fd449b2 100644
                      const auto& length = arr_ty->length_info();
                      if (length.words.empty() ||
                          length.words[0] != spvtools::opt::analysis::Array::LengthInfo::kConstant) {
-@@ -3642,6 +3650,11 @@ class Parser {
+@@ -2674,6 +2688,9 @@ class Parser {
+                 case spv::Op::OpImageQuerySize:
+                     EmitImageQuery(inst, spirv::BuiltinFn::kImageQuerySize);
+                     break;
++                case spv::Op::OpImageQueryLod:
++                    TINT_CHECK_RESULT(EmitImageQueryLod(inst));
++                    break;
+                 case spv::Op::OpImageQuerySizeLod:
+                     EmitImageQuerySizeLod(inst);
+                     break;
+@@ -3563,6 +3580,11 @@ class Parser {
+ 
+     void EmitImage(const spvtools::opt::Instruction& inst) {
+         auto* si = Value(inst.GetSingleWordInOperand(0));
++        if (si->Type()->Is<type::Image>()) {
++            // h9: a multisampled image's combination (EmitSampledImage).
++            AddValue(inst.result_id(), si);
++            return;
++        }
+         auto* img_type = si->Type()->As<spirv::type::SampledImage>()->Image();
+         // Use `si`'s image type instead of `inst.type_id()`, whose Depth may differ after
+         // `EmitSampledImage` normalizes it to the input image's type.
+@@ -3576,8 +3598,12 @@ class Parser {
+         auto* tex = Value(inst.GetSingleWordInOperand(0));
+         auto* img_type = tex->Type()->As<type::Image>();
+         TINT_ASSERT(img_type);
+-        TINT_ASSERT(img_type->GetMultisampled() != type::Multisampled::kMultisampled)
+-            << "Creating an OpTypeSampledImage from a multisampled image is not supported";
++        // h9: a multisampled image can be combined with a sampler (sampler2DMS), only for
++        // OpImage to take it back out: the combination is the image itself.
++        if (img_type->GetMultisampled() == type::Multisampled::kMultisampled) {
++            AddValue(inst.result_id(), tex);
++            return;
++        }
+         // OpSampledImage allows the result's image type to have a different Depth than `img_type`:
+         // https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpSampledImage
+         Emit(b_.CallExplicit<spirv::ir::BuiltinCall>(
+@@ -3589,13 +3615,16 @@ class Parser {
+     void EmitImageFetchOrRead(const spvtools::opt::Instruction& inst, spirv::BuiltinFn fn) {
+         auto sampled_image = Value(inst.GetSingleWordInOperand(0));
+         auto* coord = Value(inst.GetSingleWordInOperand(1));
++        const bool one_d = Is1D(inst.GetSingleWordInOperand(0));
++        if (one_d) {
++            coord = Widen1DCoord(coord, SpirvImageOf(inst.GetSingleWordInOperand(0))->is_arrayed(),
++                                 false);
++        }
+ 
+         uint32_t literal_mask = inst.NumInOperands() > 2 ? inst.GetSingleWordInOperand(2) : 0u;
+         Vector<core::ir::Value*, 4> args = {sampled_image, coord, Literal(literal_mask)};
+         // The ids after the mask are the operands of each set mask bit, in increasing bit order.
+-        for (uint32_t i = 3; i < inst.NumInOperands(); ++i) {
+-            args.Push(Value(inst.GetSingleWordInOperand(i)));
+-        }
++        PushImageOperands(inst, 3, literal_mask, one_d, args);
+ 
+         Emit(b_.Call<spirv::ir::BuiltinCall>(Type(inst.type_id()), fn, args), inst.result_id());
+     }
+@@ -3642,6 +3671,11 @@ class Parser {
          // textures can only be read with textureLoad or textureGather.
          const core::type::Type* elem = Type(inst.type_id())->DeepestElement();
          if (!elem->Is<core::type::F32>()) {
@@ -155,10 +234,42 @@ index bc9906357..06fd449b2 100644
              return Failure(std::string(spv::OpToString(inst.opcode())) +
                             " on a texture with sampled type " + elem->FriendlyName() +
                             " is not supported");
-@@ -3662,6 +3675,237 @@ class Parser {
+@@ -3649,19 +3683,512 @@ class Parser {
+ 
+         auto sampled_image = Value(inst.GetSingleWordInOperand(0));
+         auto* coord = Value(inst.GetSingleWordInOperand(1));
++        const bool one_d = Is1D(inst.GetSingleWordInOperand(0));
++        if (one_d) {
++            coord = Widen1DCoord(coord, SpirvImageOf(inst.GetSingleWordInOperand(0))->is_arrayed(),
++                                 fn == spirv::BuiltinFn::kImageSampleProjImplicitLod ||
++                                     fn == spirv::BuiltinFn::kImageSampleProjExplicitLod);
++        }
+ 
+         Vector<core::ir::Value*, 4> args = {sampled_image, coord};
+ 
+         uint32_t literal_mask = inst.NumInOperands() > 2 ? inst.GetSingleWordInOperand(2) : 0u;
+         args.Push(Literal(literal_mask));
+-        for (uint32_t i = 3; i < inst.NumInOperands(); ++i) {
+-            args.Push(Value(inst.GetSingleWordInOperand(i)));
+-        }
++        PushImageOperands(inst, 3, literal_mask, one_d, args);
+ 
+         Emit(b_.Call<spirv::ir::BuiltinCall>(Type(inst.type_id()), fn, args), inst.result_id());
          return Success;
      }
  
++    /// h9: whether every entry point is a fragment shader, so derivatives can be taken.
++    bool OnlyFragmentEntryPoints() {
++        bool any = false;
++        for (auto& ep : spirv_context_->module()->entry_points()) {
++            if (spv::ExecutionModel(ep.GetSingleWordInOperand(0)) != spv::ExecutionModel::Fragment) {
++                return false;
++            }
++            any = true;
++        }
++        return any;
++    }
++
 +    /// h9: whether `img` is an integer cube texture, read as a 2D array.
 +    static bool IsIntegerCube(const spvtools::opt::analysis::Image* img) {
 +        return img && img->dim() == spv::Dim::Cube && img->sampled() == 1 &&
@@ -177,6 +288,102 @@ index bc9906357..06fd449b2 100644
 +            t = si->image_type();
 +        }
 +        return t ? t->AsImage() : nullptr;
++    }
++
++    /// h9: whether the image or sampled image with SPIR-V id `id` is 1D, typed as 2D.
++    bool Is1D(uint32_t id) {
++        auto* img = SpirvImageOf(id);
++        return img && img->dim() == spv::Dim::Dim1D;
++    }
++
++    /// h9: emits `v` if it is an instruction's result, and returns it.
++    core::ir::Value* Emitted(core::ir::Value* v) {
++        EmitWithoutSpvResult(v);
++        return v;
++    }
++    core::ir::Value* Emitted(core::ir::Instruction* i) { return Emitted(i->Result()); }
++
++    /// h9: the coordinates of a 1D image's instruction for the 2D texture it is: (u) becomes
++    /// (u, 0.5) for sampling or (u, 0) for texel access, (u, layer) becomes (u, v, layer), and
++    /// projective (u, q) becomes (u, 0.5 * q, q).
++    core::ir::Value* Widen1DCoord(core::ir::Value* c, bool arrayed, bool proj) {
++        auto* el = c->Type()->DeepestElement();
++        auto comp = [&](uint32_t i) -> core::ir::Value* {
++            if (c->Type()->IsScalar()) {
++                return c;
++            }
++            return Emitted(b_.Access(el, c, b_.Constant(core::u32(i))));
++        };
++        core::ir::Value* v = el->IsFloatScalar()
++                                 ? static_cast<core::ir::Value*>(b_.Constant(core::f32(0.5f)))
++                                 : b_.Zero(el);
++        if (proj) {
++            auto* q = comp(1);
++            return Emitted(
++                b_.Construct(ty_.vec3(el), comp(0), Emitted(b_.Multiply(v, q)), q));
++        }
++        if (arrayed) {
++            return Emitted(b_.Construct(ty_.vec3(el), comp(0), v, comp(1)));
++        }
++        return Emitted(b_.Construct(ty_.vec2(el), comp(0), v));
++    }
++
++    /// h9: a 1D image's gradient or offset for the 2D texture it is: (x) becomes (x, 0).
++    core::ir::Value* Widen1DOperand(core::ir::Value* v) {
++        auto* el = v->Type()->DeepestElement();
++        if (auto* c = v->As<core::ir::Constant>()) {
++            auto* x = c->Value()->Type()->IsScalar() ? c->Value() : c->Value()->Index(0);
++            const core::constant::Value* zero = nullptr;
++            if (el->Is<core::type::U32>()) {
++                zero = b_.ConstantValue(core::u32(0));
++            } else if (el->Is<core::type::I32>()) {
++                zero = b_.ConstantValue(core::i32(0));
++            } else {
++                zero = b_.ConstantValue(core::f32(0.0f));
++            }
++            Vector<const core::constant::Value*, 2> vals = {x, zero};
++            return b_.Composite(ty_.vec2(el), vals);
++        }
++        if (!v->Type()->IsScalar()) {
++            v = Emitted(b_.Access(el, v, b_.Constant(core::u32(0))));
++        }
++        return Emitted(b_.Construct(ty_.vec2(el), v, b_.Zero(el)));
++    }
++
++    /// h9: pushes the image operands of `inst` from in-operand `first`, which `mask` says
++    /// are there, widening a 1D image's gradients and offsets.
++    void PushImageOperands(const spvtools::opt::Instruction& inst,
++                           uint32_t first,
++                           uint32_t mask,
++                           bool one_d,
++                           Vector<core::ir::Value*, 4>& args) {
++        uint32_t i = first;
++        if (!one_d) {
++            for (; i < inst.NumInOperands(); ++i) {
++                args.Push(Value(inst.GetSingleWordInOperand(i)));
++            }
++            return;
++        }
++        // The operands of each set mask bit, in increasing bit order.
++        const uint32_t kGrad = 0x4, kConstOffset = 0x8, kOffset = 0x10;
++        for (uint32_t bit = 1; bit != 0 && i < inst.NumInOperands(); bit <<= 1) {
++            if (!(mask & bit)) {
++                continue;
++            }
++            uint32_t n = bit == kGrad ? 2 : 1;
++            // Bits without operands.
++            if (bit == 0x400 || bit == 0x800 || bit == 0x1000 || bit == 0x2000 ||
++                bit == 0x4000) {
++                n = 0;
++            }
++            for (uint32_t k = 0; k < n && i < inst.NumInOperands(); ++k) {
++                core::ir::Value* v = Value(inst.GetSingleWordInOperand(i++));
++                if (bit == kGrad || bit == kConstOffset || bit == kOffset) {
++                    v = Widen1DOperand(v);
++                }
++                args.Push(v);
++            }
++        }
 +    }
 +
 +    /// h9: emits a size query of an integer cube texture, read as a 2D array: a cube's size
@@ -222,6 +429,57 @@ index bc9906357..06fd449b2 100644
 +        AddValue(inst.result_id(), res);
 +    }
 +
++    /// h9: the binding of the sampler that the sampled image with SPIR-V id `id` combines, if
++    /// it comes straight from a module-scope variable.
++    std::optional<BindingPoint> SamplerBindingOf(uint32_t id) {
++        auto* mgr = spirv_context_->get_def_use_mgr();
++        auto* def = mgr->GetDef(id);
++        if (!def || def->opcode() != spv::Op::OpSampledImage) {
++            return std::nullopt;
++        }
++        def = mgr->GetDef(def->GetSingleWordInOperand(1));
++        if (!def || def->opcode() != spv::Op::OpLoad) {
++            return std::nullopt;
++        }
++        uint32_t var_id = def->GetSingleWordInOperand(0);
++        def = mgr->GetDef(var_id);
++        if (!def || def->opcode() != spv::Op::OpVariable) {
++            return std::nullopt;
++        }
++        auto* res = Value(var_id)->As<core::ir::InstructionResult>();
++        auto* var = res ? res->Instruction()->As<core::ir::Var>() : nullptr;
++        if (!var || !var->Attributes().binding_point) {
++            return std::nullopt;
++        }
++        return *var->Attributes().binding_point;
++    }
++
++    /// h9: the wrap word of the sampler at `bp`, from the uniform array the driver fills for
++    /// each group at binding 999: one u32 per sampler binding, with each axis's Vulkan
++    /// address mode in three bits, XORed with 2 so that 0 is clamping to the edge, and the
++    /// integer border color (0 transparent black, 1 opaque black, 2 opaque white) at bit 9.
++    core::ir::Value* SamplerWrap(BindingPoint bp) {
++        constexpr uint32_t kWrapBinding = 999;
++        if (bp.binding >= kWrapBinding) {
++            return nullptr;
++        }
++        auto* arr_ty = ty_.array(ty_.vec4u(), (kWrapBinding + 3) / 4);
++        auto* var = wrap_vars_.GetOrAdd(bp.group, [&] {
++            auto* v = b_.Var(ty_.ptr(core::AddressSpace::kUniform, arr_ty, core::Access::kRead));
++            core::IOAttributes attrs;
++            attrs.binding_point = BindingPoint{bp.group, kWrapBinding};
++            v->SetAttributes(std::move(attrs));
++            ir_.root_block->Append(v);
++            ir_.SetName(v, "h9_wrap_" + std::to_string(bp.group));
++            return v;
++        });
++        auto* p = Emitted(
++            b_.Access(ty_.ptr(core::AddressSpace::kUniform, ty_.vec4u(), core::Access::kRead),
++                      var->Result(), b_.Constant(core::u32(bp.binding / 4))));
++        auto* vec = Emitted(b_.Load(p));
++        return Emitted(b_.Access(ty_.u32(), vec, b_.Constant(core::u32(bp.binding % 4))));
++    }
++
 +    /// h9: emits an integer texture's sample as a fetch of the texel its coordinates fall in,
 +    /// clamped to the edge, at the sample's level of detail rounded (0 for implicit ones).
 +    /// @returns false if the sample's form isn't handled
@@ -264,8 +522,9 @@ index bc9906357..06fd449b2 100644
 +        uint32_t next = 3;
 +        core::ir::Value* lod_f = nullptr;
 +        core::ir::Value* offset = nullptr;
++        core::ir::Value* bias = nullptr;
 +        if (mask & kBias) {
-+            next++;
++            bias = Value(inst.GetSingleWordInOperand(next++));
 +        }
 +        if (mask & kLod) {
 +            lod_f = Value(inst.GetSingleWordInOperand(next++));
@@ -297,25 +556,25 @@ index bc9906357..06fd449b2 100644
 +            return E(b_.Access(v->Type()->DeepestElement(), v, b_.Constant(core::u32(i))));
 +        };
 +
-+        core::ir::Value* lod = b_.Constant(core::i32(0));
-+        if (lod_f) {
-+            auto* r = E(b_.Add(lod_f, b_.Constant(core::f32(0.5f))));
-+            r = E(b_.Call(f32, core::BuiltinFn::kFloor, r));
-+            lod = E(b_.Convert(i32, r));
-+            lod = E(b_.Call(i32, core::BuiltinFn::kMax, lod, b_.Constant(core::i32(0))));
-+        }
-+
 +        auto* image = E(b_.CallExplicit<spirv::ir::BuiltinCall>(
 +            img_ty, spirv::BuiltinFn::kOpImage, Vector<core::ir::TemplateParameter, 1>{img_ty},
 +            si));
 +        uint32_t n = dims + (arrayed ? 1 : 0);
 +        const core::type::Type* size_ty = n == 1 ? static_cast<const core::type::Type*>(i32)
 +                                                 : ty_.vec(i32, n);
-+        auto* size = E(b_.CallExplicit<spirv::ir::BuiltinCall>(
-+            size_ty, spirv::BuiltinFn::kImageQuerySizeLod,
-+            Vector<core::ir::TemplateParameter, 1>{i32}, image, lod));
++        auto size_at = [&](core::ir::Value* level) {
++            return E(b_.CallExplicit<spirv::ir::BuiltinCall>(
++                size_ty, spirv::BuiltinFn::kImageQuerySizeLod,
++                Vector<core::ir::TemplateParameter, 1>{i32}, image, level));
++        };
 +
 +        auto* coord = Value(inst.GetSingleWordInOperand(1));
++        if (Is1D(inst.GetSingleWordInOperand(0))) {
++            coord = Widen1DCoord(coord, arrayed, proj);
++            if (offset) {
++                offset = Widen1DOperand(offset);
++            }
++        }
 +        if (auto* spv_img = SpirvImageOf(inst.GetSingleWordInOperand(0));
 +            IsIntegerCube(spv_img)) {
 +            // Vulkan's cube face selection: the major axis picks the face, and the other two
@@ -351,49 +610,209 @@ index bc9906357..06fd449b2 100644
 +            };
 +            core::ir::Value* layer = face;
 +            if (spv_img->is_arrayed()) {
-+                auto* cl = E(b_.Call(f32, core::BuiltinFn::kFloor,
-+                                     E(b_.Add(comp(coord, 3), f(0.5f)))));
++                auto* cl = E(b_.Call(f32, core::BuiltinFn::kRound, comp(coord, 3)));
 +                layer = E(b_.Add(face, E(b_.Multiply(cl, f(6)))));
 +            }
 +            coord = E(b_.Construct(ty_.vec3f(), half(sc), half(tc), layer));
 +        }
 +        core::ir::Value* q = proj ? comp(coord, coord->Type()->As<core::type::Vector>()->Width() - 1)
 +                                  : nullptr;
++        // The normalized coordinates of the spatial dimensions.
++        Vector<core::ir::Value*, 3> uv;
++        for (uint32_t i = 0; i < dims; i++) {
++            auto* c = comp(coord, i);
++            uv.Push(q ? E(b_.Divide(c, q)) : c);
++        }
++
++        // The level: the explicit LOD, or in fragment shaders the one the derivatives give,
++        // with nearest mipmapping, within the levels the view has.
++        core::ir::Value* lod = nullptr;
++        if (lod_f) {
++            lod = lod_f;
++        } else if (OnlyFragmentEntryPoints()) {
++            auto* size0 = size_at(b_.Constant(core::i32(0)));
++            core::ir::Value* rho = nullptr;
++            for (auto fn_d : {core::BuiltinFn::kDpdx, core::BuiltinFn::kDpdy}) {
++                core::ir::Value* sum = b_.Constant(core::f32(0.0f));
++                for (uint32_t i = 0; i < dims; i++) {
++                    auto* t = E(b_.Multiply(uv[i], E(b_.Convert(f32, comp(size0, i)))));
++                    auto* dd = E(b_.Call(f32, fn_d, t));
++                    sum = E(b_.Add(sum, E(b_.Multiply(dd, dd))));
++                }
++                rho = rho ? E(b_.Call(f32, core::BuiltinFn::kMax, rho, sum)) : sum;
++            }
++            // log2(sqrt(x)) = 0.5 * log2(x)
++            lod = E(b_.Multiply(E(b_.Call(f32, core::BuiltinFn::kLog2, rho)),
++                                b_.Constant(core::f32(0.5f))));
++        }
++        if (lod && bias) {
++            lod = E(b_.Add(lod, bias));
++        }
++        core::ir::Value* level = b_.Constant(core::i32(0));
++        if (lod) {
++            auto* levels = E(b_.CallExplicit<spirv::ir::BuiltinCall>(
++                i32, spirv::BuiltinFn::kImageQueryLevels,
++                Vector<core::ir::TemplateParameter, 1>{i32}, image));
++            // Vulkan's nearest level: ceil(d + 0.5) - 1.
++            auto* r = E(b_.Subtract(E(b_.Call(f32, core::BuiltinFn::kCeil,
++                                              E(b_.Add(lod, b_.Constant(core::f32(0.5f)))))),
++                                    b_.Constant(core::f32(1.0f))));
++            // A NaN or infinite LOD converts to something; the clamp keeps it a level.
++            level = E(b_.Convert(i32, E(b_.Call(f32, core::BuiltinFn::kClamp, r,
++                                                b_.Constant(core::f32(0.0f)),
++                                                b_.Constant(core::f32(1000.0f))))));
++            level = E(b_.Call(i32, core::BuiltinFn::kMin, level,
++                              E(b_.Subtract(levels, b_.Constant(core::i32(1))))));
++        }
++        auto* size = size_at(level);
++        lod = level;
++
++        // The sampler's address modes, where the driver can say them: not for cubes, whose
++        // faces clamp, nor samplers passed through functions.
++        core::ir::Value* wrap = nullptr;
++        if (!IsIntegerCube(SpirvImageOf(inst.GetSingleWordInOperand(0)))) {
++            if (auto bp = SamplerBindingOf(inst.GetSingleWordInOperand(0))) {
++                wrap = SamplerWrap(*bp);
++            }
++        }
++        auto* u32 = ty_.u32();
++        auto ci = [&](int32_t v) { return b_.Constant(core::i32(v)); };
++        auto cu = [&](uint32_t v) { return b_.Constant(core::u32(v)); };
++        core::ir::Value* outside = nullptr;
++
 +        Vector<core::ir::Value*, 4> ic;
 +        for (uint32_t i = 0; i < n; i++) {
-+            auto* c = comp(coord, i);
 +            auto* sz = comp(size, i);
++            auto* hi = E(b_.Subtract(sz, ci(1)));
 +            core::ir::Value* t;
 +            if (arrayed && i == dims) {
-+                auto* r = E(b_.Add(c, b_.Constant(core::f32(0.5f))));
-+                t = E(b_.Convert(i32, E(b_.Call(f32, core::BuiltinFn::kFloor, r))));
++                auto* c = comp(coord, i);
++                t = E(b_.Convert(i32, E(b_.Call(f32, core::BuiltinFn::kRound, c))));
 +            } else {
-+                if (q) {
-+                    c = E(b_.Divide(c, q));
-+                }
-+                auto* x = E(b_.Multiply(c, E(b_.Convert(f32, sz))));
++                auto* x = E(b_.Multiply(uv[i], E(b_.Convert(f32, sz))));
 +                t = E(b_.Convert(i32, E(b_.Call(f32, core::BuiltinFn::kFloor, x))));
 +                if (offset) {
 +                    t = E(b_.Add(t, comp(offset, i)));
 +                }
++                if (wrap) {
++                    // Vulkan's wrapping operation, by the axis's mode.
++                    auto* m = E(b_.Xor(E(b_.And(E(b_.ShiftRight(wrap, cu(3 * i))), cu(7))), cu(2)));
++                    auto imod = [&](core::ir::Value* a, core::ir::Value* d) {
++                        return E(b_.Modulo(E(b_.Add(E(b_.Modulo(a, d)), d)), d));
++                    };
++                    auto* rep = imod(t, sz);
++                    auto* sz2 = E(b_.Multiply(sz, ci(2)));
++                    auto* t2 = imod(t, sz2);
++                    auto* mir = E(b_.Call(i32, core::BuiltinFn::kSelect, t2,
++                                          E(b_.Subtract(E(b_.Subtract(sz2, ci(1))), t2)),
++                                          E(b_.GreaterThanEqual(t2, sz))));
++                    auto* neg = E(b_.LessThan(t, ci(0)));
++                    auto* mce = E(b_.Call(
++                        i32, core::BuiltinFn::kSelect, t,
++                        E(b_.Negation(E(b_.Add(t, ci(1))))), neg));
++                    auto* out = E(b_.Or(neg, E(b_.GreaterThan(t, hi))));
++                    auto is = [&](uint32_t mode) { return E(b_.Equal(m, cu(mode))); };
++                    auto* border = E(b_.And(is(3), out));
++                    outside = outside ? E(b_.Or(outside, border)) : border;
++                    t = E(b_.Call(i32, core::BuiltinFn::kSelect, t, rep, is(0)));
++                    t = E(b_.Call(i32, core::BuiltinFn::kSelect, t, mir, is(1)));
++                    t = E(b_.Call(i32, core::BuiltinFn::kSelect, t, mce, is(4)));
++                }
 +            }
-+            auto* hi = E(b_.Subtract(sz, b_.Constant(core::i32(1))));
-+            t = E(b_.Call(i32, core::BuiltinFn::kClamp, t, b_.Constant(core::i32(0)), hi));
++            t = E(b_.Call(i32, core::BuiltinFn::kClamp, t, ci(0), hi));
 +            ic.Push(t);
 +        }
 +        core::ir::Value* icoord = n == 1 ? ic[0] : E(b_.Construct(ty_.vec(i32, n), ic));
 +
 +        Vector<core::ir::Value*, 4> args = {image, icoord, Literal(kLod), lod};
-+        Emit(b_.Call<spirv::ir::BuiltinCall>(Type(inst.type_id()), spirv::BuiltinFn::kImageFetch,
-+                                             args),
-+             inst.result_id());
++        auto* res_ty = Type(inst.type_id());
++        if (!outside) {
++            Emit(b_.Call<spirv::ir::BuiltinCall>(res_ty, spirv::BuiltinFn::kImageFetch, args),
++                 inst.result_id());
++            return true;
++        }
++        auto* texel = E(b_.Call<spirv::ir::BuiltinCall>(res_ty, spirv::BuiltinFn::kImageFetch, args));
++        // Clamping to the border: the integer border color.
++        auto* el = res_ty->DeepestElement();
++        auto* code = E(b_.And(E(b_.ShiftRight(wrap, cu(9))), cu(3)));
++        auto one = [&](core::ir::Value* cond) {
++            auto* o = E(b_.Call(u32, core::BuiltinFn::kSelect, cu(0), cu(1), cond));
++            return el->Is<core::type::U32>() ? o : E(b_.Convert(el, o));
++        };
++        auto* rgb = one(E(b_.Equal(code, cu(2))));
++        auto* a = one(E(b_.GreaterThanEqual(code, cu(1))));
++        auto* border = E(b_.Construct(res_ty, rgb, rgb, rgb, a));
++        auto* res = E(b_.Call(res_ty, core::BuiltinFn::kSelect, texel, border, outside));
++        AddValue(inst.result_id(), res);
 +        return true;
 +    }
 +
      bool HasLod(uint32_t mask) {
          return (mask & static_cast<uint32_t>(spv::ImageOperandsMask::Lod)) != 0;
      }
-@@ -3730,6 +3974,11 @@ class Parser {
+@@ -3670,23 +4197,39 @@ class Parser {
+         auto sampled_image = Value(inst.GetSingleWordInOperand(0));
+         auto* coord = Value(inst.GetSingleWordInOperand(1));
+         auto* dref = Value(inst.GetSingleWordInOperand(2));
++        const bool one_d = Is1D(inst.GetSingleWordInOperand(0));
++        if (one_d) {
++            coord = Widen1DCoord(coord, SpirvImageOf(inst.GetSingleWordInOperand(0))->is_arrayed(),
++                                 fn == spirv::BuiltinFn::kImageSampleProjDrefImplicitLod ||
++                                     fn == spirv::BuiltinFn::kImageSampleProjDrefExplicitLod);
++        }
+ 
+         Vector<core::ir::Value*, 4> args = {sampled_image, coord, dref};
+ 
++        // h9: WGSL compares only at level 0 (textureSampleCompareLevel) or with implicit
++        // derivatives, and has no bias or gradient form. Vulkan allows any of them: drop the
++        // bias, and take level 0 for an explicit level or gradients, rather than stop.
+         uint32_t literal_mask = inst.NumInOperands() > 3 ? inst.GetSingleWordInOperand(3) : 0u;
+-        args.Push(Literal(literal_mask));
+-        for (uint32_t i = 4; i < inst.NumInOperands(); ++i) {
+-            args.Push(Value(inst.GetSingleWordInOperand(i)));
++        const uint32_t kBias = 0x1, kLod = 0x2, kGrad = 0x4;
++        uint32_t i = 4;
++        uint32_t out_mask = literal_mask & ~(kBias | kGrad);
++        if (literal_mask & kGrad) {
++            out_mask |= kLod;
+         }
+-
+-        if (HasLod(literal_mask)) {
+-            core::ir::Value* lod = args[4];
+-            TINT_ASSERT(lod->Is<core::ir::Constant>());
+-            TINT_ASSERT(lod->Type()->As<core::type::F32>());
+-
+-            auto v = lod->As<core::ir::Constant>()->Value()->ValueAs<float>();
+-            TINT_ASSERT(v == 0.0f) << "Dref LOD values must be 0.0";
++        args.Push(Literal(out_mask));
++        if (literal_mask & kBias) {
++            i++;
++        }
++        if (literal_mask & kLod) {
++            i++;
++        }
++        if (literal_mask & kGrad) {
++            i += 2;
++        }
++        if (out_mask & kLod) {
++            args.Push(b_.Constant(core::f32(0.0f)));
+         }
++        PushImageOperands(inst, i, literal_mask & ~(kBias | kLod | kGrad), one_d, args);
+ 
+         Emit(b_.Call<spirv::ir::BuiltinCall>(Type(inst.type_id()), fn, args), inst.result_id());
+     }
+@@ -3694,6 +4237,10 @@ class Parser {
+     void EmitImageWrite(const spvtools::opt::Instruction& inst) {
+         auto* image = Value(inst.GetSingleWordInOperand(0));
+         auto* coord = Value(inst.GetSingleWordInOperand(1));
++        if (Is1D(inst.GetSingleWordInOperand(0))) {
++            coord = Widen1DCoord(coord, SpirvImageOf(inst.GetSingleWordInOperand(0))->is_arrayed(),
++                                 false);
++        }
+         core::ir::Value* texel = Value(inst.GetSingleWordInOperand(2));
+ 
+         // Our intrinsic has a vec4 type, which matches what WGSL expects. Instead of creating more
+@@ -3730,16 +4277,129 @@ class Parser {
  
      void EmitImageQuery(const spvtools::opt::Instruction& inst, spirv::BuiltinFn fn) {
          auto* image = Value(inst.GetSingleWordInOperand(0));
@@ -404,8 +823,111 @@ index bc9906357..06fd449b2 100644
 +        }
  
          auto* ty = Type(inst.type_id());
++        if (fn == spirv::BuiltinFn::kImageQuerySize && Is1D(inst.GetSingleWordInOperand(0))) {
++            Emit1DSize(inst, image, nullptr);
++            return;
++        }
          Emit(b_.CallExplicit<spirv::ir::BuiltinCall>(
-@@ -3740,6 +3989,10 @@ class Parser {
+                  ty, fn, Vector<core::ir::TemplateParameter, 1>{ty->DeepestElement()}, image),
+              inst.result_id());
+     }
+ 
++    /// h9: WGSL has no LOD query: compute it from the derivatives of the texel coordinates,
++    /// as Vulkan's scale factor does, ignoring the sampler's LOD bias and clamps. The first
++    /// component is the LOD clamped to the view's levels, the second the LOD unclamped.
++    Result<SuccessType> EmitImageQueryLod(const spvtools::opt::Instruction& inst) {
++        auto* si = Value(inst.GetSingleWordInOperand(0));
++        auto* si_ty = si->Type()->As<spirv::type::SampledImage>();
++        auto* spv_img = SpirvImageOf(inst.GetSingleWordInOperand(0));
++        if (!si_ty || !spv_img || !OnlyFragmentEntryPoints()) {
++            return Failure("OpImageQueryLod outside fragment shaders is not supported");
++        }
++        uint32_t dims = 0;
++        switch (spv_img->dim()) {
++            case spv::Dim::Dim1D:
++                dims = 1;
++                break;
++            case spv::Dim::Dim2D:
++                dims = 2;
++                break;
++            case spv::Dim::Dim3D:
++                dims = 3;
++                break;
++            default:
++                return Failure("OpImageQueryLod on cube textures is not supported");
++        }
++        auto* img_ty = si_ty->Image();
++        auto* f32 = ty_.f32();
++        auto* i32 = ty_.i32();
++        auto* image = Emitted(b_.CallExplicit<spirv::ir::BuiltinCall>(
++            img_ty, spirv::BuiltinFn::kOpImage, Vector<core::ir::TemplateParameter, 1>{img_ty},
++            si));
++        // The size query's width follows the texture's type: 1D images are 2D textures.
++        uint32_t n = (dims == 3 ? 3 : 2) + (spv_img->is_arrayed() ? 1 : 0);
++        auto* size0 = Emitted(b_.CallExplicit<spirv::ir::BuiltinCall>(
++            ty_.vec(i32, n), spirv::BuiltinFn::kImageQuerySizeLod,
++            Vector<core::ir::TemplateParameter, 1>{i32}, image, b_.Constant(core::i32(0))));
++        auto* coord = Value(inst.GetSingleWordInOperand(1));
++        auto comp = [&](core::ir::Value* v, uint32_t i) -> core::ir::Value* {
++            if (v->Type()->IsScalar()) {
++                return v;
++            }
++            return Emitted(b_.Access(v->Type()->DeepestElement(), v, b_.Constant(core::u32(i))));
++        };
++        core::ir::Value* rho = nullptr;
++        for (auto fn_d : {core::BuiltinFn::kDpdx, core::BuiltinFn::kDpdy}) {
++            core::ir::Value* sum = b_.Constant(core::f32(0.0f));
++            for (uint32_t i = 0; i < dims; i++) {
++                auto* t =
++                    Emitted(b_.Multiply(comp(coord, i), Emitted(b_.Convert(f32, comp(size0, i)))));
++                auto* dd = Emitted(b_.Call(f32, fn_d, t));
++                sum = Emitted(b_.Add(sum, Emitted(b_.Multiply(dd, dd))));
++            }
++            rho = rho ? Emitted(b_.Call(f32, core::BuiltinFn::kMax, rho, sum)) : sum;
++        }
++        // log2(sqrt(x)) = 0.5 * log2(x)
++        auto* lambda = Emitted(b_.Multiply(Emitted(b_.Call(f32, core::BuiltinFn::kLog2, rho)),
++                                           b_.Constant(core::f32(0.5f))));
++        auto* levels = Emitted(b_.CallExplicit<spirv::ir::BuiltinCall>(
++            i32, spirv::BuiltinFn::kImageQueryLevels, Vector<core::ir::TemplateParameter, 1>{i32},
++            image));
++        auto* max_level =
++            Emitted(b_.Convert(f32, Emitted(b_.Subtract(levels, b_.Constant(core::i32(1))))));
++        auto* clamped = Emitted(b_.Call(f32, core::BuiltinFn::kClamp, lambda,
++                                        b_.Constant(core::f32(0.0f)), max_level));
++        auto* res = Emitted(b_.Construct(Type(inst.type_id()), clamped, lambda));
++        AddValue(inst.result_id(), res);
++        return Success;
++    }
++
++    /// h9: emits a size query of a 1D image, typed as 2D: the width, and the layers after it.
++    void Emit1DSize(const spvtools::opt::Instruction& inst,
++                    core::ir::Value* image,
++                    core::ir::Value* level) {
++        auto* res_ty = Type(inst.type_id());
++        auto* el = res_ty->DeepestElement();
++        bool arrayed = SpirvImageOf(inst.GetSingleWordInOperand(0))->is_arrayed();
++        auto* q_ty = arrayed ? ty_.vec3(el) : ty_.vec2(el);
++        core::ir::Instruction* q;
++        if (level) {
++            q = b_.CallExplicit<spirv::ir::BuiltinCall>(
++                q_ty, spirv::BuiltinFn::kImageQuerySizeLod,
++                Vector<core::ir::TemplateParameter, 1>{el}, image, level);
++        } else {
++            q = b_.CallExplicit<spirv::ir::BuiltinCall>(
++                q_ty, spirv::BuiltinFn::kImageQuerySize,
++                Vector<core::ir::TemplateParameter, 1>{el}, image);
++        }
++        EmitWithoutSpvResult(q->Result());
++        core::ir::Value* res;
++        if (arrayed) {
++            res = Emitted(b_.Swizzle(res_ty, q->Result(), Vector<uint32_t, 2>{0u, 2u}));
++        } else {
++            res = Emitted(b_.Access(el, q->Result(), b_.Constant(core::u32(0))));
++        }
++        AddValue(inst.result_id(), res);
++    }
++
      void EmitImageQuerySizeLod(const spvtools::opt::Instruction& inst) {
          auto* image = Value(inst.GetSingleWordInOperand(0));
          auto* level = Value(inst.GetSingleWordInOperand(1));
@@ -413,10 +935,14 @@ index bc9906357..06fd449b2 100644
 +            EmitIntegerCubeSize(inst, image, level);
 +            return;
 +        }
++        if (Is1D(inst.GetSingleWordInOperand(0))) {
++            Emit1DSize(inst, image, level);
++            return;
++        }
  
          auto* ty = Type(inst.type_id());
          Emit(b_.CallExplicit<spirv::ir::BuiltinCall>(
-@@ -4669,6 +4922,28 @@ class Parser {
+@@ -4669,6 +5329,28 @@ class Parser {
      /// @param inst the SPIR-V instruction for OpAccessChain
      void EmitAccess(const spvtools::opt::Instruction& inst) {
          Vector indices = Args(inst, 3);
@@ -445,7 +971,7 @@ index bc9906357..06fd449b2 100644
          auto* base = Value(inst.GetSingleWordOperand(2));
  
          if (indices.IsEmpty()) {
-@@ -4864,6 +5139,7 @@ class Parser {
+@@ -4864,6 +5546,7 @@ class Parser {
          std::optional<uint32_t> binding;
          core::Access access_mode = core::Access::kUndefined;
          core::IOAttributes io_attributes;
@@ -453,7 +979,7 @@ index bc9906357..06fd449b2 100644
          auto interpolation = [&]() -> core::Interpolation& {
              // Create the interpolation field with the default values on first call.
              if (!io_attributes.interpolation.has_value()) {
-@@ -4904,6 +5180,11 @@ class Parser {
+@@ -4904,6 +5587,11 @@ class Parser {
                  case spv::Decoration::Location:
                      io_attributes.location = deco->GetSingleWordOperand(2);
                      break;
@@ -465,7 +991,7 @@ index bc9906357..06fd449b2 100644
                  case spv::Decoration::NoPerspective:
                      interpolation().type = core::InterpolationType::kLinear;
                      break;
-@@ -4931,6 +5212,10 @@ class Parser {
+@@ -4931,6 +5619,10 @@ class Parser {
              }
          }
  
@@ -476,7 +1002,7 @@ index bc9906357..06fd449b2 100644
          if (io_attributes.interpolation.has_value()) {
              // WGSL requires that '@interpolate(flat)' needs to be paired with '@location', however
              // SPIR-V requires all fragment shader integer Inputs are 'flat'. If the decorations do
-@@ -4965,6 +5250,34 @@ class Parser {
+@@ -4965,6 +5657,34 @@ class Parser {
              }
          }
  
@@ -511,12 +1037,14 @@ index bc9906357..06fd449b2 100644
          auto* var = b_.Var(element_ty);
          if (inst.NumOperands() > 3) {
              var->SetInitializer(Value(inst.GetSingleWordOperand(3)));
-@@ -5040,6 +5353,10 @@ class Parser {
+@@ -5040,6 +5760,12 @@ class Parser {
      Hashmap<uint32_t, uint32_t, 4> max_binding;
      /// A map of binding point to the count of usages
      Hashmap<BindingPoint, uint32_t, 4> used_bindings;
 +    /// h9: the element variables of each array of buffers, by SPIR-V id
 +    Hashmap<uint32_t, Vector<core::ir::Var*, 4>, 4> buffer_arrays_;
++    /// h9: each group's sampler wrap modes (SamplerWrap).
++    Hashmap<uint32_t, core::ir::Var*, 4> wrap_vars_;
 +    /// h9: why a module can't be translated, found where a Failure can't be returned
 +    std::string h9_failure_;
  

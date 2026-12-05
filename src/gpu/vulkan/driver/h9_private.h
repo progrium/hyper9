@@ -107,7 +107,7 @@ struct h9_physical_device {
    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
    bool has_bc, has_etc2, has_astc, has_depth_clip_control, has_dual_src,
         has_float32_filterable, has_timestamp, has_clip_distances,
-        has_indirect_first_instance, has_depth32s8, has_rg11b10_rt;
+        has_indirect_first_instance, has_depth32s8, has_rg11b10_rt, has_swizzle;
    struct vk_sync_type sync_type;
    const struct vk_sync_type *sync_types[2];
 };
@@ -132,6 +132,7 @@ struct h9_device {
    WGPUBuffer dummy_buffer;
    /* Built-in shaders for clears and blits. */
    WGPUShaderModule blit_module;
+   WGPUShaderModule blit_kind_modules[10];
    struct hash_table *blit_pipelines;
    struct hash_table *clear_pipelines;  /* key string -> WGPURenderPipeline */
    /* h9_rewrite_indices's, made at first use. */
@@ -140,6 +141,9 @@ struct h9_device {
    WGPUBindGroupLayout query_copy_bgl;
    WGPUComputePipeline repack_pipeline;
    WGPUBindGroupLayout repack_bgl;
+   WGPUComputePipeline pack16_pipeline;
+   WGPUComputePipeline depth_read_pipeline;
+   WGPUBindGroupLayout depth_read_bgl;
    WGPUBindGroupLayout rewrite_bgl;
    WGPUComputePipeline xfb_advance;  /* h9_xfb.c's */
    bool lost;
@@ -204,6 +208,10 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(h9_image_view, vk.base, VkImageView,
 struct h9_sampler {
    struct vk_sampler vk;
    WGPUSampler sampler;
+   /* For a comparison sampler, its twin without the comparison, for shaders
+    * that only query the image (no Dref), whose binding is a plain sampler. */
+   WGPUSampler plain;
+   uint32_t wrap;             /* its H9_TINT_WRAP_BINDING word */
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_sampler, vk.base, VkSampler, VK_OBJECT_TYPE_SAMPLER)
 
@@ -253,6 +261,7 @@ struct h9_descriptor_set {
       WGPUBindGroup group;
    } cache[H9_BG_CACHE];
    uint32_t cache_next;
+   WGPUBuffer wraps;          /* its samplers' wrap words, made when a shader wants them */
    struct h9_descriptor descriptors[];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_descriptor_set, base, VkDescriptorSet,
@@ -272,6 +281,8 @@ struct h9_bgl_entry {
    uint32_t vk_element;       /* and the element of it, for arrays of buffers */
    bool array_view;           /* textures: the shader reads a 2D array */
    bool sampler_half;         /* the sampler of a combined image sampler */
+   bool plain_sampler;        /* a sampler binding without comparison */
+   bool wraps;                /* the group's sampler wrap modes (H9_TINT_WRAP_BINDING) */
    bool dynamic;
    int32_t dynamic_index;
    uint64_t min_size;         /* buffers: the size the shaders' types need */
@@ -391,6 +402,11 @@ struct h9_format {
    WGPUVertexFormat vtx;
    uint8_t bpp, bw, bh;
    bool renderable, blendable, storage, filterable;
+   /* 16-bit packed formats, which WebGPU lacks, are RGBA8 textures,
+    * converted on copies to and from buffers: each channel's (r, g, b, a)
+    * byte holds its shift and, above it, its width in bits (0 for an
+    * absent alpha, read as 1). Zero for other formats. */
+   uint32_t pack16;
 };
 const struct h9_format *h9_format(VkFormat format);
 WGPUTextureFormat h9_texture_format(VkFormat format);
@@ -404,6 +420,7 @@ WGPUTextureAspect h9_aspect(VkImageAspectFlags aspects, VkFormat format);
 VkResult h9_device_check_error(struct h9_device *dev, const char *what);
 
 /* Pipelines and descriptors */
+WGPUBuffer h9_set_wraps(struct h9_device *dev, struct h9_descriptor_set *set);
 WGPUBindGroup h9_descriptor_set_bind_group(struct h9_device *dev,
                                            struct h9_descriptor_set *set,
                                            struct h9_group *group,

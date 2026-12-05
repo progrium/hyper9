@@ -99,8 +99,8 @@ Proposals and other docs written before the split name sections of this file, su
 
 ## Sources
 
-- [9front source (GitHub mirror)](https://github.com/9front/9front): `sys/src/9/arm64`, `sys/src/9/pc64`, `sys/src/9/port/sysproc.c`, `sys/include/a.out.h`, `sys/include/tos.h`, `sys/src/libc/9syscall/sys.h`
-- [9front drawterm (GitHub mirror)](https://github.com/9front/drawterm): `kern/sysfile.c`, `kern/dat.h`, `kern/devtab.c`, `LICENSE`
+- [9front source](https://git.9front.org/plan9front/9front/HEAD/info.html): `sys/src/9/arm64`, `sys/src/9/pc64`, `sys/src/9/port/sysproc.c`, `sys/include/a.out.h`, `sys/include/tos.h`, `sys/src/libc/9syscall/sys.h`
+- [9front drawterm](https://git.9front.org/plan9front/drawterm/HEAD/info.html): `kern/sysfile.c`, `kern/dat.h`, `kern/devtab.c`, `LICENSE`
 - [hyper-linux](https://github.com/zw3rk/hyper-linux): `src/shim.S`, `src/thread.h`, `LICENSE`
 - [9front release announcement, OSnews](https://www.osnews.com/?p=145669)
 - [isobox](https://github.com/can1357/isobox): capability model, profiles, and plan caveats

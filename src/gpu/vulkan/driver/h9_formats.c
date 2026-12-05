@@ -14,6 +14,11 @@
    [VK_FORMAT_##vkf] = { .tex = WGPUTextureFormat_##wt, .vtx = WGPUVertexFormat_##wv, \
                          .bpp = bpp_, .bw = 1, .bh = 1, .renderable = r, .blendable = bl, \
                          .storage = st, .filterable = fl }
+#define CH(shift, bits) ((shift) | (bits) << 4)
+#define P(vkf, r, g, b, a) \
+   [VK_FORMAT_##vkf] = { .tex = WGPUTextureFormat_RGBA8Unorm, .bpp = 2, .bw = 1, .bh = 1, \
+                         .renderable = 1, .blendable = 1, .filterable = 1, \
+                         .pack16 = (r) | (g) << 8 | (b) << 16 | (uint32_t)(a) << 24 }
 #define C(vkf, wt, bpp_, w, h) \
    [VK_FORMAT_##vkf] = { .tex = WGPUTextureFormat_##wt, .bpp = bpp_, .bw = w, .bh = h, \
                          .filterable = true }
@@ -70,6 +75,14 @@ static struct h9_format formats[] = {
    TV(R32G32B32A32_UINT, RGBA32Uint, 16, 1, 0, 1, 0, Uint32x4),
    TV(R32G32B32A32_SINT, RGBA32Sint, 16, 1, 0, 1, 0, Sint32x4),
    TV(R32G32B32A32_SFLOAT, RGBA32Float, 16, 1, 0, 1, 0, Float32x4),
+
+   P(R5G6B5_UNORM_PACK16, CH(11, 5), CH(5, 6), CH(0, 5), 0),
+   P(B5G6R5_UNORM_PACK16, CH(0, 5), CH(5, 6), CH(11, 5), 0),
+   P(R5G5B5A1_UNORM_PACK16, CH(11, 5), CH(6, 5), CH(1, 5), CH(0, 1)),
+   P(B5G5R5A1_UNORM_PACK16, CH(1, 5), CH(6, 5), CH(11, 5), CH(0, 1)),
+   P(A1R5G5B5_UNORM_PACK16, CH(10, 5), CH(5, 5), CH(0, 5), CH(15, 1)),
+   P(R4G4B4A4_UNORM_PACK16, CH(12, 4), CH(8, 4), CH(4, 4), CH(0, 4)),
+   P(B4G4R4A4_UNORM_PACK16, CH(4, 4), CH(8, 4), CH(12, 4), CH(0, 4)),
 
    T(D16_UNORM, Depth16Unorm, 2, 1, 0, 0, 0),
    T(X8_D24_UNORM_PACK32, Depth24Plus, 4, 1, 0, 0, 0),
@@ -239,7 +252,7 @@ h9_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat 
    const struct h9_format *f = h9_format(format);
    VkFormatFeatureFlags2 optimal = h9_optimal_features(pdev, format);
    /* Linear images are for transfers and WSI only. */
-   VkFormatFeatureFlags2 linear = optimal & (VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+   VkFormatFeatureFlags2 linear = f && f->pack16 ? 0 : optimal & (VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
                                              VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
                                              VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT);
    VkFormatFeatureFlags2 buffer = 0;
@@ -272,12 +285,15 @@ h9_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    if (!feats)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if (info->tiling == VK_IMAGE_TILING_LINEAR) {
-      if (info->type != VK_IMAGE_TYPE_2D ||
+      if (info->type != VK_IMAGE_TYPE_2D || h9_format(info->format)->pack16 ||
           (info->usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
    if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   /* WebGPU's depth and stencil textures are 2D only. */
+   if (info->type == VK_IMAGE_TYPE_3D && vk_format_is_depth_or_stencil(info->format))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if ((info->usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(feats & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
