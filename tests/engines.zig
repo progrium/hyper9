@@ -2918,6 +2918,38 @@ test "a draw client's image reaches the screen [gfx]" {
     }.check);
 }
 
+test "with -Dgpu=dawn, devdraw's screen reaches the headless screen through the presenter [gpu-screen]" {
+    // zig build present runs this with H9_PRESENT=ref, on the reference
+    // device; a -Dgpu=dawn build runs it on Dawn's.
+    // The screen opens once per process, at the first [gfx] case above,
+    // and the presenter with it.
+    if (!gfx.has_headless or !gfx.present.active()) return error.SkipZigTest;
+    const Ctx = struct {
+        var before: u64 = 0;
+    };
+    Ctx.before = gfx.present.refUploaded();
+    try expectGfx(@embedFile("gfx_draw"), true, null, struct {
+        fn check(_: []const u8) !void {
+            const sz = gfx.headless.size().?;
+            const px = try std.testing.allocator.alloc(u8, sz.dx * sz.dy * 4);
+            defer std.testing.allocator.free(px);
+            try std.testing.expect(gfx.headless.pixels(px));
+            try std.testing.expectEqual(0xFF0000, pixelAt(px, sz.dx, 10, 10));
+            try std.testing.expectEqual(0xFF0000, pixelAt(px, sz.dx, 59, 59));
+            try std.testing.expect(pixelAt(px, sz.dx, 60, 60) != 0xFF0000);
+            try std.testing.expect(gfx.present.seq() > 0);
+            // Only the damaged rows were uploaded: the 50x50 square, not
+            // the screen (the screen's first frame is whole, so this
+            // counts only once it has opened).
+            if (std.mem.eql(u8, gfx.present.device(), "ref") and Ctx.before > 0) {
+                const up = gfx.present.refUploaded() - Ctx.before;
+                try std.testing.expect(up >= 50 * 50 * 4);
+                try std.testing.expect(up < sz.dx * sz.dy * 4 / 4);
+            }
+        }
+    }.check);
+}
+
 test "a key injected into the window reaches /dev/kbd [gfx]" {
     try expectGfx(@embedFile("gfx_kbd"), true, struct {
         fn act() void {

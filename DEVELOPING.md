@@ -219,6 +219,22 @@ always builds `web`, the web host's canvas backend
 ([browser-gfx](design/epoch-0/browser-gfx.md)), unless `-Dgfx=none` leaves it
 out.
 
+On the native screens, devdraw's flushes can go through the presenter
+([gpu-screen](design/gpu-screen.md)), which uploads the damaged rows into a
+GPU texture and presents it. `H9_PRESENT` in the environment picks its
+device: `ref`, the reference device, which keeps the texture in host
+memory and needs no GPU; `dawn`, Dawn's device, in a build linked with Dawn;
+or `off`. Unset is Dawn where it's built and finds an adapter, and the
+backend's own flush otherwise. `zig build present` runs the screen's engine
+cases through it, on Dawn's device when Dawn is linked in and on the
+reference device otherwise. Without a GPU, Dawn runs on Vulkan through
+SwiftShader or lavapipe (`VK_ICD_FILENAMES`), and `H9_GPU_BACKEND` (`vulkan`,
+`metal`, or `null`) picks the backend. The step uses SwiftShader from
+`/opt/swiftshader-llvm-fast` when nothing else is named, since lavapipe's
+adapter prints warnings that fail a test run. During the gpu-spike,
+`-Dpresent-dawn` links Dawn from `.local/dawn/<target>` (`scripts/fetch.sh
+dawn`).
+
 ### Wine
 
 `scripts/wine-root.sh` makes an Alpine amd64 root with Wine 11 in it, at

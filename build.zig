@@ -1116,6 +1116,18 @@ fn addH9Module(b: *std.Build, p: ModuleParts, gfx: Gfx, exported: bool) H9Module
     }
     // Everything that imports the h9 module links kern.
     mod.linkLibrary(kern);
+    // And Dawn, for the presenter's Dawn device (design/gpu-screen.md).
+    if (present_dawn) |dir| if (!web and gfx != .none) {
+        mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ dir, "lib", "libwebgpu_dawn.a" }) });
+        mod.link_libcpp = true;
+        if (os == .macos) {
+            for ([_][]const u8{ "Metal", "QuartzCore", "IOSurface", "IOKit", "Foundation", "CoreGraphics" }) |f|
+                mod.linkFramework(f, .{});
+        } else {
+            mod.linkSystemLibrary("dl", .{});
+            mod.linkSystemLibrary("pthread", .{});
+        }
+    };
 
     mod.addAnonymousImport("guest_tree", .{ .root_source_file = p.guest_tree });
     mod.addAnonymousImport("builtin_root", .{ .root_source_file = p.builtin_root });
@@ -1135,6 +1147,10 @@ fn addH9Module(b: *std.Build, p: ModuleParts, gfx: Gfx, exported: bool) H9Module
     return .{ .mod = mod, .kern = kern };
 }
 
+/// Dawn's directory (include and lib) for the presenter's Dawn device
+/// with -Dgpu=dawn (design/gpu-screen.md), or null.
+var present_dawn: ?[]const u8 = null;
+
 /// The screen for kern: src/kern/nogfx.c, or src/kern/gfx.c with a
 /// backend (src/host's, or drawterm's). drawterm's backends compile
 /// unmodified, with src/host/gfx-gui.h included first to rename what gfx.c wraps and to
@@ -1146,7 +1162,7 @@ fn addGfxSources(b: *std.Build, kern: *std.Build.Step.Compile, gfx: Gfx, flags: 
         m.addCSourceFiles(.{ .root = b.path("src/kern"), .files = &.{"nogfx.c"}, .flags = flags });
         return;
     }
-    m.addCSourceFiles(.{ .root = b.path("src/kern"), .files = &.{"gfx.c"}, .flags = flags });
+    m.addCSourceFiles(.{ .root = b.path("src/kern"), .files = &.{ "gfx.c", "input.c" }, .flags = flags });
     // The headless screen (design/epoch-0/headless-screen.md) is linked into every
     // native build with graphics, beside the window backend if there is
     // one; src/kern/gfx.c calls one or the other per machine.
@@ -1155,6 +1171,23 @@ fn addGfxSources(b: *std.Build, kern: *std.Build.Step.Compile, gfx: Gfx, flags: 
         m.addCSourceFiles(.{ .root = b.path("src/host"), .files = &.{"gfx-headless.c"}, .flags = flags });
     }
     if (gfx != .web and gfx != .headless) m.addCMacro("H9_GFX_WINDOW", "1");
+    // The presenter (design/gpu-screen.md): the native screens reach the
+    // window or the headless screen through a texture, on Dawn's device
+    // with -Dgpu=dawn or the reference device (H9_PRESENT=ref) without.
+    if (gfx != .web) {
+        m.addCMacro("H9_PRESENT", "1");
+        m.addIncludePath(b.path("src/gpu"));
+        m.addCSourceFiles(.{ .root = b.path("src/gpu"), .files = &.{ "present.c", "present-ref.c" }, .flags = flags });
+        if (present_dawn) |dir| {
+            // Dawn's screen device, linked against the pinned Dawn that
+            // scripts/fetch.sh dawn unpacks.
+            m.addCMacro("H9_GPU_DAWN", "1");
+            m.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include" }) });
+            m.addCSourceFiles(.{ .root = b.path("src/gpu"), .files = &.{"present-dawn.c"}, .flags = flags });
+            if (gfx == .cocoa)
+                m.addCSourceFiles(.{ .root = b.path("src/host"), .files = &.{"present-cocoa.m"}, .flags = &.{ "-fobjc-arc", "-I", b.pathJoin(&.{ dir, "include" }) }, .language = .objective_c });
+        }
+    }
     const gui = std.mem.concat(b.allocator, []const u8, &.{ flags, &.{ "-include", pathFromRoot(b, "src/host/gfx-gui.h") } }) catch @panic("OOM");
     const gui_exit = std.mem.concat(b.allocator, []const u8, &.{ gui, &.{"-DH9_GUI_EXIT"} }) catch @panic("OOM");
     switch (gfx) {
@@ -1216,6 +1249,8 @@ pub fn build(b: *std.Build) void {
 
     const gfx_opt = b.option(Gfx, "gfx", "GUI backend for --gfx (design/epoch-0/gfx.md): cocoa, win32, x11, web, headless (only --gfx=headless) or none (default: cocoa on macOS, win32 on Windows, web for zig build web, headless elsewhere); the window backends also link the headless screen");
     const gfx = gfx_opt orelse Gfx.default(target.result);
+    if (b.option(bool, "present-dawn", "Spike: link the presenter's Dawn device from .local/dawn/<target> (design/gpu-screen.md)") orelse false)
+        present_dawn = pathFromRoot(b, b.fmt(".local/dawn/{s}-{s}-{s}", .{ @tagName(target.result.cpu.arch), @tagName(target.result.os.tag), @tagName(target.result.abi) }));
     // zig build web's: web, the web host's only GUI backend, unless
     // -Dgfx=none leaves graphics out (design/epoch-0/browser-gfx.md).
     const web_gfx: Gfx = if (gfx_opt == .none) .none else .web;
@@ -2062,6 +2097,40 @@ pub fn build(b: *std.Build) void {
         run_engine_tests.step.dependOn(&sign.step);
     }
     test_step.dependOn(&run_engine_tests.step);
+    // The screen cases again with the presenter on its reference device
+    // (design/gpu-screen.md), in a process of their own, since the screen
+    // opens once per process: every flush goes through the presenter's
+    // damage, frames, and readback.
+    if (gfx != .none and gfx != .web) {
+        const present_tests = b.addTest(.{
+            .name = "engines-present",
+            .root_module = engine_tests.root_module,
+            .filters = &.{ "[gfx]", "[headless-screen]", "[gpu-screen]" },
+        });
+        const run_present = b.addRunArtifact(present_tests);
+        // On Dawn's device in a build with it: point VK_ICD_FILENAMES at
+        // lavapipe or SwiftShader where there's no GPU.
+        const pdev = if (present_dawn != null) "dawn" else "ref";
+        run_present.setName(b.fmt("run test engines (presenter, H9_PRESENT={s})", .{pdev}));
+        run_present.setEnvironmentVariable("H9_TEST_ROOT", root);
+        run_present.setEnvironmentVariable("H9_PRESENT", pdev);
+        // SwiftShader where it's installed and nothing else is named:
+        // lavapipe's adapter prints warnings, which fail a test run.
+        const swiftshader = "/opt/swiftshader-llvm-fast/vk_swiftshader_icd.json";
+        if (present_dawn != null and b.graph.environ_map.get("VK_ICD_FILENAMES") == null) {
+            if (std.Io.Dir.cwd().access(b.graph.io, swiftshader, .{})) |_|
+                run_present.setEnvironmentVariable("VK_ICD_FILENAMES", swiftshader)
+            else |_| {}
+        }
+        if (os == .macos and b.graph.host.result.os.tag == .macos) {
+            const sign = b.addSystemCommand(&.{ "codesign", "--force", "--sign", "-", "--entitlements" });
+            sign.addFileArg(b.path("h9.entitlements"));
+            sign.addFileArg(present_tests.getEmittedBin());
+            run_present.step.dependOn(&sign.step);
+        }
+        b.step("present", "Run the screen's engine cases through the presenter (design/gpu-screen.md): on Dawn's device with Dawn built in, else the reference device").dependOn(&run_present.step);
+        test_step.dependOn(&run_present.step);
+    }
     // With hcpu, the engine cases run on each tier: T1 (the default)
     // above, and T0 here (design/epoch-0/hcpu.md).
     if (emu == .hcpu and !no_jit) {

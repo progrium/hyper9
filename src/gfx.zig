@@ -350,6 +350,44 @@ pub const headless = struct {
     }
 };
 
+/// The presenter (design/gpu-screen.md): the native screens reach the
+/// window or the headless screen through a GPU texture, on Dawn's device
+/// with `-Dgpu=dawn` or on the reference device with `H9_PRESENT=ref` in
+/// the environment. Without either, the backend's own flush is used.
+pub const present = struct {
+    const p = struct {
+        extern fn h9_present_active() c_int;
+        extern fn h9_present_device() [*:0]const u8;
+        extern fn h9_present_seq() u64;
+        extern fn h9_present_ref_uploaded() u64;
+    };
+
+    comptime {
+        if (backend == .none or backend == .web) @compileError("h9.gfx.present needs a native build with graphics");
+    }
+
+    /// Whether the presenter has the screen.
+    pub fn active() bool {
+        return p.h9_present_active() != 0;
+    }
+
+    /// The device's name ("dawn" or "ref"), or why there's none.
+    pub fn device() []const u8 {
+        return std.mem.span(p.h9_present_device());
+    }
+
+    /// The sequence number of the last frame presented: 1, 2, ...
+    pub fn seq() u64 {
+        return p.h9_present_seq();
+    }
+
+    /// On the reference device, the bytes uploaded into the screen
+    /// texture so far, which damage keeps to the rows that changed.
+    pub fn refUploaded() u64 {
+        return p.h9_present_ref_uploaded();
+    }
+};
+
 test "without a backend, acquire fails with GfxNotBuilt" {
     if (built) return error.SkipZigTest;
     const Nop = struct {

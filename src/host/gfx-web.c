@@ -12,7 +12,7 @@
  *   executor idles, so the kernel never waits for the canvas.
  * - The page's pointer, keys, size changes and pastes queue up in the
  *   JS host. gfxinput, a kernel process, waits for them with an op
- *   (waitevents) and hands them to absmousetrack, h9_kbdkey and
+ *   (waitevents) and posts them to the input queue (src/kern/input.c) and
  *   screenresize, as the X11 backend's event thread does, so the input
  *   paths run with up set.
  * - /dev/snarf is a buffer here. A paste into the canvas replaces it, and
@@ -53,7 +53,7 @@ IMPORT(gfx_cursor) void js_gfx_cursor(uchar *c);
 
 int h9_task_await(int);
 
-extern void h9_kbdkey(Rune, int);	/* src/kern/dev/gfx.zig */
+#include "input.h"	/* the window's input queue, design/gpu-screen.md */
 
 /* The events gfx_wait returns, four ints each (h9-web.js's GfxEv). */
 enum {
@@ -114,10 +114,10 @@ gfxinput(void *arg)
 		for(e = ev; e < ev+n; e += Evsize)
 			switch(e[0]){
 			case Evkey:
-				h9_kbdkey(e[1], e[2]);
+				h9_input_key(e[1], e[2]);
 				break;
 			case Evmouse:
-				absmousetrack(e[1], e[2], e[3], ticks());
+				h9_input_absmouse(e[1], e[2], e[3], ticks());
 				break;
 			case Evresize:
 				if(e[1] > 0 && e[2] > 0)

@@ -21,6 +21,10 @@
 #include <draw.h>
 #include <memdraw.h>
 #include "screen.h"
+#include "input.h"
+#ifdef H9_PRESENT
+#include "present.h"
+#endif
 
 /*
  * drawterm's cpu.c globals, which the backends read. geometry is X11's
@@ -105,11 +109,31 @@ guiinit(void *arg)
 #ifdef H9_GFX_HEADLESS
 	if(HEADLESS){
 		h9_hl_screeninit();
+#ifdef H9_PRESENT
+		{
+			/* The headless screen through the presenter's offscreen
+			 * texture (design/gpu-screen.md), or flushes go nowhere. */
+			char err[128];
+
+			h9_present_start(Dx(gscreen->r), Dy(gscreen->r), nil, err, sizeof err);
+		}
+#endif
 		return;
 	}
 #endif
 #if defined(H9_GFX_WINDOW) || !defined(H9_GFX_HEADLESS)
 	h9_gui_screeninit();
+#endif
+#if defined(H9_PRESENT) && defined(H9_GFX_WINDOW)
+	{
+		/* The window through the presenter's surface where the
+		 * backend has one (design/gpu-screen.md), or its own flush. */
+		char err[128];
+		void *w;
+
+		if(gscreen != nil && (w = h9_present_window()) != nil)
+			h9_present_start(Dx(gscreen->r), Dy(gscreen->r), w, err, sizeof err);
+	}
 #endif
 }
 
@@ -151,6 +175,12 @@ attachscreen(Rectangle *r, ulong *chan, int *depth, int *width, int *softscreen)
 void
 flushmemscreen(Rectangle r)
 {
+#ifdef H9_PRESENT
+	if(h9_present_active()){
+		h9_present_flush(r);
+		return;
+	}
+#endif
 	SCREEN(flushmemscreen)(r);
 }
 
@@ -158,6 +188,9 @@ void
 screensize(Rectangle r, ulong chan)
 {
 	SCREEN(screensize)(r, chan);
+#ifdef H9_PRESENT
+	h9_present_resize(Dx(r), Dy(r));
+#endif
 }
 
 void
@@ -210,7 +243,18 @@ attachscreen(Rectangle *r, ulong *chan, int *depth, int *width, int *softscreen)
 	return h9_hl_attachscreen(r, chan, depth, width, softscreen);
 }
 
-void flushmemscreen(Rectangle r) { h9_hl_flushmemscreen(r); }
+void
+flushmemscreen(Rectangle r)
+{
+#ifdef H9_PRESENT
+	if(h9_present_active()){
+		h9_present_flush(r);
+		return;
+	}
+#endif
+	h9_hl_flushmemscreen(r);
+}
+
 void screensize(Rectangle r, ulong chan) { h9_hl_screensize(r, chan); }
 void getcolor(ulong i, ulong *r, ulong *g, ulong *b) { h9_hl_getcolor(i, r, g, b); }
 void setcolor(ulong i, ulong r, ulong g, ulong b) { h9_hl_setcolor(i, r, g, b); }
@@ -376,7 +420,7 @@ h9_gfx_mousein(int kind, int x, int y, int b, ulong msec)
 		msec = ticks();
 	switch(kind){
 	case 'A':
-		absmousetrack(x, y, b, msec);
+		h9_input_absmouse(x, y, b, msec);
 		break;
 	case 'a':
 		if((i = gscreen) == nil)
@@ -385,9 +429,9 @@ h9_gfx_mousein(int kind, int x, int y, int b, ulong msec)
 		x = (v >> 31) + i->clipr.min.x;
 		v = (vlong)(uint)y * Dy(i->clipr);
 		y = (v >> 31) + i->clipr.min.y;
-		absmousetrack(x, y, b, msec);
+		h9_input_absmouse(x, y, b, msec);
 		break;
 	default:
-		mousetrack(x, y, b, msec);
+		h9_input_mouse(x, y, b, msec);
 	}
 }

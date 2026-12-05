@@ -84,7 +84,7 @@ A machine with both `--gfx` and `--gpu` can replace what its window shows with a
 
 ## Done criteria
 
-- [ ] Integration: "with -Dgpu=dawn, devdraw's screen reaches the headless screen through the presenter": a draw fixture fills a rectangle, and `gfx.headless.pixels` reads it back.
+- [x] Integration: "with -Dgpu=dawn, devdraw's screen reaches the headless screen through the presenter": a draw fixture fills a rectangle, and `gfx.headless.pixels` reads it back.
 - [ ] Integration: "a Linux WebGPU program claims scanout, renders a color into its ring, presents it, and the headless screen shows it".
 - [ ] Integration: "scanout ends when the claim closes, and devdraw's screen is shown again".
 - [ ] Integration: "a second claim fails with screen in use", and "scanout without --gfx fails with no screen".
@@ -105,3 +105,14 @@ A machine with both `--gfx` and `--gpu` can replace what its window shows with a
 - **Pacing.** Whether `frame` events follow the display's refresh (CVDisplayLink on macOS, DXGI's frame statistics on Windows), or only the presents, and whether a present that arrives before the last one reached the screen replaces it or waits.
 - **HiDPI.** `SCALE` reports the backing scale. Whether scanout always renders in backing pixels, as `--gfx-scale 0` does for devdraw.
 - **Several windows.** One claim takes the whole window, as one screen per process is the rule today. A seamless mode, a host window per guest surface, would need several screens per process first.
+
+## Updates
+
+**2026-12-05, the presenter on the gpu-spike.** Steps 1, 3, and 5 of the Implementation, and the code for step 2's Cocoa surface, are on `gpu-spike`:
+
+- **The presenter is C**, `src/gpu/present.c`, not `present.zig`, since it works on drawterm's `gscreen`, `drawlock`, and `Rectangle` and runs as a kproc. Devices sit behind `H9pdev` in `src/gpu/present.h`: Dawn's, `present-dawn.c`, through `webgpu.h`'s C API, and a reference device, `present-ref.c`, which keeps the texture in host memory, so the damage tracking, frames, sinks, and readback are tested in builds without Dawn. `H9_PRESENT` (`dawn`, `ref`, or `off`) picks one.
+- **Uploads copy from `gscreen` under `drawlock`.** The kproc takes `drawlock` for the copies, once per frame, so a flush only records its rectangle, and no shadow copy of the screen is kept. Up to 16 rectangles are uploaded separately, and more than that become their union.
+- **The headless screen's readback waits for every flush so far** to be presented. `gfx.headless.pixels` reads it from the presenter when the presenter has the screen, so every `[gfx]` case also checks the presenter. `zig build present` runs them through it. With Dawn, they pass on SwiftShader and lavapipe; Dawn's Null backend doesn't execute, so its readback is empty.
+- **The input queue** is `src/kern/input.c`. `gfx-gui.h` renames the backends' `kbdkey`, `absmousetrack`, and `mousetrack` to post to it, and the headless hooks, `/dev/mousein`, `/dev/kbdin`, and the web host's events post to it too.
+- **The Cocoa surface** is `src/host/present-cocoa.m`: a `CAMetalLayer` added as the top sublayer of drawterm's view's layer, found through `[NSApp windows]`. A resize that changes `gscreen`'s size is picked up by the presenter even when the backend doesn't call `screensize` through `gfx.c`. It hasn't run on a Mac yet.
+- **The screen device has its own Dawn instance and adapter**, not the one `#G` uses; sharing them waits for the Dawn server's instance.
