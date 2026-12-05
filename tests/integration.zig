@@ -14968,3 +14968,36 @@ test "a child's ctl takes plan lines, bounded by its parent [plan-format]" {
     try expectIn(r.out, "memory 64M\n");
     try expectIn(r.out, "hi\n0");
 }
+
+// What desktop programs need of the Linux ABI (Chromium, weston, GTK, and
+// SDL), with tests/fixtures/linux/desktop.c.
+
+test "/proc/self/task's link count is 2 plus the threads, as Chromium's zygote checks [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/desktop", "tasklinks" }, "ok tasklinks\n");
+}
+
+test "a netlink route socket is idle after its dump, not hung up [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/desktop", "netlinkidle" }, "ok netlinkidle\n");
+}
+
+test "MSG_DONTWAIT on a blocking Unix socket is EAGAIN when it's empty [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/desktop", "dontwait" }, "ok dontwait\n");
+}
+
+test "mremap grows a shared memfd mapping, as wl_shm_pool.resize does [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/desktop", "mremapshared" }, "ok mremapshared\n");
+}
+
+test "/proc/self/oom_score_adj reads 0 and takes writes [linux-personality]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/desktop", "oomadj" }, "ok oomadj\n");
+}
