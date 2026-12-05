@@ -267,6 +267,7 @@ case "$(uname -s)-$(uname -m)" in
 Linux-x86_64) dawn_target=x86_64-linux-gnu ;;
 Linux-aarch64) dawn_target=aarch64-linux-gnu ;;
 Darwin-arm64) dawn_target=aarch64-macos ;;
+Darwin-x86_64) dawn_target=x86_64-macos ;;
 *) dawn_target= ;;
 esac
 dist=${H9_DAWN_DIST:-/mnt/project-files/gpu-spike}

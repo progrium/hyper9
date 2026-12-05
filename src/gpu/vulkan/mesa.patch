@@ -1,0 +1,50 @@
+diff --git a/meson.build b/meson.build
+index 59d30c8..1005025 100644
+--- a/meson.build
++++ b/meson.build
+@@ -314,6 +314,7 @@ with_nouveau_vk = _vulkan_drivers.contains('nouveau')
+ with_asahi_vk = _vulkan_drivers.contains('asahi')
+ with_gfxstream_vk = _vulkan_drivers.contains('gfxstream')
+ with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
++with_h9_vk = _vulkan_drivers.contains('h9')
+ with_any_vk = _vulkan_drivers.length() != 0
+ 
+ with_llvm = with_llvm \
+diff --git a/meson.options b/meson.options
+index beb2837..541bf31 100644
+--- a/meson.options
++++ b/meson.options
+@@ -195,7 +195,7 @@ option(
+   choices : ['auto', 'amd', 'broadcom', 'freedreno', 'intel', 'intel_hasvk',
+              'panfrost', 'swrast', 'virtio', 'imagination',
+              'microsoft-experimental', 'nouveau', 'asahi', 'gfxstream',
+-             'kosmickrisp', 'all'],
++             'kosmickrisp', 'h9', 'all'],
+   description : 'List of vulkan drivers to build. If this is set to auto ' +
+                 'all drivers applicable to the target OS/architecture ' +
+                 'will be built'
+@@ -923,3 +923,10 @@ option(
+   value : true,
+   description : 'Build panfrost disassemblers. Explicitly setting this option to false will cause the panfrost stack to build without disassemblers. This should be left enabled for distro builds.'
+ )
++
++option(
++  'h9-webgpu',
++  type : 'string',
++  value : 'webgpu_dawn',
++  description : 'pkg-config name of the webgpu.h implementation the h9 Vulkan driver links: webgpu_dawn natively, webgpu_h9 in an h9 guest'
++)
+diff --git a/src/meson.build b/src/meson.build
+index c4dece9..b61a0ad 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -124,6 +124,9 @@ endif
+ if with_kosmickrisp_vk
+   subdir('kosmickrisp')
+ endif
++if with_h9_vk
++  subdir('h9/driver')
++endif
+ if with_gallium
+   subdir('mesa')
+ endif

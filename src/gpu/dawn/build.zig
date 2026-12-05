@@ -13,7 +13,11 @@ pub fn targetDir(t: std.Target) ?[]const u8 {
             .aarch64 => "aarch64-linux-gnu",
             else => null,
         } else null,
-        .macos => if (t.cpu.arch == .aarch64) "aarch64-macos" else null,
+        .macos => switch (t.cpu.arch) {
+            .aarch64 => "aarch64-macos",
+            .x86_64 => "x86_64-macos",
+            else => null,
+        },
         else => null,
     };
 }
@@ -26,7 +30,7 @@ pub const Dawn = struct {
 /// The prebuilt Dawn for the target, or a reason it's missing.
 pub fn find(b: *std.Build, t: std.Target) union(enum) { ok: Dawn, missing: []const u8 } {
     const name = targetDir(t) orelse
-        return .{ .missing = "Dawn is built for Linux (glibc) x86_64 and aarch64, and macOS arm64, only" };
+        return .{ .missing = "Dawn is built for Linux (glibc) x86_64 and aarch64, and macOS arm64 and x86_64, only" };
     const dir = b.pathJoin(&.{ ".local/dawn", name });
     const lib = b.pathJoin(&.{ dir, "lib" });
     b.root.root_dir.handle.access(b.graph.io, b.pathJoin(&.{ lib, "libwebgpu_dawn.a" }), .{}) catch
