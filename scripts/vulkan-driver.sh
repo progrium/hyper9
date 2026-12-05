@@ -5,7 +5,8 @@
 #   scripts/vulkan-driver.sh
 #
 # 1. Dawn at the pin (.local/src/dawn, from `scripts/fetch.sh dawn`),
-#    built shared with its SPIR-V reader, and with src/gpu/vulkan/tint
+#    with src/gpu/vulkan/tint/tint.patch applied, built shared with its
+#    SPIR-V reader, and with src/gpu/vulkan/tint
 #    (libh9_tint.so, Tint's SPIR-V to WGSL behind a C API) added to its
 #    CMake tree, into .local/vulkan-driver/dawn.
 # 2. Mesa at the pin (MESA_REV) in .local/src/mesa, with
@@ -32,6 +33,11 @@ dawn="$H9_LOCAL/src/dawn"
 [ -d "$dawn/third_party/abseil-cpp" ] || { echo "vulkan-driver: run scripts/fetch.sh dawn first" >&2; exit 1; }
 out="$H9_LOCAL/vulkan-driver"
 mkdir -p "$out/pc"
+
+# Tint fixes h9 carries (src/gpu/vulkan/tint/tint.patch), applied to
+# a clean copy of the files they touch.
+git -C "$dawn" checkout -q -- src/tint/lang/core/ir/validator src/tint/lang/spirv/reader
+git -C "$dawn" apply "$H9_ROOT/src/gpu/vulkan/tint/tint.patch"
 
 dout="$out/dawn"
 cmake -S "$dawn" -B "$dout" -G Ninja -DCMAKE_BUILD_TYPE=Release \

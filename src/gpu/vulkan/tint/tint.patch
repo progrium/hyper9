@@ -1,0 +1,118 @@
+diff --git a/src/tint/lang/core/ir/validator/validator.h b/src/tint/lang/core/ir/validator/validator.h
+index f89409800..d9173bdfb 100644
+--- a/src/tint/lang/core/ir/validator/validator.h
++++ b/src/tint/lang/core/ir/validator/validator.h
+@@ -268,7 +268,7 @@ class Validator {
+         impl(ctx, type, attr);
+         tint::Switch(
+             type, [&](const core::type::Struct* s) { WalkStructMembers(ctx, s, impl); },
+-            [&](const core::type::Array* a) { WalkArrayElements(ctx, a, impl); });
++            [&](const core::type::Array* a) { WalkArrayElements(ctx, a, attr, impl); });
+     }
+ 
+     /// Helper that walks the members of a struct, called from WalkTypeAndMembers and its helpers
+@@ -287,8 +287,14 @@ class Validator {
+     /// @param arr the array to walk the element type of
+     /// @param impl an impl function to be run, see WalkTypeAndMembers for details
+     template <typename CTX, typename IMPL>
+-    void WalkArrayElements(CTX& ctx, const core::type::Array* arr, IMPL&& impl) {
+-        WalkTypeAndMembers(ctx, arr->ElemType(), IOAttributes{}, impl);
++    void WalkArrayElements(CTX& ctx,
++                           const core::type::Array* arr,
++                           const IOAttributes& attr,
++                           IMPL&& impl) {
++        // The elements of an IO array share its interpolation.
++        IOAttributes elem{};
++        elem.interpolation = attr.interpolation;
++        WalkTypeAndMembers(ctx, arr->ElemType(), elem, impl);
+     }
+ 
+     /// @returns true if @p type is a subgroup matrix or contains one (through structs, arrays, or
+diff --git a/src/tint/lang/core/ir/validator/validator_instructions.cc b/src/tint/lang/core/ir/validator/validator_instructions.cc
+index 347fb5ad4..aad3e2936 100644
+--- a/src/tint/lang/core/ir/validator/validator_instructions.cc
++++ b/src/tint/lang/core/ir/validator/validator_instructions.cc
+@@ -83,8 +83,14 @@ void WalkStructMembers(CTX& ctx, const core::type::Struct* str, IMPL&& impl) {
+ /// @param arr the array to walk the element type of
+ /// @param impl an impl function to be run, see WalkTypeAndMembers for details
+ template <typename CTX, typename IMPL>
+-void WalkArrayElements(CTX& ctx, const core::type::Array* arr, IMPL&& impl) {
+-    WalkTypeAndMembers(ctx, arr->ElemType(), IOAttributes{}, impl);
++void WalkArrayElements(CTX& ctx,
++                       const core::type::Array* arr,
++                       const IOAttributes& attr,
++                       IMPL&& impl) {
++    // The elements of an IO array share its interpolation.
++    IOAttributes elem{};
++    elem.interpolation = attr.interpolation;
++    WalkTypeAndMembers(ctx, arr->ElemType(), elem, impl);
+ }
+ 
+ /// Helper for walking a type that maybe a struct, calling an impl function for the type and each of
+@@ -102,7 +108,7 @@ void WalkTypeAndMembers(CTX& ctx,
+     impl(ctx, type, attr);
+     tint::Switch(
+         type, [&](const core::type::Struct* s) { WalkStructMembers(ctx, s, impl); },
+-        [&](const core::type::Array* a) { WalkArrayElements(ctx, a, impl); });
++        [&](const core::type::Array* a) { WalkArrayElements(ctx, a, attr, impl); });
+ }
+ 
+ /// @returns the parent block of @p block
+diff --git a/src/tint/lang/spirv/reader/lower/shader_io.cc b/src/tint/lang/spirv/reader/lower/shader_io.cc
+index 490cc8af8..67537e792 100644
+--- a/src/tint/lang/spirv/reader/lower/shader_io.cc
++++ b/src/tint/lang/spirv/reader/lower/shader_io.cc
+@@ -402,15 +402,9 @@ struct State {
+ 
+         while (!worklist.IsEmpty()) {
+             auto* inst = worklist.Pop();
+-            if (auto* store = inst->As<core::ir::Store>()) {
+-                auto* constant = store->From()->As<core::ir::Constant>();
+-                if (!constant) {
+-                    return Failure{"store to point_size is not a constant"};
+-                }
+-                TINT_ASSERT(constant->Type()->Is<core::type::F32>());
+-                if (constant->Value()->ValueAs<f32>() != 1.0f) {
+-                    return Failure{"store to point_size is not 1.0"};
+-                }
++            if (inst->Is<core::ir::Store>()) {
++                // h9: any value is fine. The variable becomes a private that WGSL never
++                // outputs, and a point size range of [1, 1] clamps every size to 1.
+             } else if (inst->Is<core::ir::Load>()) {
+                 // Load instructions are OK.
+             } else if (auto* let = inst->As<core::ir::Let>()) {
+diff --git a/src/tint/lang/spirv/reader/parser/parser.cc b/src/tint/lang/spirv/reader/parser/parser.cc
+index bc9906357..6590d38ae 100644
+--- a/src/tint/lang/spirv/reader/parser/parser.cc
++++ b/src/tint/lang/spirv/reader/parser/parser.cc
+@@ -4864,6 +4864,7 @@ class Parser {
+         std::optional<uint32_t> binding;
+         core::Access access_mode = core::Access::kUndefined;
+         core::IOAttributes io_attributes;
++        uint32_t component = 0;
+         auto interpolation = [&]() -> core::Interpolation& {
+             // Create the interpolation field with the default values on first call.
+             if (!io_attributes.interpolation.has_value()) {
+@@ -4904,6 +4905,11 @@ class Parser {
+                 case spv::Decoration::Location:
+                     io_attributes.location = deco->GetSingleWordOperand(2);
+                     break;
++                case spv::Decoration::Component:
++                    // h9: carried in the location, as component * 1024 + location, for
++                    // h9_tint's PackLocations to take out again.
++                    component = deco->GetSingleWordOperand(2);
++                    break;
+                 case spv::Decoration::NoPerspective:
+                     interpolation().type = core::InterpolationType::kLinear;
+                     break;
+@@ -4931,6 +4937,10 @@ class Parser {
+             }
+         }
+ 
++        if (component && io_attributes.location.has_value()) {
++            io_attributes.location = component * 1024 + *io_attributes.location;
++        }
++
+         if (io_attributes.interpolation.has_value()) {
+             // WGSL requires that '@interpolate(flat)' needs to be paired with '@location', however
+             // SPIR-V requires all fragment shader integer Inputs are 'flat'. If the decorations do

@@ -5,12 +5,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <map>
 #include <vector>
 
 #include "src/tint/api/tint.h"
 #include "src/tint/lang/core/ir/access.h"
 #include "src/tint/lang/core/ir/builder.h"
 #include "src/tint/lang/core/ir/let.h"
+#include "src/tint/lang/core/ir/return.h"
+#include "src/tint/lang/core/ir/construct.h"
+#include "src/tint/lang/core/type/vector.h"
 #include "src/tint/lang/core/ir/user_call.h"
 #include "src/tint/lang/core/ir/var.h"
 #include "src/tint/lang/core/type/pointer.h"
@@ -115,6 +119,149 @@ void StorageUniforms(core::ir::Module& mod, const uint32_t* bps, uint32_t count)
     }
 }
 
+// Vulkan packs several variables into one location with Component
+// decorations, and lets a vertex shader write more of a location than
+// the fragment shader reads. WebGPU wants one variable per location, of
+// the same type in both stages. The reader carries a variable's component
+// in its location, as component * 1024 + location. Every vertex output
+// and fragment input location becomes a vec4 of its scalar type, holding
+// each variable at its components, so the stages always agree. Vertex
+// inputs and fragment outputs only get their location back.
+void PackLocations(core::ir::Module& mod) {
+    core::ir::Builder b(mod);
+    auto& ty = mod.Types();
+    auto loc_of = [](uint32_t loc) { return loc % 1024; };
+    auto comp_of = [](uint32_t loc) { return loc / 1024; };
+    auto width = [](const core::type::Type* t) {
+        auto* v = t->As<core::type::Vector>();
+        return v ? v->Width() : 1u;
+    };
+
+    for (auto* fn : mod.functions) {
+        if (!fn->IsEntryPoint()) continue;
+
+        // Inputs.
+        Vector<core::ir::FunctionParam*, 8> params;
+        std::map<uint32_t, core::ir::FunctionParam*> packed;
+        std::vector<std::pair<core::ir::FunctionParam*, core::ir::FunctionParam*>> moved;
+        for (auto* p : fn->Params()) {
+            auto loc = p->Attributes().location;
+            if (!loc) {
+                params.Push(p);
+                continue;
+            }
+            if (!fn->IsFragment()) {
+                p->SetLocation(loc_of(*loc));
+                params.Push(p);
+                continue;
+            }
+            auto& np = packed[loc_of(*loc)];
+            if (!np) {
+                np = b.FunctionParam(ty.vec4(p->Type()->DeepestElement()));
+                auto attrs = p->Attributes();
+                attrs.location = loc_of(*loc);
+                np->SetAttributes(attrs);
+                params.Push(np);
+            }
+            moved.push_back({p, np});
+        }
+        if (!moved.empty()) {
+            auto* front = fn->Block()->Front();
+            for (auto& [p, np] : moved) {
+                uint32_t c = comp_of(*p->Attributes().location), n = width(p->Type());
+                b.InsertBefore(front, [&] {
+                    core::ir::Value* v;
+                    if (n == 1) {
+                        v = b.Access(p->Type(), np, b.Constant(core::u32(c)));
+                    } else {
+                        Vector<uint32_t, 4> idx;
+                        for (uint32_t k = 0; k < n; k++) idx.Push(c + k);
+                        v = b.Swizzle(p->Type(), np, idx);
+                    }
+                    p->ReplaceAllUsesWith(v);
+                });
+            }
+            fn->SetParams(params);
+        }
+
+        // Outputs.
+        auto* str = fn->ReturnType()->As<core::type::Struct>();
+        if (!str) {
+            if (auto loc = fn->ReturnLocation()) fn->SetReturnLocation(loc_of(*loc));
+            continue;
+        }
+        bool any = false;
+        for (auto* m : str->Members()) any |= m->Attributes().location.has_value();
+        if (!any) continue;
+        if (!fn->IsVertex()) {
+            for (auto* m : str->Members()) {
+                if (auto loc = m->Attributes().location)
+                    const_cast<core::type::StructMember*>(m)->SetLocation(loc_of(*loc));
+            }
+            continue;
+        }
+
+        // A new member for each builtin and each location, in that order.
+        Vector<core::type::Manager::StructMemberDesc, 8> descs;
+        std::map<uint32_t, uint32_t> slot;  // location -> new member index
+        std::vector<const core::type::Type*> elems;
+        for (auto* m : str->Members()) {
+            auto loc = m->Attributes().location;
+            if (!loc) {
+                descs.Push({m->Name(), m->Type(), m->Attributes()});
+                elems.push_back(nullptr);
+                continue;
+            }
+            if (slot.count(loc_of(*loc))) continue;
+            slot[loc_of(*loc)] = descs.Length();
+            auto attrs = m->Attributes();
+            attrs.location = loc_of(*loc);
+            descs.Push({mod.symbols.New(), ty.vec4(m->Type()->DeepestElement()), attrs});
+            elems.push_back(m->Type()->DeepestElement());
+        }
+        auto* ns = ty.Struct(mod.symbols.New(), descs);
+        fn->SetReturnType(ns);
+
+        for (auto* inst = fn->Block()->Front(); inst; inst = inst->next) {
+            auto* ret = inst->As<core::ir::Return>();
+            if (!ret || !ret->Value()) continue;
+            auto* v = ret->Value();
+            b.InsertBefore(ret, [&] {
+                std::vector<std::vector<core::ir::Value*>> comps(descs.Length());
+                Vector<core::ir::Value*, 8> args;
+                args.Resize(descs.Length());
+                uint32_t bi = 0;
+                for (auto* m : str->Members()) {
+                    auto loc = m->Attributes().location;
+                    auto* mv = b.Access(m->Type(), v, b.Constant(core::u32(m->Index())));
+                    if (!loc) {
+                        while (elems[bi]) bi++;
+                        args[bi++] = mv;
+                        continue;
+                    }
+                    uint32_t i = slot[loc_of(*loc)], c = comp_of(*loc), n = width(m->Type());
+                    if (n == 4) {
+                        args[i] = mv;
+                        continue;
+                    }
+                    auto& cs = comps[i];
+                    if (cs.empty()) cs.assign(4, b.Zero(elems[i]));
+                    for (uint32_t k = 0; k < n && c + k < 4; k++)
+                        cs[c + k] = n == 1 ? mv
+                                           : b.Access(elems[i], mv, b.Constant(core::u32(k)));
+                }
+                for (auto& [loc, i] : slot)
+                    if (!args[i]) args[i] = b.Construct(descs[i].type, comps[i][0], comps[i][1], comps[i][2],
+                                          comps[i][3]);
+                ret->SetValue(b.Construct(ns, args));
+            });
+        }
+        // The old struct stays as a value type: take its IO attributes off.
+        for (auto* m : str->Members())
+            const_cast<core::type::StructMember*>(m)->ResetAttributes();
+    }
+}
+
 // Makes the vertex outputs at the locations in `mask` flat.
 void FlatOutputs(core::ir::Module& mod, uint32_t mask) {
     core::Interpolation flat{core::InterpolationType::kFlat, core::InterpolationSampling::kUndefined};
@@ -208,6 +355,7 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(cons
         out->error = Dup("spirv: " + ir.Failure().reason);
         return -1;
     }
+    PackLocations(ir.Get());
     if (flags & H9_TINT_FLIP_Y) FlipY(ir.Get());
     if (opts->flat_outputs) FlatOutputs(ir.Get(), opts->flat_outputs);
     if (opts->storage_uniform_count)
