@@ -340,20 +340,23 @@ surfaces, shells, and output, `render.c` the WebGPU renderer and scanout,
 `gpubuf.c` is `h9_gpu_buffer_v1`, whose XML is
 `src/h9wl/protocol/h9-gpu-buffer-v1.xml`.
 
-`scripts/fetch.sh gui` makes h9wl's Linux root, `.local/linux/gui-amd64`:
-the amd64 Alpine root with Wayland's and xkbcommon's libraries and headers,
-Xwayland, and xterm unpacked over a copy of it, pinned in
-`GUI_AMD64_PKGS`. `zig build h9wl` builds `h9wl` and its test clients
-`wlfill` (a `wl_shm` window that reports its input and clipboard) and
-`wlgpu` (two exported textures through `h9_gpu_buffer_v1`) for amd64 musl
-against that root and `zig build gpu-client`'s `libwebgpu_h9.so` (or
-`-Dgpu-client=DIR`), into `zig-out/h9wl/amd64-musl/` beside a copy of the
-library, and the layer `zig-out/h9wl/h9wl-amd64-musl.tar.gz`. `zig build
-present` on a `-Dgpu=dawn` build runs its cases, tagged
-`[wayland-compositor]`, on the headless screen, when that directory and
-the root are there; the `h9_gpu_buffer_v1` case needs SwiftShader, as
-gpu-sharing's does, which `zig build present` picks when
-`VK_ICD_FILENAMES` isn't set:
+`scripts/fetch.sh gui` makes h9wl's Linux roots, `.local/linux/gui-amd64`
+and `gui-arm64`: each Alpine root with Wayland's and xkbcommon's libraries
+and headers, Xwayland, and xterm unpacked over a copy of it, pinned in
+`GUI_AMD64_PKGS` and `GUI_ARM64_PKGS`. `zig build h9wl` builds `h9wl` and
+its test clients `wlfill` (a `wl_shm` window that reports its input and
+clipboard) and `wlgpu` (two exported textures through `h9_gpu_buffer_v1`)
+for amd64 and arm64 musl against those roots and `zig build gpu-client`'s
+`libwebgpu_h9.so` (or `-Dgpu-client=DIR` and `-Dgpu-client-arm64=DIR`),
+into `zig-out/h9wl/amd64-musl/` and `arm64-musl/` beside a copy of the
+library, and the layers `zig-out/h9wl/h9wl-amd64-musl.tar.gz` and
+`h9wl-arm64-musl.tar.gz`. `zig build present` on a `-Dgpu=dawn` build runs
+its cases, tagged `[wayland-compositor]`, on the headless screen, for the
+host's architecture (amd64 with sud on x86_64 Linux, arm64 on the
+hypervisor on arm64 hosts), when that directory and the root are there;
+the `h9_gpu_buffer_v1` case needs SwiftShader on Linux, as gpu-sharing's
+does, which `zig build present` picks when `VK_ICD_FILENAMES` isn't set,
+and skips on macOS, which has no texture sharing yet:
 
 ```sh
 scripts/fetch.sh gui
@@ -366,7 +369,7 @@ Dawn's static library and the host's libwayland-server, where
 `--offscreen --dump FILE.ppm` shows what it draws, and Weston's demo
 clients and Xwayland can connect to it. `H9WL_DEBUG=1` logs uploads and
 scanout events, and a crash prints the faulting address's offset in
-`h9wl`, for `addr2line -e zig-out/h9wl/amd64-musl/h9wl`.
+`h9wl`, for `addr2line -e zig-out/h9wl/amd64-musl/h9wl` (or `arm64-musl`).
 
 ### Wine
 

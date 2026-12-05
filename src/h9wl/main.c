@@ -1094,7 +1094,13 @@ void focus_toplevel(struct xdgsurf *x) {
 // the program counter less the executable's load address.
 static void crashed(int sig, siginfo_t *si, void *uc) {
 	ucontext_t *u = uc;
+#if defined(__x86_64__)
 	uintptr_t pc = (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
+#elif defined(__aarch64__)
+	uintptr_t pc = (uintptr_t)u->uc_mcontext.pc;
+#else
+	uintptr_t pc = 0;
+#endif
 	extern char __executable_start;
 	char buf[160];
 	int n = snprintf(buf, sizeof buf, "h9wl: signal %d at %p, pc %#lx (offset %#lx)\n", sig, si->si_addr, (unsigned long)pc,

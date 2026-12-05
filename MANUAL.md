@@ -2067,8 +2067,9 @@ guest ([wayland-compositor](design/wayland-compositor.md)), gives Linux
 programs windows in the `--gfx` window: it composites on the host's GPU
 through `#G`, claims the window with scanout, and takes the pointer and
 keys from `/9/dev/mouse` and `/9/dev/kbd` and the clipboard from
-`/9/dev/snarf`. `zig build h9wl` builds it for amd64 musl, and a layer
-to unpack over a Linux root, `zig-out/h9wl/h9wl-amd64-musl.tar.gz`, with
+`/9/dev/snarf`. `zig build h9wl` builds it for amd64 and arm64 musl, and
+a layer for each to unpack over a Linux root,
+`zig-out/h9wl/h9wl-amd64-musl.tar.gz` and `h9wl-arm64-musl.tar.gz`, with
 `/usr/bin/h9wl` and `/usr/lib/libwebgpu_h9.so`; the root needs Wayland's
 server library, xkbcommon, and xkeyboard-config (on Alpine, `apk add
 wayland-libs-server libxkbcommon xkeyboard-config`, and `xwayland` for X11
@@ -2080,6 +2081,9 @@ h9 --gfx --gpu --dir .local/linux/gui-amd64:#L --cwd zig-out/h9wl/amd64-musl \
   /bin/sh -c 'export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR;
     /mnt/term/cwd/h9wl --xwayland -- xterm'
 ```
+
+On an arm64 host (a Mac, or arm64 Linux with KVM), use `gui-arm64` and
+`zig-out/h9wl/arm64-musl`, which run on the hypervisor.
 
 - Windows float, in the order they were opened; clicking one raises it,
   and h9wl draws a title bar for programs that ask for one

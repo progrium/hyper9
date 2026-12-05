@@ -2169,8 +2169,9 @@ pub fn build(b: *std.Build) void {
         run_present.setEnvironmentVariable("H9_TEST_ROOT", root);
         run_present.setEnvironmentVariable("H9_PRESENT", pdev);
         // h9wl's cases (design/wayland-compositor.md) run zig build h9wl's
-        // output in scripts/fetch.sh gui's root, when both are there.
-        run_present.setEnvironmentVariable("H9_TEST_H9WL", pathFromRoot(b, "zig-out/h9wl/amd64-musl"));
+        // output for the host's architecture (zig-out/h9wl/<arch>-musl) in
+        // scripts/fetch.sh gui's root, when both are there.
+        run_present.setEnvironmentVariable("H9_TEST_H9WL", pathFromRoot(b, "zig-out/h9wl"));
         run_present.setEnvironmentVariable("H9_TEST_LINUX_ROOT", pathFromRoot(b, ".local/linux"));
         // SwiftShader where it's installed and nothing else is named:
         // lavapipe's adapter prints warnings, which fail a test run.
