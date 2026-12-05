@@ -66,6 +66,16 @@ VK_DEFINE_HANDLE_CASTS(h9_instance, vk.base, VkInstance, VK_OBJECT_TYPE_INSTANCE
  * read-only storage buffers. */
 #define H9_STORAGE_UNIFORMS 4
 
+/* h9_rewrite_indices's modes, and its shader's. */
+enum h9_rewrite {
+   H9_REWRITE_TRI_LIST_LAST = 1,
+   H9_REWRITE_TRI_STRIP_LAST,
+   H9_REWRITE_TRI_FAN_FIRST,
+   H9_REWRITE_TRI_FAN_LAST,
+   H9_REWRITE_LINE_LIST_LAST,
+   H9_REWRITE_LINE_STRIP_LAST,
+};
+
 struct h9_shader_layout {
    uint32_t samplers[256], sampler_count;
    uint32_t storage_uniforms[128], storage_uniform_count;
@@ -104,6 +114,9 @@ struct h9_device {
    /* Built-in shaders for clears and blits. */
    WGPUShaderModule blit_module;
    struct hash_table *blit_pipelines;
+   /* h9_rewrite_indices's, made at first use. */
+   WGPUComputePipeline rewrite_pipeline;
+   WGPUBindGroupLayout rewrite_bgl;
    bool lost;
 };
 VK_DEFINE_HANDLE_CASTS(h9_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -274,6 +287,9 @@ struct h9_pipeline {
    uint32_t vbuf_count;
    uint32_t vbuf_strides[H9_MAX_VBUFS];
    VkPrimitiveTopology topology;
+   /* Draws whose indices h9_rewrite_indices rewrites, for triangle fans
+    * and the last vertex provoking: H9_REWRITE_*, or 0. */
+   uint32_t rewrite;
    bool primitive_restart;
    uint64_t dynamic;  /* bits of VkDynamicState that WebGPU bakes in */
    VkViewport viewport;

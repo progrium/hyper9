@@ -227,8 +227,10 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_spirv_to_wgsl(cons
     snprintf(out->entry_point, sizeof(out->entry_point), "%s", name.c_str());
     for (auto& v : ep.output_variables)
         if (v.attributes.location) out->output_locations |= 1u << *v.attributes.location;
-    for (auto& v : ep.input_variables)
+    for (auto& v : ep.input_variables) {
+        if (v.interpolation_type == inspector::InterpolationType::kFlat) out->flat_inputs = 1;
         if (v.attributes.location) out->input_locations |= 1u << *v.attributes.location;
+    }
     if (ep.workgroup_size) {
         out->workgroup_size[0] = ep.workgroup_size->x;
         out->workgroup_size[1] = ep.workgroup_size->y;

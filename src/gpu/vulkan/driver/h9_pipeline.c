@@ -994,6 +994,36 @@ h9_create_graphics(struct h9_device *dev, const VkGraphicsPipelineCreateInfo *ci
    p->primitive_restart = ia && ia->primitiveRestartEnable;
    d->primitive = (WGPUPrimitiveState)WGPU_PRIMITIVE_STATE_INIT;
    d->primitive.topology = h9_topology(p->topology);
+   /* WebGPU has no triangle fans, and its flat inputs take the first
+    * vertex's value. Fans, and with the last vertex provoking, lists and
+    * strips whose fragment shader has flat inputs, draw from indices
+    * h9_rewrite_indices makes, as lists. */
+   const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT *pv =
+      rs ? vk_find_struct_const(rs->pNext, PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT) : NULL;
+   bool last = pv && pv->provokingVertexMode == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT && fres.flat_inputs;
+   switch (p->topology) {
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+      p->rewrite = last ? H9_REWRITE_TRI_FAN_LAST : H9_REWRITE_TRI_FAN_FIRST;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+      p->rewrite = last ? H9_REWRITE_TRI_LIST_LAST : 0;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+      p->rewrite = last ? H9_REWRITE_TRI_STRIP_LAST : 0;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+      p->rewrite = last ? H9_REWRITE_LINE_LIST_LAST : 0;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+      p->rewrite = last ? H9_REWRITE_LINE_STRIP_LAST : 0;
+      break;
+   default:
+      break;
+   }
+   if (p->rewrite == H9_REWRITE_TRI_STRIP_LAST)
+      d->primitive.topology = WGPUPrimitiveTopology_TriangleList;
+   if (p->rewrite == H9_REWRITE_LINE_STRIP_LAST)
+      d->primitive.topology = WGPUPrimitiveTopology_LineList;
    bool discard = rs && rs->rasterizerDiscardEnable;
    if (rs) {
       d->primitive.frontFace = rs->frontFace == VK_FRONT_FACE_CLOCKWISE ? WGPUFrontFace_CW : WGPUFrontFace_CCW;

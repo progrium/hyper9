@@ -85,6 +85,7 @@ struct h9_tint_result {
    struct h9_tint_override *overrides;
    uint32_t override_count;
    uint32_t immediate_size;
+   uint32_t flat_inputs;       /* fragment: some input is flat-interpolated */
 };
 
 #define H9_TINT_FLIP_Y 1u

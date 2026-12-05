@@ -302,7 +302,8 @@ h9_get_features(const struct h9_physical_device *pdev, struct vk_features *f)
       .textureCompressionBC = pdev->has_bc,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
-      .vertexPipelineStoresAndAtomics = true,
+      /* WebGPU allows no storage writes from vertex shaders. */
+      .vertexPipelineStoresAndAtomics = false,
       .fragmentStoresAndAtomics = true,
       .shaderTessellationAndGeometryPointSize = false,
       .shaderImageGatherExtended = true,
@@ -328,6 +329,11 @@ h9_get_features(const struct h9_physical_device *pdev, struct vk_features *f)
       .protectedMemory = false,
       .samplerYcbcrConversion = false,
       .shaderDrawParameters = false,
+
+      /* VK_EXT_provoking_vertex: the last vertex provokes by rewriting
+       * the draw's indices (h9_rewrite_indices). */
+      .provokingVertexLast = true,
+      .transformFeedbackPreservesProvokingVertex = false,
    };
 }
 
@@ -353,6 +359,8 @@ h9_get_properties(const struct h9_physical_device *pdev, struct vk_properties *p
       .maxUniformBufferRange = (uint32_t)MIN2(l->maxUniformBufferBindingSize, UINT32_MAX),
       .maxStorageBufferRange = (uint32_t)MIN2(l->maxStorageBufferBindingSize, UINT32_MAX),
       .maxPushConstantsSize = H9_MAX_PUSH,
+      .provokingVertexModePerPipeline = true,
+      .transformFeedbackPreservesTriangleFanProvokingVertex = false,
       .maxMemoryAllocationCount = 4096,
       .maxSamplerAllocationCount = 4000,
       .bufferImageGranularity = 1,
@@ -561,6 +569,7 @@ h9_physical_device_try_create(struct h9_instance *instance)
       .EXT_depth_clip_enable = false,
       .EXT_private_data = true,
       .EXT_host_query_reset = true,
+      .EXT_provoking_vertex = true,
    };
 
    h9_get_features(pdev, &pdev->vk.supported_features);
@@ -785,6 +794,10 @@ h9_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (dev->blit_module)
       wgpuShaderModuleRelease(dev->blit_module);
    wgpuBindGroupLayoutRelease(dev->empty_bgl);
+   if (dev->rewrite_pipeline) {
+      wgpuComputePipelineRelease(dev->rewrite_pipeline);
+      wgpuBindGroupLayoutRelease(dev->rewrite_bgl);
+   }
    wgpuBufferRelease(dev->dummy_buffer);
    wgpuQueueRelease(dev->q);
    wgpuDeviceDestroy(dev->dev);
@@ -901,8 +914,9 @@ h9_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pCreateInfo,
    bd.size = buf->wsize;
    bd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
    VkBufferUsageFlags2KHR u = buf->vk.usage;
+   /* Storage too, for h9_rewrite_indices to read. */
    if (u & VK_BUFFER_USAGE_INDEX_BUFFER_BIT)
-      bd.usage |= WGPUBufferUsage_Index;
+      bd.usage |= WGPUBufferUsage_Index | WGPUBufferUsage_Storage;
    if (u & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
       bd.usage |= WGPUBufferUsage_Vertex;
    if (u & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)

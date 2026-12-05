@@ -773,6 +773,144 @@ h9_close_compute(struct h9_exec *x)
    }
 }
 
+/* Index rewriting, for what WebGPU's primitives can't draw directly
+ * (enum h9_rewrite): a compute pass between two halves of the render
+ * pass turns the draw's indices, or its vertex numbers when it isn't
+ * indexed, into a list whose primitives start with Vulkan's provoking
+ * vertex, keeping their winding. Primitive restart isn't honored in
+ * the strips and fans it rewrites, nor are indirect draws rewritten. */
+static const char h9_rewrite_wgsl[] =
+   "struct P { first : u32, prims : u32, mode : u32, kind : u32 }\n"
+   "var<immediate> p : P;\n"
+   "@group(0) @binding(0) var<storage, read> src : array<u32>;\n"
+   "@group(0) @binding(1) var<storage, read_write> dst : array<u32>;\n"
+   "fn idx(i : u32) -> u32 {\n"
+   "  let j = p.first + i;\n"
+   "  if (p.kind == 0u) { return j; }\n"
+   "  if (p.kind == 2u) { return src[j]; }\n"
+   "  let w = src[j / 2u];\n"
+   "  return select(w & 0xffffu, w >> 16u, (j & 1u) == 1u);\n"
+   "}\n"
+   "fn tri(t : u32, a : u32, b : u32, c : u32) {\n"
+   "  dst[3u * t] = idx(a); dst[3u * t + 1u] = idx(b); dst[3u * t + 2u] = idx(c);\n"
+   "}\n"
+   "@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g : vec3u) {\n"
+   "  let t = g.x + g.y * 4194304u;\n"
+   "  if (t >= p.prims) { return; }\n"
+   "  switch p.mode {\n"
+   "    case 1u: { tri(t, 3u * t + 2u, 3u * t, 3u * t + 1u); }\n"
+   "    case 2u: { if ((t & 1u) == 0u) { tri(t, t + 2u, t, t + 1u); } else { tri(t, t + 2u, t + 1u, t); } }\n"
+   "    case 3u: { tri(t, t + 1u, t + 2u, 0u); }\n"
+   "    case 4u: { tri(t, t + 2u, 0u, t + 1u); }\n"
+   "    case 5u: { dst[2u * t] = idx(2u * t + 1u); dst[2u * t + 1u] = idx(2u * t); }\n"
+   "    default: { dst[2u * t] = idx(t + 1u); dst[2u * t + 1u] = idx(t); }\n"
+   "  }\n"
+   "}\n";
+
+static WGPUComputePipeline
+h9_rewrite_pipeline(struct h9_device *dev)
+{
+   if (dev->rewrite_pipeline)
+      return dev->rewrite_pipeline;
+   WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+   src.code = h9_sv(h9_rewrite_wgsl);
+   WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+   md.nextInChain = &src.chain;
+   WGPUShaderModule mod = wgpuDeviceCreateShaderModule(dev->dev, &md);
+
+   WGPUBindGroupLayoutEntry e[2] = { WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT };
+   e[0].binding = 0;
+   e[0].visibility = WGPUShaderStage_Compute;
+   e[0].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+   e[1].binding = 1;
+   e[1].visibility = WGPUShaderStage_Compute;
+   e[1].buffer.type = WGPUBufferBindingType_Storage;
+   WGPUBindGroupLayoutDescriptor bd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+   bd.entryCount = 2;
+   bd.entries = e;
+   dev->rewrite_bgl = wgpuDeviceCreateBindGroupLayout(dev->dev, &bd);
+   WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+   pld.bindGroupLayoutCount = 1;
+   pld.bindGroupLayouts = &dev->rewrite_bgl;
+   pld.immediateSize = 16;
+   WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(dev->dev, &pld);
+
+   WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+   cd.layout = pl;
+   cd.compute.module = mod;
+   cd.compute.entryPoint = h9_sv("main");
+   dev->rewrite_pipeline = wgpuDeviceCreateComputePipeline(dev->dev, &cd);
+   wgpuPipelineLayoutRelease(pl);
+   wgpuShaderModuleRelease(mod);
+   return dev->rewrite_pipeline;
+}
+
+/* Draws `count` vertices or indices (from `first`) through a rewritten
+ * index list. */
+static void
+h9_rewrite_draw(struct h9_exec *x, bool indexed, uint32_t count, uint32_t instances,
+                uint32_t first, int32_t vertex_offset, uint32_t first_instance)
+{
+   struct h9_pipeline *p = x->pipeline[0];
+   uint32_t prims, per;
+   switch (p->rewrite) {
+   case H9_REWRITE_TRI_LIST_LAST: prims = count / 3; per = 3; break;
+   case H9_REWRITE_LINE_LIST_LAST: prims = count / 2; per = 2; break;
+   case H9_REWRITE_LINE_STRIP_LAST: prims = count >= 2 ? count - 1 : 0; per = 2; break;
+   default: prims = count >= 3 ? count - 2 : 0; per = 3; break;
+   }
+   if (!prims || !instances || (indexed && !x->ibuf))
+      return;
+
+   struct h9_device *dev = x->dev;
+   WGPUComputePipeline cp = h9_rewrite_pipeline(dev);
+   WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+   bd.size = (uint64_t)prims * per * 4;
+   bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_Index;
+   WGPUBuffer out = wgpuDeviceCreateBuffer(dev->dev, &bd);
+
+   uint32_t imm[4] = { first, prims, p->rewrite, 0 };
+   WGPUBindGroupEntry be[2] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
+   be[0].binding = 0;
+   be[0].buffer = dev->dummy_buffer;
+   be[0].size = 256;
+   if (indexed) {
+      uint32_t isize = x->itype == VK_INDEX_TYPE_UINT32 ? 4 : 2;
+      imm[0] = (uint32_t)(x->ibuf_offset / isize) + first;
+      imm[3] = isize == 4 ? 2 : 1;
+      be[0].buffer = x->ibuf->buf;
+      be[0].size = x->ibuf->wsize;
+   }
+   be[1].binding = 1;
+   be[1].buffer = out;
+   be[1].size = bd.size;
+   WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+   bgd.layout = dev->rewrite_bgl;
+   bgd.entryCount = 2;
+   bgd.entries = be;
+   WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev->dev, &bgd);
+
+   h9_end_passes(x);
+   WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+   WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(x->enc, &cd);
+   wgpuComputePassEncoderSetPipeline(c, cp);
+   wgpuComputePassEncoderSetBindGroup(c, 0, bg, 0, NULL);
+   wgpuComputePassEncoderSetImmediates(c, 0, imm, sizeof(imm));
+   uint32_t groups = DIV_ROUND_UP(prims, 64);
+   wgpuComputePassEncoderDispatchWorkgroups(c, MIN2(groups, 65536), DIV_ROUND_UP(groups, 65536), 1);
+   wgpuComputePassEncoderEnd(c);
+   wgpuComputePassEncoderRelease(c);
+   wgpuBindGroupRelease(bg);
+   h9_begin_pass(x, x->rendering, 0, NULL, 0);
+
+   if (h9_flush_draw(x, false)) {
+      wgpuRenderPassEncoderSetIndexBuffer(x->rp, out, WGPUIndexFormat_Uint32, 0, bd.size);
+      wgpuRenderPassEncoderDrawIndexed(x->rp, prims * per, instances, 0,
+                                       indexed ? vertex_offset : 0, first_instance);
+   }
+   wgpuBufferRelease(out);
+}
+
 static void h9_execute(struct h9_exec *x, struct vk_command_buffer *cmd);
 
 static void
@@ -880,12 +1018,19 @@ h9_execute_entry(struct h9_exec *x, struct vk_cmd_queue_entry *c)
       break;
    }
    case VK_CMD_DRAW:
-      if (h9_flush_draw(x, false))
+      if (x->pipeline[0] && x->pipeline[0]->rewrite && x->rp)
+         h9_rewrite_draw(x, false, c->u.draw.vertex_count, c->u.draw.instance_count,
+                         c->u.draw.first_vertex, 0, c->u.draw.first_instance);
+      else if (h9_flush_draw(x, false))
          wgpuRenderPassEncoderDraw(x->rp, c->u.draw.vertex_count, c->u.draw.instance_count,
                                    c->u.draw.first_vertex, c->u.draw.first_instance);
       break;
    case VK_CMD_DRAW_INDEXED:
-      if (h9_flush_draw(x, true))
+      if (x->pipeline[0] && x->pipeline[0]->rewrite && x->rp)
+         h9_rewrite_draw(x, true, c->u.draw_indexed.index_count, c->u.draw_indexed.instance_count,
+                         c->u.draw_indexed.first_index, c->u.draw_indexed.vertex_offset,
+                         c->u.draw_indexed.first_instance);
+      else if (h9_flush_draw(x, true))
          wgpuRenderPassEncoderDrawIndexed(x->rp, c->u.draw_indexed.index_count,
                                           c->u.draw_indexed.instance_count, c->u.draw_indexed.first_index,
                                           c->u.draw_indexed.vertex_offset, c->u.draw_indexed.first_instance);
