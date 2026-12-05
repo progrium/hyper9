@@ -312,6 +312,63 @@ main(int argc, char **argv)
 		check(done < total, "the writer was stopped short");
 		close(w);
 		close(fd);
+	} else if (strcmp(c, "noscreen") == 0) {
+		/* Run without --gfx. */
+		int fd = conn(&n, &w);
+		snprintf(path, sizeof path, "%s/%d/scanout", dir, n);
+		check(open(path, O_RDONLY) < 0, "no scanout without a screen");
+		close(w);
+		close(fd);
+	} else if (strcmp(c, "scanout") == 0) {
+		/* Run with --gfx=headless, on the echo backend. */
+		int n2, w2;
+		char ev[256];
+		int fd = conn(&n, &w);
+		check(ctl(fd, "ring 2 bgra8unorm") < 0, "no ring before the claim");
+		snprintf(path, sizeof path, "%s/%d/scanout", dir, n);
+		int so = open(path, O_RDONLY);
+		if (so < 0)
+			fail("claim scanout");
+		check(open(path, O_RDONLY) < 0, "one open of scanout at a time");
+		ssize_t r = read(so, ev, sizeof ev - 1);
+		check(r > 0, "an event");
+		ev[r] = 0;
+		check(strncmp(ev, "size ", 5) == 0, "size first");
+		int fd2 = conn(&n2, &w2);
+		snprintf(path, sizeof path, "%s/%d/scanout", dir, n2);
+		check(open(path, O_RDONLY) < 0, "a second claim fails: screen in use");
+		check(ctl(fd, "ring 5 bgra8unorm") < 0, "a ring of 2 to 4");
+		check(ctl(fd, "ring 2 bgra8unorm") == 0, "ring");
+		check(ctl(fd, "present 0") < 0, "no present of a slot not injected");
+		check(ctl(fd, "slot 0 3 0") == 0, "slot 0");
+		check(ctl(fd, "slot 1 4 0") == 0, "slot 1");
+		frame(w, "draw", 4);
+		check(ctl(fd, "present 0 0 0 10 10") == 0, "present with damage");
+		check(ctl(fd, "present 1") == 0, "present");
+		/* The frame written before the present has been taken. */
+		expectframe(w, "draw");
+		size_t got = 0;
+		while (got < 2 * strlen("frame 1 16666667\n") && strstr(ev, "frame 2 ") == NULL) {
+			r = read(so, ev + got, sizeof ev - 1 - got);
+			check(r > 0, "frame events");
+			got += r;
+			ev[got] = 0;
+		}
+		check(strstr(ev, "frame 1 ") != NULL && strstr(ev, "frame 2 ") != NULL, "a frame event per present");
+		/* Closing scanout lets the screen go to the other connection. */
+		close(so);
+		int so2 = -1;
+		for (int i = 0; i < 200 && so2 < 0; i++) {
+			so2 = open(path, O_RDONLY);
+			if (so2 < 0)
+				usleep(10000);
+		}
+		check(so2 >= 0, "the screen goes back when scanout closes");
+		close(so2);
+		close(w2);
+		close(fd2);
+		close(w);
+		close(fd);
 	} else {
 		printf("unknown case %s\n", c);
 		return 2;

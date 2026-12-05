@@ -2028,13 +2028,13 @@ fn h9_plan_get() callconv(.c) ?*const anyopaque {
 /// clone (src/kern/dev/gpu.zig): 0 with it in out, or -1 when the plan
 /// has none. h9's own threads, which have no plan, get the defaults.
 /// src/kern/dev/gpu.zig's GpuPlan.
-const GpuPlan = extern struct { low_power: c_int = 0, adapter_full: c_int = 0, memory: u64 = 0 };
+const GpuPlan = extern struct { low_power: c_int = 0, adapter_full: c_int = 0, memory: u64 = 0, gfx: c_int = 0 };
 
 fn h9_plan_gpu(out: *GpuPlan) callconv(.c) c_int {
     out.* = .{};
     const p = fs_plan orelse return 0;
     const g = p.gpu orelse return -1;
-    out.* = .{ .low_power = @intFromBool(g.low_power), .adapter_full = @intFromBool(g.adapter_full), .memory = g.memory orelse 0 };
+    out.* = .{ .low_power = @intFromBool(g.low_power), .adapter_full = @intFromBool(g.adapter_full), .memory = g.memory orelse 0, .gfx = @intFromBool(p.gfx != null) };
     return 0;
 }
 

@@ -66,6 +66,8 @@ pub const GpuPlan = extern struct {
     low_power: c_int = 0,
     adapter_full: c_int = 0,
     memory: u64 = 0,
+    /// The machine has a screen (--gfx), for scanout.
+    gfx: c_int = 0,
 };
 extern fn h9_plan_gpu(out: *GpuPlan) c_int;
 
@@ -90,6 +92,7 @@ const be = struct {
     extern fn h9gpu_conn_handle(cn: *Conn, f: [*]const u8, len: usize, err: [*]u8, nerr: usize) c_int;
     extern fn h9gpu_conn_ctl(cn: *Conn, argc: c_int, argv: [*]const [*:0]const u8, err: [*]u8, nerr: usize) c_int;
     extern fn h9gpu_conn_tick(cn: *Conn) c_int;
+    extern fn h9gpu_conn_scanout(cn: *Conn, claim: c_int, err: [*]u8, nerr: usize) c_int;
     extern fn h9gpu_conn_adapter(cn: *Conn, buf: [*]u8, n: usize) c_int;
     extern fn h9gpu_conn_lost(cn: *Conn) ?[*:0]const u8;
     extern fn h9gpu_conn_free(cn: *Conn) void;
@@ -117,6 +120,7 @@ const Qconvdir = 4;
 const Qctl = 5;
 const Qwire = 6;
 const Qstatus = 7;
+const Qscanout = 8;
 
 fn TYPE(q: Qid) u32 {
     return @as(u32, @truncate(q.path)) & 0x1f;
@@ -184,7 +188,7 @@ const Buf = struct {
 const Item = struct {
     /// Run once the kproc has taken this many bytes of wire.
     at: u64,
-    kind: enum { instance, backend },
+    kind: enum { instance, backend, claim },
     id: u32 = 0,
     gen: u32 = 0,
     argc: c_int = 0,
@@ -212,6 +216,8 @@ const Conv = struct {
     // The plan's gpu line, as the clone found it.
     limit: u64,
     adapter_full: bool,
+    /// The machine has a screen to scan out to.
+    gfx: bool,
     /// Bytes this connection's objects hold; under convlk.
     used: u64,
 
@@ -230,6 +236,11 @@ const Conv = struct {
     in_whole: bool,
     pending: ?*Item,
     ticking: bool, // the backend has work outstanding
+    /// Scanout (gpu-screen): N/scanout is open, the backend holds the
+    /// screen, and the open has been closed, for the kproc to let go.
+    scanopen: bool,
+    claimed: bool,
+    unclaim: bool,
     adapter: [128]u8,
 
     wl: c.QLock, // a writer of wire has its turn
@@ -321,6 +332,10 @@ fn newconv(plan: GpuPlan) Error!*Conv {
             cv.kpgone = false;
             cv.limit = if (plan.memory != 0) plan.memory else default_memory;
             cv.adapter_full = plan.adapter_full != 0;
+            cv.gfx = plan.gfx != 0;
+            cv.scanopen = false;
+            cv.claimed = false;
+            cv.unclaim = false;
             cv.used = 0;
             cv.state = .new;
             cv.versioned = false;
@@ -462,6 +477,7 @@ fn evready(a: ?*anyopaque) callconv(.c) c_int {
 fn haswork(a: ?*anyopaque) callconv(.c) c_int {
     const cv: *Conv = @ptrCast(@alignCast(a.?));
     if (vol(bool, &cv.closing)) return 1;
+    if (vol(bool, &cv.unclaim)) return 1;
     if (vol(State, &cv.state) == .lost) return @intFromBool(vol(?*Item, &cv.pending) != null);
     if (vol(?*Item, &cv.pending)) |it| if (vol(u64, &cv.in_taken) >= it.at) return 1;
     // Unlocked reads of the queue: a stale answer only means another
@@ -528,8 +544,11 @@ fn kprocmain(a: ?*anyopaque) callconv(.c) void {
                 _ = sync.wakeup(&cv.wr);
             }
         }
+        const unclaim = cv.unclaim;
+        cv.unclaim = false;
         sync.qunlock(&cv.ql);
 
+        if (unclaim) letgo(cv);
         if (it) |item| runitem(cv, item) else if (take) |n| {
             err[0] = 0;
             if (be.h9gpu_conn_handle(cv.cn.?, frame.ptr, n, &err, err.len) < 0) {
@@ -559,6 +578,7 @@ fn kprocmain(a: ?*anyopaque) callconv(.c) void {
     }
     sync.qunlock(&cv.ql);
     _ = sync.wakeup(&cv.cr);
+    letgo(cv);
     if (cv.cn) |cn| be.h9gpu_conn_free(cn);
     cv.cn = null;
     c.lock(&cv.lk);
@@ -566,6 +586,19 @@ fn kprocmain(a: ?*anyopaque) callconv(.c) void {
     cv.kpgone = true;
     c.unlock(&cv.lk);
     convdecref(cv);
+}
+
+/// Gives the screen back to devdraw, if the connection holds it. On the
+/// kproc.
+fn letgo(cv: *Conv) void {
+    sync.qlock(&cv.ql);
+    const had = cv.claimed;
+    cv.claimed = false;
+    sync.qunlock(&cv.ql);
+    var err: [port.ERRMAX]u8 = undefined;
+    if (had) if (cv.cn) |cn| {
+        _ = be.h9gpu_conn_scanout(cn, 0, &err, err.len);
+    };
 }
 
 /// Runs item it on the kproc, and hands it back to its writer.
@@ -580,10 +613,12 @@ fn runitem(cv: *Conv, it: *Item) void {
             rc = be.h9gpu_conn_ctl(cv.cn.?, it.argc, &it.argv, &it.err, it.err.len);
             if (rc == be.EUNKNOWN) strecpy(&it.err, &port.Ebadctl);
         },
+        .claim => rc = be.h9gpu_conn_scanout(cv.cn.?, 1, &it.err, it.err.len),
     }
     sync.qlock(&cv.ql);
     cv.pending = null;
     if (rc == 0 and it.kind == .instance) cv.state = .ready;
+    if (rc == 0 and it.kind == .claim) cv.claimed = true;
     if (it.abandoned) std.heap.c_allocator.destroy(it) else {
         it.rc = rc;
         it.done = true;
@@ -782,11 +817,12 @@ fn convfile(ch: *Chan, n: c_int, t: u32, dp: *Dir) c_int {
         Qctl => "ctl",
         Qwire => "wire",
         Qstatus => "status",
+        Qscanout => "scanout",
         else => return -1,
     };
     var q: Qid = undefined;
     dev.mkqid(&q, QID(n, t), 0, c.QTFILE);
-    dev.devdir(ch, q, @constCast(name), 0, c.eve, if (t == Qstatus) 0o444 else 0o666, dp);
+    dev.devdir(ch, q, @constCast(name), 0, c.eve, if (t == Qstatus or t == Qscanout) 0o444 else 0o666, dp);
     return 1;
 }
 
@@ -912,6 +948,12 @@ fn gpuopen(ch: *Chan, omode: c_int) Error!*Chan {
             const cv = try clone();
             ch.qid.path = QID(convno(cv), Qctl);
         },
+        Qscanout => {
+            if ((omode & 3) != c.OREAD)
+                return port.kerror(&port.Eperm);
+            const cv = try chanconv(ch);
+            try claim(cv);
+        },
         Qctl, Qwire => {
             mode = try sysfile.openmode(@bitCast(omode));
             const cv = try chanconv(ch);
@@ -932,10 +974,67 @@ fn gpuopen(ch: *Chan, omode: c_int) Error!*Chan {
     return ch;
 }
 
+/// Opening N/scanout: the connection claims the screen, in its order.
+/// The open counts as one of the connection's, so it lasts while scanout
+/// is held.
+fn claim(cv: *Conv) Error!void {
+    if (!cv.gfx) return port.kerror("no screen");
+    sync.qlock(&cv.ql);
+    const st = cv.state;
+    const busy = cv.scanopen;
+    if (st == .ready and !busy) cv.scanopen = true;
+    sync.qunlock(&cv.ql);
+    if (st == .new) return port.kerror("not ready: write version and instance first");
+    if (st == .lost) return port.kerror(strz(&cv.err));
+    if (busy) return port.kerror("scanout is open");
+    c.lock(&cv.lk);
+    if (cv.closing) {
+        c.unlock(&cv.lk);
+        return port.kerror(&port.Ehungup);
+    }
+    cv.opens += 1;
+    cv.refs += 1;
+    c.unlock(&cv.lk);
+    const it = std.heap.c_allocator.create(Item) catch {
+        unclaimed(cv);
+        return port.kerror(&port.Enomem);
+    };
+    it.* = .{ .at = 0, .kind = .claim };
+    submit(cv, it) catch |e| {
+        unclaimed(cv);
+        return e;
+    };
+}
+
+/// Undoes claim's open, after it failed or at the scanout file's close.
+fn unclaimed(cv: *Conv) void {
+    sync.qlock(&cv.ql);
+    cv.scanopen = false;
+    cv.unclaim = true;
+    sync.qunlock(&cv.ql);
+    _ = sync.wakeup(&cv.kr);
+    dropopen(cv);
+}
+
+fn dropopen(cv: *Conv) void {
+    c.lock(&cv.lk);
+    cv.opens -= 1;
+    if (cv.opens == 0) {
+        cv.closing = true;
+        cv.inuse = false;
+        if (cv.kp) |kp|
+            sync.procinterrupt(kp);
+    }
+    c.unlock(&cv.lk);
+    if (closing(cv)) wakeall(cv);
+    convdecref(cv);
+}
+
 fn gpuclose(ch: *Chan) Error!void {
     if ((ch.flag & c.COPEN) == 0)
         return;
     switch (TYPE(ch.qid)) {
+        Qscanout => unclaimed(&convs[@intCast(CONV(ch.qid))]),
         Qctl, Qwire => {
             const cv = &convs[@intCast(CONV(ch.qid))];
             c.lock(&cv.lk);
@@ -965,6 +1064,7 @@ fn gpuread(ch: *Chan, va: ?*anyopaque, n: c_int, off: i64) Error!c_int {
         Qctl => return readstr(off, va, n, bprint(&buf, "{d}", .{CONV(ch.qid)})),
         Qstatus => return readstr(off, va, n, statustext(try chanconv(ch), &buf)),
         Qwire => return wireread(&convs[@intCast(CONV(ch.qid))], @ptrCast(va.?), n),
+        Qscanout => return readEvents(CONV(ch.qid), @ptrCast(va.?), n),
         else => return port.kerror(&port.Egreg),
     }
 }

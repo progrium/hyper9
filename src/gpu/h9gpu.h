@@ -84,6 +84,14 @@ int h9gpu_conn_ctl(h9gpu_conn *c, int argc, const char *const *argv, char *err, 
  * while work is outstanding (a MapAsync, OnSubmittedWorkDone, or a
  * pipeline compile), so #G calls it again on a timer, or 0 when idle. */
 int h9gpu_conn_tick(h9gpu_conn *c);
+/* Scanout (design/gpu-screen.md): claim 1 when the connection opens
+ * N/scanout, which takes the window (or the headless screen) from devdraw;
+ * claim 0 when it closes, or before h9gpu_conn_free, which gives it back.
+ * A claim fails with "screen in use" when another connection holds it.
+ * Once claimed, the backend emits "size W H SCALE" events, and takes
+ * ring, slot, and present through h9gpu_conn_ctl, emitting "frame SEQ NS"
+ * after each present reaches the screen and "lost" if the screen goes. */
+int h9gpu_conn_scanout(h9gpu_conn *c, int claim, char *err, size_t nerr);
 /* The adapter's line for N/status, as adapter_full allows: "BACKEND
  * VENDOR[ NAME DRIVER]". Returns its length. */
 int h9gpu_conn_adapter(h9gpu_conn *c, char *buf, size_t n);
