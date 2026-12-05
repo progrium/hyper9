@@ -1,0 +1,152 @@
+// The Dawn backend's per-connection state (src/gpu/dawn/server.cpp),
+// shared with the other files of the backend: gpu-screen's scanout
+// (scanout.cpp) reaches the connection's WireServer, instance, and
+// devices through it. Everything here is touched only from the
+// connection's kproc, inside an h9gpu_conn_* call, except Out and lost,
+// which are locked.
+#ifndef H9GPU_DAWN_CONN_H
+#define H9GPU_DAWN_CONN_H
+
+#include "../h9gpu.h"
+
+#include <dawn/dawn_proc_table.h>
+#include <dawn/wire/WireServer.h>
+#include <webgpu/webgpu.h>
+
+#include <cstddef>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+// The connection's return frames, handed to cfg.out only from inside a
+// conn call on the kproc. Dawn can serialize a callback from another
+// thread (an AllowSpontaneous callback on a worker), so it's locked.
+struct Out final : dawn::wire::CommandSerializer {
+    // Return frames, handed to cfg.out only from inside a conn call on
+    // the kproc. Dawn can serialize a callback from another thread (an
+    // AllowSpontaneous callback on a worker), so this is locked.
+    std::mutex mu;
+    std::vector<std::byte> cur;
+    std::vector<std::vector<std::byte>> ready;
+
+    Out() { cur.reserve(H9GPU_FRAME_MAX); }
+
+    size_t GetMaximumAllocationSize() const override { return H9GPU_FRAME_MAX; }
+
+    std::optional<std::span<volatile std::byte>> GetCommandSpace(size_t size) override {
+        std::lock_guard<std::mutex> l(mu);
+        if (size > H9GPU_FRAME_MAX) return std::nullopt;
+        if (cur.size() + size > H9GPU_FRAME_MAX) flushLocked();
+        size_t off = cur.size();
+        cur.resize(off + size);
+        return std::span<volatile std::byte>(cur.data() + off, size);
+    }
+
+    bool Flush() override {
+        std::lock_guard<std::mutex> l(mu);
+        flushLocked();
+        return true;
+    }
+
+    void flushLocked() {
+        if (cur.empty()) return;
+        ready.emplace_back(cur.begin(), cur.end());
+        cur.clear();
+    }
+
+    std::vector<std::vector<std::byte>> take() {
+        std::lock_guard<std::mutex> l(mu);
+        flushLocked();
+        return std::move(ready);
+    }
+};
+
+
+struct h9gpu_conn {
+    h9gpu_conn_config cfg{};
+    WGPUInstance instance = nullptr;
+    Out out;
+    std::unique_ptr<dawn::wire::WireServer> server;
+    bool injected = false;
+
+    std::mutex lostMu;
+    std::string lost;  // empty: not lost
+
+    // Accounting (charge, track, release, destroy): scanout's own
+    // textures go through it too, so --gpu-memory covers them.
+    // Accounting: what each live buffer, texture, and query set was
+    // charged, and the references the server holds on it.
+    struct Charged {
+        int64_t bytes;
+        int refs;
+    };
+    std::unordered_map<void*, Charged> charged;
+    int64_t held = 0;
+
+    std::unordered_set<WGPUDevice> devices;
+
+    void setLost(const std::string& why) {
+        std::lock_guard<std::mutex> l(lostMu);
+        if (lost.empty()) lost = why.empty() ? "device lost" : why;
+    }
+
+    bool charge(int64_t delta) {
+        if (cfg.charge != nullptr && cfg.charge(cfg.ctx, delta) < 0) return false;
+        held += delta;
+        return true;
+    }
+
+    void track(void* obj, int64_t bytes) {
+        if (obj == nullptr) {
+            charge(-bytes);
+            return;
+        }
+        charged[obj] = Charged{bytes, 1};
+    }
+
+    void addRef(void* obj) {
+        auto it = charged.find(obj);
+        if (it != charged.end()) it->second.refs++;
+    }
+
+    // A release: gives the charge back on the last reference.
+    void release(void* obj) {
+        auto it = charged.find(obj);
+        if (it == charged.end()) return;
+        if (--it->second.refs > 0) return;
+        if (it->second.bytes > 0) charge(-it->second.bytes);
+        charged.erase(it);
+    }
+
+    // A destroy: the memory is freed now, though the handle lives on.
+    void destroy(void* obj) {
+        auto it = charged.find(obj);
+        if (it == charged.end() || it->second.bytes == 0) return;
+        charge(-it->second.bytes);
+        it->second.bytes = 0;
+    }
+
+    void drain() {
+        for (auto& f : out.take()) {
+            if (cfg.out != nullptr) cfg.out(cfg.ctx, reinterpret_cast<const uint8_t*>(f.data()), f.size());
+        }
+    }
+};
+
+
+// Dawn's own proc table, unwrapped: for h9's own calls (scanout's
+// surfaces and textures), which the guest's restrictions don't apply to.
+const DawnProcTable& h9gpu_dawn_native_procs();
+
+// gpu-screen's ctl commands (ring, slot, present), in scanout.cpp.
+// Returns 0, <0 with err, or H9GPU_EUNKNOWN for a command it doesn't
+// know. Until scanout.cpp exists, server.cpp's weak default answers
+// H9GPU_EUNKNOWN.
+int h9gpu_dawn_scanout_ctl(h9gpu_conn* c, int argc, const char* const* argv, char* err, size_t nerr);
+
+#endif
