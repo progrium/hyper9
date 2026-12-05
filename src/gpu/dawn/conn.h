@@ -26,6 +26,10 @@
 // The connection's return frames, handed to cfg.out only from inside a
 // conn call on the kproc. Dawn can serialize a callback from another
 // thread (an AllowSpontaneous callback on a worker), so it's locked.
+struct Out;
+// The Out of the conn call this thread is in, if any (Scope sets it).
+inline thread_local const Out* tlsOut = nullptr;
+
 struct Out final : dawn::wire::CommandSerializer {
     // Return frames, handed to cfg.out only from inside a conn call on
     // the kproc. Dawn can serialize a callback from another thread (an
@@ -47,9 +51,25 @@ struct Out final : dawn::wire::CommandSerializer {
         return std::span<volatile std::byte>(cur.data() + off, size);
     }
 
+    // Wakes #G's kproc when frames become ready on another thread, as
+    // the wire server's spontaneous callbacks flush them. Cleared before
+    // the connection goes.
+    void (*wake)(void*) = nullptr;
+    void* wakectx = nullptr;
+
     bool Flush() override {
-        std::lock_guard<std::mutex> l(mu);
-        flushLocked();
+        void (*w)(void*) = nullptr;
+        void* ctx = nullptr;
+        {
+            std::lock_guard<std::mutex> l(mu);
+            flushLocked();
+            if (!ready.empty() && tlsOut != this) {
+                w = wake;
+                ctx = wakectx;
+            }
+            // Under the lock, so a wake can't outlive clearing it.
+            if (w != nullptr) w(ctx);
+        }
         return true;
     }
 

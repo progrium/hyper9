@@ -82,6 +82,7 @@ const be = struct {
         event: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void,
         ctx: ?*anyopaque,
         machine: ?*const anyopaque,
+        wake: ?*const fn (?*anyopaque) callconv(.c) void,
     };
     const EUNKNOWN = -2;
     const FRAME_MAX: u32 = 16 << 20;
@@ -249,6 +250,7 @@ const Conv = struct {
     in_whole: bool,
     pending: ?*Item,
     ticking: bool, // the backend has work outstanding
+    poked: bool = false, // the backend's frames are ready from another thread (wakecb)
     /// Scanout (gpu-screen): N/scanout is open, the backend holds the
     /// screen, and the open has been closed, for the kproc to let go.
     scanopen: bool,
@@ -366,6 +368,7 @@ fn newconv(plan: GpuPlan) Error!*Conv {
             cv.in_whole = false;
             cv.pending = null;
             cv.ticking = false;
+            cv.poked = false;
             cv.adapter[0] = 0;
             cv.cn = null;
             c.unlock(&cv.lk);
@@ -455,6 +458,15 @@ fn machused(mach: ?*anyopaque) u64 {
     return t;
 }
 
+/// From any thread: Dawn finished work (Metal's completion, say) and its
+/// return frames wait in the backend, so the kproc ticks now rather than
+/// at its next timed tick.
+fn wakecb(ctx: ?*anyopaque) callconv(.c) void {
+    const cv: *Conv = @ptrCast(@alignCast(ctx.?));
+    @atomicStore(bool, &cv.poked, true, .release);
+    _ = sync.wakeup(&cv.kr);
+}
+
 fn eventcb(ctx: ?*anyopaque, line: [*:0]const u8) callconv(.c) void {
     const cv: *Conv = @ptrCast(@alignCast(ctx.?));
     const s = std.mem.sliceTo(line, 0);
@@ -495,6 +507,7 @@ fn evready(a: ?*anyopaque) callconv(.c) c_int {
 fn haswork(a: ?*anyopaque) callconv(.c) c_int {
     const cv: *Conv = @ptrCast(@alignCast(a.?));
     if (vol(bool, &cv.closing)) return 1;
+    if (@atomicLoad(bool, &cv.poked, .acquire)) return 1;
     if (vol(bool, &cv.unclaim)) return 1;
     if (vol(State, &cv.state) == .lost) return @intFromBool(vol(?*Item, &cv.pending) != null);
     if (vol(?*Item, &cv.pending)) |it| if (vol(u64, &cv.in_taken) >= it.at) return 1;
@@ -523,6 +536,7 @@ fn kprocmain(a: ?*anyopaque) callconv(.c) void {
         .event = &eventcb,
         .ctx = cv,
         .machine = cv.mach,
+        .wake = &wakecb,
     };
     cv.cn = be.h9gpu_conn_new(&cfg, &err, err.len);
     sync.qlock(&cv.ql);
@@ -542,6 +556,7 @@ fn kprocmain(a: ?*anyopaque) callconv(.c) void {
             continue;
         };
         if (closing(cv)) break;
+        @atomicStore(bool, &cv.poked, false, .release);
         // The item whose turn has come first, then one frame, so items
         // run between the frames written around them.
         sync.qlock(&cv.ql);

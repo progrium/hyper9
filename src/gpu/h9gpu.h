@@ -66,6 +66,11 @@ typedef struct h9gpu_conn_config {
 	/* The same for every connection of one machine, and different for
 	 * another's: gpu-sharing's tokens are good only within a machine. */
 	const void *machine;
+	/* Called from another thread when Dawn has finished work and its
+	 * return frames are ready outside a conn call (a spontaneous
+	 * callback, such as Metal's when a submit completes): #G's kproc
+	 * should call h9gpu_conn_tick soon. May be NULL. */
+	void (*wake)(void *ctx);
 } h9gpu_conn_config;
 
 /* A connection: a WireServer over the process's instance. NULL with err

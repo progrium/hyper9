@@ -83,8 +83,15 @@ namespace {
 
 struct Scope {
     h9gpu_conn* prev;
-    explicit Scope(h9gpu_conn* c) : prev(tlsConn) { tlsConn = c; }
-    ~Scope() { tlsConn = prev; }
+    const Out* prevOut;
+    explicit Scope(h9gpu_conn* c) : prev(tlsConn), prevOut(tlsOut) {
+        tlsConn = c;
+        tlsOut = c != nullptr ? &c->out : nullptr;
+    }
+    ~Scope() {
+        tlsConn = prev;
+        tlsOut = prevOut;
+    }
 };
 
 // ---- H9_GPU_PROFILE ---------------------------------------------------
@@ -724,7 +731,12 @@ h9gpu_conn* h9gpu_conn_new(const h9gpu_conn_config* cfg, char* err, size_t nerr)
     dawn::wire::WireServerDescriptor d;
     d.procs = &g.wrapped;
     d.serializer = &c->out;
-    d.useSpontaneousCallbacks = false;
+    // Callbacks run when Dawn has the result, on its own thread where the
+    // backend completes work spontaneously (Metal), rather than at #G's
+    // next tick; out wakes the kproc to send their frames.
+    d.useSpontaneousCallbacks = true;
+    c->out.wake = c->cfg.wake;
+    c->out.wakectx = c->cfg.ctx;
     c->server = std::make_unique<dawn::wire::WireServer>(d);
     return c.release();
 }
@@ -849,6 +861,10 @@ const char* h9gpu_conn_lost(h9gpu_conn* c) {
 
 void h9gpu_conn_free(h9gpu_conn* c) {
     if (c == nullptr) return;
+    {
+        std::lock_guard<std::mutex> l(c->out.mu);
+        c->out.wake = nullptr;
+    }
     {
         Scope s(c);
         // Shared textures end their access while their devices live.
