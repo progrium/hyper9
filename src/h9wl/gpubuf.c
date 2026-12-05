@@ -17,6 +17,7 @@ struct gpubuf {
 	struct surface *surf;  // the surface showing it, if any
 	bool held;             // h9wl has access (between begin and end)
 	bool releasing;
+	bool opaque;           // bgrx8unorm or rgbx8unorm: alpha ignored
 	struct wl_list link;   // releasing
 };
 
@@ -44,6 +45,7 @@ struct gpubuf *gpubuf_from(struct wl_resource *buffer) {
 }
 
 struct rtex *gpubuf_tex(struct gpubuf *b) { return b->tex; }
+bool gpubuf_opaque(struct gpubuf *b) { return b->opaque; }
 
 // gpubuf_take gets access to b for showing it; false if the program
 // still has it (it didn't write "end" before committing).
@@ -85,7 +87,7 @@ void gpubuf_after_frame(void) {
 static void mgr_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
 
 static void mgr_create_buffer(struct wl_client *c, struct wl_resource *r, uint32_t id, const char *token, int32_t w, int32_t h, uint32_t format) {
-	if (format > H9_GPU_BUFFER_V1_FORMAT_RGBA8UNORM) {
+	if (format > (wl_resource_get_version(r) >= 2 ? H9_GPU_BUFFER_V1_FORMAT_RGBX8UNORM : H9_GPU_BUFFER_V1_FORMAT_RGBA8UNORM)) {
 		wl_resource_post_error(r, H9_GPU_BUFFER_V1_ERROR_INVALID_FORMAT, "format %u", format);
 		return;
 	}
@@ -93,7 +95,8 @@ static void mgr_create_buffer(struct wl_client *c, struct wl_resource *r, uint32
 		wl_resource_post_error(r, H9_GPU_BUFFER_V1_ERROR_INVALID_SIZE, "size %dx%d", w, h);
 		return;
 	}
-	struct rtex *tex = rtex_import(token, w, h, format == H9_GPU_BUFFER_V1_FORMAT_RGBA8UNORM);
+	bool rgba = format == H9_GPU_BUFFER_V1_FORMAT_RGBA8UNORM || format == H9_GPU_BUFFER_V1_FORMAT_RGBX8UNORM;
+	struct rtex *tex = rtex_import(token, w, h, rgba);
 	if (!tex) {
 		wl_resource_post_error(r, H9_GPU_BUFFER_V1_ERROR_IMPORT_FAILED, "importing the texture failed");
 		return;
@@ -107,6 +110,7 @@ static void mgr_create_buffer(struct wl_client *c, struct wl_resource *r, uint32
 		return;
 	}
 	b->tex = tex;
+	b->opaque = format >= H9_GPU_BUFFER_V1_FORMAT_BGRX8UNORM;
 	wl_resource_set_implementation(b->res, &buffer_impl, b, buffer_gone);
 }
 
@@ -120,7 +124,7 @@ static void bind_mgr(struct wl_client *c, void *data, uint32_t version, uint32_t
 void gpubuf_init(void) {
 	wl_list_init(&releasing);
 	// Only where the GPU is h9's, so textures can be shared.
-	if (render_can_share()) wl_global_create(server.display, &h9_gpu_buffer_v1_interface, 1, NULL, bind_mgr);
+	if (render_can_share()) wl_global_create(server.display, &h9_gpu_buffer_v1_interface, 2, NULL, bind_mgr);
 }
 
 void gpubuf_attach(struct gpubuf *b, struct surface *s) { b->surf = s; }

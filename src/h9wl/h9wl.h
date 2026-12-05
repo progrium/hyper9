@@ -155,6 +155,7 @@ struct gpubuf;
 void gpubuf_init(void);
 struct gpubuf *gpubuf_from(struct wl_resource *buffer);
 struct rtex *gpubuf_tex(struct gpubuf *b);
+bool gpubuf_opaque(struct gpubuf *b);
 bool gpubuf_take(struct gpubuf *b);
 void gpubuf_attach(struct gpubuf *b, struct surface *s);
 void gpubuf_drop(struct gpubuf *b);

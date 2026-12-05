@@ -2188,7 +2188,7 @@ pub fn build(b: *std.Build) void {
         const present_tests = b.addTest(.{
             .name = "engines-present",
             .root_module = engine_tests.root_module,
-            .filters = &.{ "[gfx]", "[headless-screen]", "[gpu-screen]", "[wayland-compositor]" },
+            .filters = &.{ "[gfx]", "[headless-screen]", "[gpu-screen]", "[wayland-compositor]", "[vulkan-driver]" },
         });
         const run_present = b.addRunArtifact(present_tests);
         // On Dawn's device in a build with it: point VK_ICD_FILENAMES at
@@ -2206,6 +2206,9 @@ pub fn build(b: *std.Build) void {
         // lavapipe's adapter prints warnings, which fail a test run.
         const swiftshader = "/opt/swiftshader-llvm-fast/vk_swiftshader_icd.json";
         if (gpu_opt == .dawn and b.graph.environ_map.get("VK_ICD_FILENAMES") == null) {
+        // The Vulkan driver's cases (design/vulkan-driver.md) run zig build
+        // vulkan-driver's wlvk on h9wl, when it's built.
+        run_present.setEnvironmentVariable("H9_TEST_VULKAN_DRIVER", pathFromRoot(b, "zig-out/vulkan-driver"));
             if (std.Io.Dir.cwd().access(b.graph.io, swiftshader, .{})) |_|
                 run_present.setEnvironmentVariable("VK_ICD_FILENAMES", swiftshader)
             else |_| {}

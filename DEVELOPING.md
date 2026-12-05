@@ -403,12 +403,20 @@ builds from Mesa at the pin (`scripts/fetch.sh mesa`, or `-Dmesa-src`),
 with `mesa.patch` applied, by Meson with zig cc as its cross compiler
 (`src/gpu/vulkan/mesa-cross.sh` and `zigcc.sh`), without libdrm, in
 `.local/vulkan-driver/cross/<arch>-<libc>` so rebuilds are incremental.
-The musl builds have Wayland and X11 WSI (`VK_KHR_wayland_surface`,
-presenting through `wl_shm`, and `VK_KHR_xcb_surface` and
-`VK_KHR_xlib_surface`, presenting with `xcb_put_image`, through Xwayland
-under h9wl) when h9wl's Alpine roots are there (`scripts/fetch.sh gui`),
-built against their libwayland-client, libxcb, and libX11, and are
-headless otherwise, as the glibc builds are. It needs meson, ninja, pkg-config,
+The musl builds have Wayland and X11 WSI (`VK_KHR_wayland_surface`, and
+`VK_KHR_xcb_surface` and `VK_KHR_xlib_surface`, presenting with
+`xcb_put_image`, through Xwayland under h9wl) when h9wl's Alpine roots are
+there (`scripts/fetch.sh gui`), built against their libwayland-client,
+libxcb, and libX11, and are headless otherwise, as the glibc builds are.
+`mesa.patch` gives Mesa's Wayland WSI a path for `h9_gpu_buffer_v1`: where
+the compositor offers it, each swapchain image is a texture exported with
+gpu-sharing's `export`, handed to h9wl with `end` at present and taken
+back with `begin` at acquire, so frames reach the screen with no copy.
+Elsewhere, or with `H9VK_NO_SHARE=1`, Wayland swapchains present through
+`wl_shm`. The musl builds also have `wlvk`, a Vulkan Wayland client
+(`src/gpu/vulkan/test/wlvk.c`) linked to the driver beside it with no
+loader, which `zig build present` runs on h9wl with that directory as a
+layer on the root, when it's built. It needs meson, ninja, pkg-config,
 glslang, and Python 3 with Mako on the build machine, and for Wayland a
 wayland-scanner of the roots' version (or a Linux build machine that can
 run the root's own):
