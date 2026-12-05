@@ -41,6 +41,11 @@ char* Dup(const std::string& s) {
     return p;
 }
 
+// WGSL has no point size output, so the capture's SPIR-V copies the
+// PointSize builtin to an output at this location (PointSizeOutput), and
+// ReadDecorations takes the builtin for it.
+constexpr uint32_t kPointSizeLocation = 31;
+
 // One captured output: a location's variable, or the position builtin.
 struct Capture {
     bool position = false;
@@ -71,7 +76,10 @@ Decorations ReadDecorations(const uint32_t* w, size_t n) {
     auto set = [](D& d, uint32_t dec, uint32_t lit) {
         switch (dec) {
             case kLocation: d.location = lit; break;
-            case kBuiltIn: d.builtin = lit; break;
+            case kBuiltIn:
+                if (lit == 1) d.location = kPointSizeLocation;  // PointSize
+                else d.builtin = lit;
+                break;
             case kOffset: d.offset = lit; break;
             case kXfbBuffer: d.buffer = lit; break;
             case kXfbStride: d.stride = lit; break;
@@ -133,6 +141,82 @@ Decorations ReadDecorations(const uint32_t* w, size_t n) {
             out.captures.push_back(c);
             stride(buf, md.stride >= 0 ? md.stride : d.stride);
         }
+    }
+    return out;
+}
+
+// WGSL has no point size, so Tint's reader drops it; for the capture,
+// every store to the PointSize builtin (a variable, or a member of an
+// output block) is also stored to a new float output at
+// kPointSizeLocation.
+std::vector<uint32_t> PointSizeOutput(const std::vector<uint32_t>& w) {
+    if (w.size() < 5) return w;
+    uint32_t bound = w[3];
+    int64_t ps_var = -1, ps_struct = -1, ps_member = -1, block_var = -1;
+    std::map<uint32_t, uint32_t> ptr_pointee, consts;
+    std::set<uint32_t> float32, ints;
+    std::map<uint32_t, uint32_t> member_type;  // struct -> member's type, for ps_member
+    int64_t out_float_ptr = -1;
+    for (size_t i = 5; i < w.size();) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (len == 0 || i + len > w.size()) return w;
+        if (op == 71 && len == 4 && w[i + 2] == 11 && w[i + 3] == 1) ps_var = w[i + 1];
+        if (op == 72 && len == 5 && w[i + 3] == 11 && w[i + 4] == 1) {
+            ps_struct = w[i + 1];
+            ps_member = w[i + 2];
+        }
+        if (op == 22 && len >= 3 && w[i + 2] == 32) float32.insert(w[i + 1]);
+        if (op == 21 && len >= 3) ints.insert(w[i + 1]);
+        if (op == 43 && len >= 4 && ints.count(w[i + 1])) consts[w[i + 2]] = w[i + 3];
+        if (op == 32 && len >= 4 && w[i + 2] == 3) {
+            ptr_pointee[w[i + 1]] = w[i + 3];
+            if (float32.count(w[i + 3])) out_float_ptr = w[i + 1];
+        }
+        if (op == 59 && len >= 4 && w[i + 3] == 3) {
+            auto it = ptr_pointee.find(w[i + 1]);
+            if (it != ptr_pointee.end() && int64_t(it->second) == ps_struct) block_var = w[i + 2];
+        }
+        i += len;
+    }
+    if (ps_var < 0 && block_var < 0) return w;
+    if (float32.empty()) return w;
+    uint32_t f32 = *float32.begin();
+    uint32_t new_var = bound++;
+    bool new_ptr = out_float_ptr < 0;
+    uint32_t ptr = new_ptr ? bound++ : uint32_t(out_float_ptr);
+
+    std::set<uint32_t> ps_ptrs;
+    if (ps_var >= 0) ps_ptrs.insert(uint32_t(ps_var));
+    std::vector<uint32_t> out(w.begin(), w.begin() + 5);
+    out[3] = bound;
+    bool decorated = false, declared = false;
+    for (size_t i = 5; i < w.size();) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!decorated && op >= 19 && op <= 39) {  // the first type: annotations end
+            out.insert(out.end(), {(4u << 16) | 71u, new_var, 30u, kPointSizeLocation});
+            decorated = true;
+        }
+        if (op == 15) {  // OpEntryPoint: the new variable joins the interface
+            out.push_back(((len + 1) << 16) | 15u);
+            out.insert(out.end(), w.begin() + i + 1, w.begin() + i + len);
+            out.push_back(new_var);
+            i += len;
+            continue;
+        }
+        out.insert(out.end(), w.begin() + i, w.begin() + i + len);
+        if (op == 22 && w[i + 1] == f32 && new_ptr) out.insert(out.end(), {(4u << 16) | 32u, ptr, 3u, f32});
+        if (op == 59 && len >= 4 && (int64_t(w[i + 2]) == ps_var || int64_t(w[i + 2]) == block_var) &&
+            !declared) {
+            out.insert(out.end(), {(4u << 16) | 59u, ptr, new_var, 3u});
+            declared = true;
+        }
+        if ((op == 65 || op == 66) && len == 5 && int64_t(w[i + 3]) == block_var) {
+            auto c = consts.find(w[i + 4]);
+            if (c != consts.end() && int64_t(c->second) == ps_member) ps_ptrs.insert(w[i + 2]);
+        }
+        if (op == 62 && len >= 3 && ps_ptrs.count(w[i + 1]))
+            out.insert(out.end(), {(3u << 16) | 62u, new_var, w[i + 2]});
+        i += len;
     }
     return out;
 }
@@ -404,7 +488,7 @@ extern "C" __attribute__((visibility("default"))) int h9_tint_xfb_to_wgsl(
         BindingPoint smp{opts->samplers[2 * i], opts->samplers[2 * i + 1] + H9_TINT_SAMPLER_OFFSET};
         ropts.sampler_mappings[tex] = smp;
     }
-    std::vector<uint32_t> spv = h9_xfb_strip(words, word_count);
+    std::vector<uint32_t> spv = PointSizeOutput(h9_xfb_strip(words, word_count));
     auto ir = spirv::reader::ReadIR(spv, ropts);
     if (ir != Success) {
         out->r.error = Dup("spirv: " + ir.Failure().reason);
