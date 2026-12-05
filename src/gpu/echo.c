@@ -177,9 +177,9 @@ h9gpu_conn_ctl(h9gpu_conn *c, int argc, const char *const *argv, char *err, size
 			return -1;
 		}
 		if (argv[0][0] == 'r') {
-			int k = argc == 3 ? atoi(argv[1]) : 0;
+			int k = argc == 5 ? atoi(argv[1]) : 0;
 			if (k < 2 || k > 4 || (strcmp(argv[2], "bgra8unorm") != 0 && strcmp(argv[2], "rgba8unorm") != 0)) {
-				seterr(err, nerr, "ring takes K, 2 to 4, and bgra8unorm or rgba8unorm");
+				seterr(err, nerr, "ring takes K, 2 to 4, bgra8unorm or rgba8unorm, and DEVICE GEN");
 				return -1;
 			}
 			c->ring = k;

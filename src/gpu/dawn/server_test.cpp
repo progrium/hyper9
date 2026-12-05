@@ -264,6 +264,123 @@ struct Conn {
 
 Machine* gm;
 
+// The presenter's side of scanout (gpu-screen), standing in for
+// src/gpu/present.h: a headless screen of 32x8 that keeps the last frame.
+struct Screen {
+    void* owner = nullptr;
+    int w = 32, h = 8;
+    std::vector<uint8_t> px;  // BGRA, w*4 a row
+    int frames = 0;
+    int lastRects = -1;
+} screen;
+
+}  // namespace
+
+extern "C" int h9_present_claim(void* owner, void (*resized)(void*, int, int, int), char* err, int nerr) {
+    if (screen.owner != nullptr) {
+        snprintf(err, size_t(nerr), "screen in use");
+        return -1;
+    }
+    screen.owner = owner;
+    resized(owner, screen.w, screen.h, 1);
+    return 0;
+}
+extern "C" void h9_present_release(void* owner) {
+    if (screen.owner == owner) screen.owner = nullptr;
+}
+extern "C" void* h9_present_native(void) { return nullptr; }
+extern "C" void h9_present_frame(void* owner, unsigned char* bgra, int w, int h, long stride, const int*, int nrects) {
+    if (owner != screen.owner) return;
+    screen.px.resize(size_t(w) * h * 4);
+    for (int y = 0; y < h; y++) memcpy(screen.px.data() + size_t(y) * w * 4, bgra + y * stride, size_t(w) * 4);
+    screen.frames++;
+    screen.lastRects = nrects;
+}
+
+namespace {
+
+int ctl(Conn& c, std::vector<std::string> words, std::string* why = nullptr) {
+    c.pumpOnce();
+    std::vector<const char*> argv;
+    for (auto& w : words) argv.push_back(w.c_str());
+    char err[256] = "";
+    int rc = h9gpu_conn_ctl(c.conn, int(argv.size()), argv.data(), err, sizeof err);
+    if (why) *why = err;
+    c.pumpOnce();
+    return rc;
+}
+
+// gpu-screen's scanout: claim the screen, make a ring, render a color
+// into a slot through the wire, present it, and the presenter gets it.
+void testScanout() {
+    Machine m;
+    Conn c(&m), other(&m);
+    std::vector<std::string> events;
+    // Events go nowhere in Conn; claim and present must work regardless.
+    char err[256];
+    std::string why;
+    CHECK(c.open());
+    CHECK(ctl(c, {"ring", "2", "bgra8unorm", "1", "0"}, &why) < 0);  // not claimed
+    CHECK(h9gpu_conn_scanout(c.conn, 1, err, sizeof err) == 0);
+    CHECK(h9gpu_conn_scanout(other.conn, 1, err, sizeof err) < 0 && strcmp(err, "screen in use") == 0);
+
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = {uint32_t(screen.w), uint32_t(screen.h), 1};
+    td.format = WGPUTextureFormat_BGRA8Unorm;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_TextureBinding |
+               WGPUTextureUsage_CopyDst;
+    auto r0 = c.client->ReserveTexture(c.device, &td);
+    auto r1 = c.client->ReserveTexture(c.device, &td);
+    auto dev = std::to_string(r0.deviceHandle.id), gen = std::to_string(r0.deviceHandle.generation);
+    CHECK(ctl(c, {"ring", "2", "bgra8unorm", dev, gen}, &why) == 0);
+    CHECK(m.used == int64_t(2) * screen.w * screen.h * 4);
+    CHECK(ctl(c, {"present", "0"}, &why) < 0);  // no slot yet
+    CHECK(ctl(c, {"slot", "0", std::to_string(r0.handle.id), std::to_string(r0.handle.generation)}, &why) == 0);
+    CHECK(ctl(c, {"slot", "1", std::to_string(r1.handle.id), std::to_string(r1.handle.generation)}, &why) == 0);
+
+    // Each slot cleared to its own color, and presented without waiting:
+    // the present follows the rendering written before it.
+    const double colors[2][3] = {{1, 0, 0}, {0, 0, 1}};
+    for (int round = 0; round < 4; round++) {
+        int i = round % 2;
+        WGPUTextureView view = P.textureCreateView(i == 0 ? r0.texture : r1.texture, nullptr);
+        WGPUCommandEncoder enc = P.deviceCreateCommandEncoder(c.device, nullptr);
+        WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        ca.view = view;
+        ca.loadOp = WGPULoadOp_Clear;
+        ca.storeOp = WGPUStoreOp_Store;
+        ca.clearValue = {colors[i][0], colors[i][1], colors[i][2], 1.0};
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.colorAttachmentCount = 1;
+        rp.colorAttachments = &ca;
+        WGPURenderPassEncoder pass = P.commandEncoderBeginRenderPass(enc, &rp);
+        P.renderPassEncoderEnd(pass);
+        P.renderPassEncoderRelease(pass);
+        WGPUCommandBuffer cmd = P.commandEncoderFinish(enc, nullptr);
+        P.queueSubmit(c.queue, 1, &cmd);
+        P.commandBufferRelease(cmd);
+        P.commandEncoderRelease(enc);
+        P.textureViewRelease(view);
+        int before = screen.frames;
+        CHECK(ctl(c, {"present", std::to_string(i), "0", "0", "4", "4"}, &why) == 0);
+        CHECK(screen.frames == before + 1 && screen.lastRects == 1);
+        // BGRA: red is byte 2, blue byte 0.
+        uint8_t b = screen.px[0], rr = screen.px[2];
+        CHECK(i == 0 ? (rr == 255 && b == 0) : (rr == 0 && b == 255));
+        CHECK(memcmp(screen.px.data(), screen.px.data() + screen.px.size() - 4, 4) == 0);
+    }
+    CHECK(c.errors.empty());
+
+    // Letting go gives the screen to the other connection.
+    CHECK(h9gpu_conn_scanout(c.conn, 0, err, sizeof err) == 0);
+    CHECK(screen.owner == nullptr);
+    CHECK(h9gpu_conn_scanout(other.conn, 1, err, sizeof err) == 0);
+    CHECK(h9gpu_conn_scanout(other.conn, 0, err, sizeof err) == 0);
+    P.textureRelease(r0.texture);
+    P.textureRelease(r1.texture);
+    c.pumpOnce();
+}
+
 void testRevision() {
     const char* r = h9gpu_revision();
     CHECK(strlen(r) == 40);
@@ -694,6 +811,7 @@ int main(int argc, char** argv) {
         {"garbage is a protocol error", testGarbage},
         {"client toggles are dropped", testClientTogglesDropped},
         {"unknown ctl", testUnknownCtl},
+        {"scanout presents the ring in order", testScanout},
     };
     const char* only = argc > 1 ? argv[1] : nullptr;
     int ran = 0;

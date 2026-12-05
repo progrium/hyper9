@@ -42,7 +42,7 @@ pub fn link(b: *std.Build, m: *std.Build.Module, d: Dawn) void {
     m.link_libc = true;
     m.link_libcpp = true;
     m.addIncludePath(b.path(d.include));
-    m.addCSourceFiles(.{ .root = b.path("src/gpu/dawn"), .files = &.{"server.cpp"}, .flags = cxx_flags });
+    m.addCSourceFiles(.{ .root = b.path("src/gpu/dawn"), .files = &.{ "server.cpp", "scanout.cpp" }, .flags = cxx_flags });
     m.addObjectFile(b.path(b.pathJoin(&.{ d.lib, "libdawn_wire.a" })));
     m.addObjectFile(b.path(b.pathJoin(&.{ d.lib, "libwebgpu_dawn.a" })));
     const t = m.resolved_target.?.result;

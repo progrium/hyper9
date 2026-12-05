@@ -148,5 +148,8 @@ const DawnProcTable& h9gpu_dawn_native_procs();
 // know. Until scanout.cpp exists, server.cpp's weak default answers
 // H9GPU_EUNKNOWN.
 int h9gpu_dawn_scanout_ctl(h9gpu_conn* c, int argc, const char* const* argv, char* err, size_t nerr);
+// On each tick: passes on the screen's size when it changed. Returns 1
+// while scanout is claimed, so #G keeps ticking for resizes.
+int h9gpu_dawn_scanout_tick(h9gpu_conn* c);
 
 #endif

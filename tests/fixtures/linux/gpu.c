@@ -324,7 +324,7 @@ main(int argc, char **argv)
 		int n2, w2;
 		char ev[256];
 		int fd = conn(&n, &w);
-		check(ctl(fd, "ring 2 bgra8unorm") < 0, "no ring before the claim");
+		check(ctl(fd, "ring 2 bgra8unorm 1 0") < 0, "no ring before the claim");
 		snprintf(path, sizeof path, "%s/%d/scanout", dir, n);
 		int so = open(path, O_RDONLY);
 		if (so < 0)
@@ -337,8 +337,8 @@ main(int argc, char **argv)
 		int fd2 = conn(&n2, &w2);
 		snprintf(path, sizeof path, "%s/%d/scanout", dir, n2);
 		check(open(path, O_RDONLY) < 0, "a second claim fails: screen in use");
-		check(ctl(fd, "ring 5 bgra8unorm") < 0, "a ring of 2 to 4");
-		check(ctl(fd, "ring 2 bgra8unorm") == 0, "ring");
+		check(ctl(fd, "ring 5 bgra8unorm 1 0") < 0, "a ring of 2 to 4");
+		check(ctl(fd, "ring 2 bgra8unorm 1 0") == 0, "ring");
 		check(ctl(fd, "present 0") < 0, "no present of a slot not injected");
 		check(ctl(fd, "slot 0 3 0") == 0, "slot 0");
 		check(ctl(fd, "slot 1 4 0") == 0, "slot 1");
