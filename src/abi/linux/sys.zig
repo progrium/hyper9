@@ -5667,6 +5667,22 @@ fn writeTimespec(p: *Process, va: u64, ns: i64) Err!void {
     try p.writeMem(va, &b);
 }
 
+/// msCeil rounds a non-negative wait in nanoseconds up to milliseconds, so
+/// a wait is never short. readTimespec saturates a far-off timeout (Xwayland
+/// and Chrome pass ones decades away) at maxInt(i64), where adding a
+/// millisecond less a nanosecond before dividing would overflow.
+fn msCeil(ns: i64) i64 {
+    return @divTrunc(ns, std.time.ns_per_ms) + @intFromBool(@rem(ns, std.time.ns_per_ms) != 0);
+}
+
+test "msCeil rounds up without overflowing" {
+    try std.testing.expectEqual(@as(i64, 0), msCeil(0));
+    try std.testing.expectEqual(@as(i64, 1), msCeil(1));
+    try std.testing.expectEqual(@as(i64, 1), msCeil(std.time.ns_per_ms));
+    try std.testing.expectEqual(@as(i64, 2), msCeil(std.time.ns_per_ms + 1));
+    try std.testing.expectEqual(@divTrunc(std.math.maxInt(i64), std.time.ns_per_ms) + 1, msCeil(std.math.maxInt(i64)));
+}
+
 fn readTimespec(p: *Process, va: u64) Err!i64 {
     var b: [16]u8 = undefined;
     const t32 = p.is32() and p.time32;
@@ -5697,7 +5713,7 @@ fn nanosleepClock(p: *Process, clock: u32, abs: bool, req: u64, rem: u64) Err!i6
 fn sleepNs(p: *Process, ns: i64, rem: u64) Err!i64 {
     const start = kern.monoNs();
     // The kernel sleeps in milliseconds; round up so a sleep is never short.
-    const ms = @divTrunc(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+    const ms = msCeil(ns);
     if (ms == 0) return 0;
     kern.sleep(ms) catch {
         if (rem != 0) {
@@ -5760,7 +5776,7 @@ fn futex(p: *Process, uaddr_in: u64, op: u32, val: u32, timeout: u64, uaddr2_in:
                 // WAIT_BITSET's is absolute, on the clock the flag names.
                 if (cmd == FUTEX_WAIT_BITSET) ns -= if (op & FUTEX_CLOCK_REALTIME != 0) vclock.wallNs() else vclock.monoNs();
                 if (ns <= 0) return if (@atomicLoad(u32, word, .seq_cst) != val) -E.AGAIN else -E.TIMEDOUT;
-                ms = @divTrunc(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                ms = msCeil(ns);
             }
             return switch (kc.futexWait(key, uaddr, word, val, bitset, ms) catch return -E.INTR) {
                 .woken => 0,
@@ -7858,7 +7874,7 @@ fn pollCall(p: *Process, s: Sys, c: Call) Err!i64 {
     } else if (c.a[2] != 0) {
         const ns = try readTimespec(p, c.a[2]);
         if (ns < 0) return -E.INVAL;
-        ms = @divTrunc(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+        ms = msCeil(ns);
     }
     const pf = p.gpa.alloc(kc.PollFd, @max(n, 1)) catch return -E.NOMEM;
     defer p.gpa.free(pf);
@@ -7879,11 +7895,11 @@ fn selectCall(p: *Process, s: Sys, c: Call) Err!i64 {
             const sec = try p.readLong(c.a[4]);
             const usec = try p.readLong(c.a[4] + p.longSize());
             if (sec < 0 or usec < 0) return -E.INVAL;
-            ms = sec * 1000 + @divTrunc(usec + 999, 1000);
+            ms = std.math.add(i64, std.math.mul(i64, sec, 1000) catch std.math.maxInt(i64), @divTrunc(usec, 1000) + @intFromBool(@rem(usec, 1000) != 0)) catch std.math.maxInt(i64);
         } else {
             const ns = try readTimespec(p, c.a[4]);
             if (ns < 0) return -E.INVAL;
-            ms = @divTrunc(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+            ms = msCeil(ns);
         }
     }
     const words = (nfds + 63) / 64;
