@@ -1,9 +1,10 @@
 // zig build vulkan-driver: the guest's Vulkan driver (design/vulkan-driver.md)
 // for amd64 and arm64 Linux against glibc and musl, into
 // zig-out/vulkan-driver/<arch>-<libc>/: libvulkan_h9.so, its manifest
-// h9_icd.<cpu>.json, and libh9_tint.so, Tint's SPIR-V to WGSL behind
-// tint/h9_tint.h and tint/h9_xfb.h, which the driver links along with
-// gpu-client's libwebgpu_h9.so. The driver finds both beside itself.
+// h9_icd.<cpu>.json, libh9_tint.so, Tint's SPIR-V to WGSL behind
+// tint/h9_tint.h and tint/h9_xfb.h, and a copy of gpu-client's
+// libwebgpu_h9.so, the two libraries the driver links and finds beside
+// itself. The musl builds with Wayland also have wlvk (test/wlvk.c).
 //
 // Tint builds from Dawn's source at the pinned revision (-Ddawn-src, the
 // same checkout gpu-client uses): tint/sources.txt lists the files Dawn's
@@ -86,7 +87,7 @@ pub fn tint(b: *std.Build, dawn: []const u8, gen: std.Build.LazyPath, t: client.
 // links src/h9 to this directory, as scripts/vulkan-driver.sh does.
 fn patchMesa(b: *std.Build, mesa: []const u8) *std.Build.Step.Run {
     const script =
-        \\git -C "$1" checkout -q -- meson.build meson.options src/meson.build &&
+        \\git -C "$1" checkout -q -- meson.build meson.options src/meson.build src/vulkan/wsi &&
         \\git -C "$1" apply "$(realpath "$2")" &&
         \\ln -sfn "$(realpath "$3")" "$1/src/h9"
     ;
@@ -95,6 +96,35 @@ fn patchMesa(b: *std.Build, mesa: []const u8) *std.Build.Step.Run {
     run.addDirectoryArg(b.path("src/gpu/vulkan"));
     run.has_side_effects = true;
     return run;
+}
+
+// waylandRoot is h9wl's Alpine root for a musl target (scripts/fetch.sh
+// gui), whose libwayland-client the driver's Wayland WSI is built against,
+// or null where there's none.
+fn waylandRoot(b: *std.Build, t: client.Target) ?[]const u8 {
+    if (t.abi != .musl) return null;
+    const arch = if (t.arch == .x86_64) "amd64" else "arm64";
+    const root = b.pathJoin(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, ".local/linux", b.fmt("gui-{s}", .{arch}) });
+    std.Io.Dir.cwd().access(b.graph.io, b.pathJoin(&.{ root, "usr/lib/pkgconfig/wayland-client.pc" }), .{}) catch return null;
+    return root;
+}
+
+// wlvk is test/wlvk.c, a Vulkan Wayland client linked to the driver in out
+// with no loader, for the driver's swapchains on h9wl.
+fn wlvk(b: *std.Build, mesa_src: []const u8, t: client.Target, root: []const u8, out: std.Build.LazyPath) *std.Build.Step.Compile {
+    const target = b.resolveTargetQuery(.{ .cpu_arch = t.arch, .os_tag = .linux, .abi = .musl });
+    const m = b.createModule(.{ .target = target, .optimize = .ReleaseSafe, .link_libc = true });
+    const flags = [_][]const u8{ "-std=gnu11", "-Wall", "-Wno-unused-parameter" };
+    m.addCSourceFiles(.{ .root = b.path("src/gpu/vulkan/test"), .files = &.{"wlvk.c"}, .flags = &flags });
+    m.addCSourceFiles(.{ .root = b.path("src/h9wl/proto"), .files = &.{"xdg-shell-protocol.c"}, .flags = &flags });
+    m.addIncludePath(b.path("src/h9wl/proto"));
+    m.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ mesa_src, "include" }) });
+    m.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/include" }) });
+    m.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/lib" }) });
+    m.addLibraryPath(out);
+    for ([_][]const u8{ "wayland-client", "vulkan_h9", "m" }) |l| m.linkSystemLibrary(l, .{ .use_pkg_config = .no });
+    m.addRPathSpecial("$ORIGIN");
+    return b.addExecutable(.{ .name = "wlvk", .root_module = m, .linkage = .dynamic });
 }
 
 // driver builds libvulkan_h9.so and its manifest for one target into a
@@ -120,13 +150,7 @@ fn driver(b: *std.Build, mesa: *std.Build.Step.Run, mesa_src: []const u8, gpu: c
     const out = run.addOutputDirectoryArg("driver");
     // Wayland WSI for musl, against h9wl's Alpine root (scripts/fetch.sh gui)
     // when it's there; headless otherwise.
-    if (t.abi == .musl) {
-        const arch = if (t.arch == .x86_64) "amd64" else "arm64";
-        const root = b.pathJoin(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, ".local/linux", b.fmt("gui-{s}", .{arch}) });
-        if (std.Io.Dir.cwd().access(b.graph.io, b.pathJoin(&.{ root, "usr/lib/pkgconfig/wayland-client.pc" }), .{})) |_| {
-            run.addArg(root);
-        } else |_| {}
-    }
+    if (waylandRoot(b, t)) |root| run.addArg(root);
     // Meson tracks Mesa's and the driver's sources itself.
     run.has_side_effects = true;
     return out;
@@ -146,6 +170,10 @@ pub fn addSteps(b: *std.Build, gpu: client.Built) void {
         const dest: std.Build.InstallDir = .{ .custom = b.fmt("vulkan-driver/{s}", .{t.dir}) };
         step.dependOn(&b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = dest }, .dylib_symlinks = false }).step);
         const out = driver(b, mesa_patched, mesa, gpu, t, webgpu, lib);
+        // With gpu-client's library beside them, the directory is all a
+        // root needs besides a loader.
+        step.dependOn(&b.addInstallFileWithDir(webgpu.getEmittedBin(), dest, "libwebgpu_h9.so").step);
+        if (waylandRoot(b, t)) |root| step.dependOn(&b.addInstallArtifact(wlvk(b, mesa, t, root, out), .{ .dest_dir = .{ .override = dest } }).step);
         step.dependOn(&b.addInstallDirectory(.{ .source_dir = out, .install_dir = dest, .install_subdir = "" }).step);
     }
 }
