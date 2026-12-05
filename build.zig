@@ -1,4 +1,5 @@
 const std = @import("std");
+const gpu_dawn = @import("src/gpu/dawn/build.zig");
 const frontmatter = @import("tools/frontmatter.zig");
 const guesttree = @import("tools/guesttree.zig");
 
@@ -1035,9 +1036,11 @@ fn addGpuSources(b: *std.Build, kern: *std.Build.Step.Compile, gpu: Gpu, flags: 
         .echo => m.addCSourceFiles(.{ .root = b.path("src/gpu"), .files = &.{"echo.c"}, .flags = flags }),
         // The Dawn server (the gpu-device proposal's src/gpu/ C++), which
         // implements the same symbols.
-        .dawn => {
-            const fail = b.addFail("-Dgpu=dawn: the Dawn server isn't built into this tree yet");
-            kern.step.dependOn(&fail.step);
+        // src/gpu/dawn/build.zig: server.cpp, and the prebuilt Dawn from
+        // scripts/fetch.sh dawn. On Linux the target must be glibc.
+        .dawn => switch (gpu_dawn.find(b, kern.root_module.resolved_target.?.result)) {
+            .ok => |d| gpu_dawn.link(b, m, d),
+            .missing => |why| kern.step.dependOn(&b.addFail(b.fmt("-Dgpu=dawn: {s}", .{why})).step),
         },
     }
 }
@@ -2049,6 +2052,27 @@ pub fn build(b: *std.Build) void {
         const bin = b.addObjCopy(obj.getEmittedBin(), .{ .format = .binary, .only_section = ".text" });
         engine_tests.root_module.addAnonymousImport(b.fmt("{s}_{s}", .{ set.prefix, name }), .{ .root_source_file = bin.getOutput() });
     };
+    // The GPU device's Dawn server, tested on the host with Dawn's wire
+    // client in the same process (design/gpu-device.md). Needs Dawn in
+    // .local/dawn (scripts/fetch.sh dawn), and a Vulkan driver on Linux:
+    // VK_ICD_FILENAMES picks lavapipe or SwiftShader, H9_GPU_BACKEND=vulkan
+    // or null an adapter.
+    {
+        const host = b.graph.host.result;
+        const gpu_target = if (host.os.tag == .linux)
+            b.resolveTargetQuery(.{ .cpu_arch = host.cpu.arch, .os_tag = .linux, .abi = .gnu, .glibc_version = .{ .major = 2, .minor = 31, .patch = 0 } })
+        else
+            b.graph.host;
+        const step = b.step("gpu-dawn-test", "Run the Dawn GPU server's host tests (needs scripts/fetch.sh dawn)");
+        switch (gpu_dawn.find(b, gpu_target.result)) {
+            .ok => |d| {
+                const run = b.addRunArtifact(gpu_dawn.addTest(b, gpu_target, d));
+                run.addPassthruArgs();
+                step.dependOn(&run.step);
+            },
+            .missing => |why| step.dependOn(&b.addFail(why).step),
+        }
+    }
     const test_step = b.step("test", "Run unit tests and the engine tests (not the integration cases)");
     test_step.dependOn(&b.addRunArtifact(mod_tests).step);
     // The kernel's Zig's own cases (design/kernel-port.md).
