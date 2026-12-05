@@ -24,8 +24,11 @@
 #include <draw.h>
 #include <memdraw.h>
 #include "screen.h"
+#ifdef H9_PRESENT
+#include "present.h"
+#endif
 
-extern void h9_kbdkey(Rune, int);	/* src/kern/dev/gfx.zig */
+#include "input.h"
 extern int h9_gfx_headless_open(void);	/* gfx.c */
 void h9_hl_screensize(Rectangle, ulong);
 
@@ -137,14 +140,14 @@ h9_hl_clipwrite(char *buf)
 void
 h9_gfx_headless_key(Rune r, int down)
 {
-	h9_kbdkey(r, down);
+	h9_input_key(r, down);
 }
 
 /* The mouse at x, y with buttons b (1 left, 2 middle, 4 right). */
 void
 h9_gfx_headless_mouse(int x, int y, int b)
 {
-	absmousetrack(x, y, b, ticks());
+	h9_input_absmouse(x, y, b, ticks());
 }
 
 /* The headless screen's "host clipboard": a copy the caller frees with free(). */
@@ -188,6 +191,12 @@ h9_gfx_headless_pixels(uchar *buf, long n)
 	dy = Dy(gscreen->r);
 	if(n < 4L*dx*dy)
 		return -1;
+#ifdef H9_PRESENT
+	/* What the presenter showed, read back from its texture
+	 * (design/gpu-screen.md), after every flush so far. */
+	if(h9_present_active())
+		return h9_present_readback(buf, n);
+#endif
 	for(y = 0; y < dy; y++){
 		row = byteaddr(gscreen, Pt(gscreen->r.min.x, gscreen->r.min.y+y));
 		memmove(buf + 4L*dx*y, row, 4L*dx);
