@@ -21,6 +21,11 @@
 // a driver without VK_KHR_external_semaphore_fd (lavapipe) can't share;
 // export says so. SwiftShader can.
 //
+// On macOS the memory is an IOSurface h9 makes, and each connection
+// imports it with SharedTextureMemoryIOSurface. A handover's fence is the
+// ending device's MTLSharedEvent and the value it signals, which the next
+// device's BeginAccess waits for on the GPU.
+//
 // State shared between connections (the tokens, and who holds access) is
 // under one lock; different connections' kprocs run at once.
 #include "conn.h"
@@ -45,6 +50,10 @@
 #include <dawn/native/VulkanBackend.h>
 #include <sys/random.h>
 #define H9_SHARE_VULKAN 1
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurfaceRef.h>
+#define H9_SHARE_METAL 1
 #endif
 
 namespace {
@@ -93,12 +102,17 @@ struct Shared {
     h9gpu_conn* payer = nullptr;
     int64_t bytes = 0;
 
-    // The handover from the last end: its fence, exported, and the
-    // image's layouts (Vulkan), for the next begin.
+    // The handover from the last end: its fence, exported, the value it
+    // signals, and the image's layouts (Vulkan), for the next begin.
     int fenceFd = -1;
     WGPUSharedFenceType fenceType = WGPUSharedFenceType(0);
+    uint64_t fenceValue = 0;
     bool initialized = false;
     int32_t oldLayout = 0, newLayout = 0;
+#if H9_SHARE_METAL
+    CFTypeRef event = nullptr;  // the id<MTLSharedEvent>, retained
+    IOSurfaceRef surface = nullptr;
+#endif
 
 #if H9_SHARE_VULKAN
     int memFd = -1;
@@ -317,6 +331,45 @@ void freeMemory(Shared* s) {
     s->memFd = -1;
 }
 
+#elif H9_SHARE_METAL
+
+// Makes s's memory, an IOSurface of s's size and format. Each connection
+// imports the same surface; Dawn retains it for its own.
+bool allocate(WGPUDevice, Shared* s, char* err, size_t nerr) {
+    // kCVPixelFormatType_32RGBA and _32BGRA, the formats Dawn maps to
+    // rgba8unorm and bgra8unorm.
+    int32_t w = int32_t(s->w), h = int32_t(s->h), bpe = 4;
+    int32_t fourcc = s->format == WGPUTextureFormat_RGBA8Unorm ? 0x52474241 : 0x42475241;  // 'RGBA', 'BGRA'
+    CFNumberRef vals[] = {CFNumberCreate(nullptr, kCFNumberSInt32Type, &w), CFNumberCreate(nullptr, kCFNumberSInt32Type, &h),
+                          CFNumberCreate(nullptr, kCFNumberSInt32Type, &bpe),
+                          CFNumberCreate(nullptr, kCFNumberSInt32Type, &fourcc)};
+    const void* keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat};
+    CFDictionaryRef d = CFDictionaryCreate(nullptr, keys, reinterpret_cast<const void**>(vals), 4,
+                                           &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    for (CFNumberRef v : vals) CFRelease(v);
+    s->surface = IOSurfaceCreate(d);
+    CFRelease(d);
+    if (s->surface == nullptr) {
+        seterr(err, nerr, "can't make an IOSurface for a shared texture");
+        return false;
+    }
+    return true;
+}
+
+WGPUSharedTextureMemory importMemory(WGPUDevice dev, Shared* s) {
+    WGPUSharedTextureMemoryIOSurfaceDescriptor io = WGPU_SHARED_TEXTURE_MEMORY_IO_SURFACE_DESCRIPTOR_INIT;
+    io.ioSurface = static_cast<void*>(s->surface);
+    io.allowStorageBinding = false;
+    WGPUSharedTextureMemoryDescriptor d = WGPU_SHARED_TEXTURE_MEMORY_DESCRIPTOR_INIT;
+    d.nextInChain = &io.chain;
+    return P().deviceImportSharedTextureMemory(dev, &d);
+}
+
+void freeMemory(Shared* s) {
+    if (s->surface != nullptr) CFRelease(s->surface);
+    s->surface = nullptr;
+}
+
 #else
 
 bool allocate(WGPUDevice, Shared*, char* err, size_t nerr) {
@@ -334,6 +387,15 @@ void freeMemory(Shared*) {}
 bool begin(Entry* e, char* err, size_t nerr) {
     Shared* s = e->s;
     WGPUSharedFence fence = nullptr;
+#if H9_SHARE_METAL
+    if (s->event != nullptr) {
+        WGPUSharedFenceDescriptor fd = WGPU_SHARED_FENCE_DESCRIPTOR_INIT;
+        WGPUSharedFenceMTLSharedEventDescriptor ev = WGPU_SHARED_FENCE_MTL_SHARED_EVENT_DESCRIPTOR_INIT;
+        ev.sharedEvent = const_cast<void*>(s->event);
+        fd.nextInChain = &ev.chain;
+        fence = P().deviceImportSharedFence(e->dev, &fd);  // retains it
+    }
+#endif
     if (s->fenceFd >= 0) {
         WGPUSharedFenceDescriptor fd = WGPU_SHARED_FENCE_DESCRIPTOR_INIT;
         WGPUSharedFenceSyncFDDescriptor sync = WGPU_SHARED_FENCE_SYNC_FD_DESCRIPTOR_INIT;
@@ -350,18 +412,21 @@ bool begin(Entry* e, char* err, size_t nerr) {
         close(s->fenceFd);
         s->fenceFd = -1;
     }
+    WGPUSharedTextureMemoryBeginAccessDescriptor d = WGPU_SHARED_TEXTURE_MEMORY_BEGIN_ACCESS_DESCRIPTOR_INIT;
+#if H9_SHARE_VULKAN
+    // Metal's BeginAccess takes no chained state.
     WGPUSharedTextureMemoryVkImageLayoutBeginState layout = WGPU_SHARED_TEXTURE_MEMORY_VK_IMAGE_LAYOUT_BEGIN_STATE_INIT;
     layout.oldLayout = s->oldLayout;
     layout.newLayout = s->newLayout;
-    WGPUSharedTextureMemoryBeginAccessDescriptor d = WGPU_SHARED_TEXTURE_MEMORY_BEGIN_ACCESS_DESCRIPTOR_INIT;
     d.nextInChain = &layout.chain;
+#endif
     d.initialized = s->initialized;
-    uint64_t one = 1;
+    uint64_t value = s->fenceValue;
     if (fence != nullptr) {
         d.fenceCount = 1;
         d.fences = &fence;
         d.signaledValueCount = 1;
-        d.signaledValues = &one;
+        d.signaledValues = &value;
     }
     WGPUStatus st = P().sharedTextureMemoryBeginAccess(e->stm, e->tex, &d);
     if (fence != nullptr) P().sharedFenceRelease(fence);
@@ -378,9 +443,11 @@ bool begin(Entry* e, char* err, size_t nerr) {
 // for the next begin.
 bool end(Entry* e, char* err, size_t nerr) {
     Shared* s = e->s;
-    WGPUSharedTextureMemoryVkImageLayoutEndState layout = WGPU_SHARED_TEXTURE_MEMORY_VK_IMAGE_LAYOUT_END_STATE_INIT;
     WGPUSharedTextureMemoryEndAccessState st = WGPU_SHARED_TEXTURE_MEMORY_END_ACCESS_STATE_INIT;
+#if H9_SHARE_VULKAN
+    WGPUSharedTextureMemoryVkImageLayoutEndState layout = WGPU_SHARED_TEXTURE_MEMORY_VK_IMAGE_LAYOUT_END_STATE_INIT;
     st.nextInChain = &layout.chain;
+#endif
     WGPUStatus rc = P().sharedTextureMemoryEndAccess(e->stm, e->tex, &st);
     e->access = false;
     if (s->holder == e) s->holder = nullptr;
@@ -389,10 +456,31 @@ bool end(Entry* e, char* err, size_t nerr) {
         return false;
     }
     s->initialized = st.initialized;
+#if H9_SHARE_VULKAN
     s->oldLayout = layout.oldLayout;
     s->newLayout = layout.newLayout;
+#endif
     if (s->fenceFd >= 0) close(s->fenceFd);
     s->fenceFd = -1;
+#if H9_SHARE_METAL
+    // The event is the device's timeline; the value is where this end is.
+    s->fenceValue = st.fenceCount > 0 && st.signaledValues != nullptr ? st.signaledValues[0] : 0;
+#else
+    s->fenceValue = 1;  // a binary semaphore
+#endif
+#if H9_SHARE_METAL
+    if (s->event != nullptr) CFRelease(s->event);
+    s->event = nullptr;
+    if (st.fenceCount > 0) {
+        WGPUSharedFenceExportInfo info = WGPU_SHARED_FENCE_EXPORT_INFO_INIT;
+        WGPUSharedFenceMTLSharedEventExportInfo ev = WGPU_SHARED_FENCE_MTL_SHARED_EVENT_EXPORT_INFO_INIT;
+        info.nextInChain = &ev.chain;
+        P().sharedFenceExportInfo(st.fences[0], &info);
+        s->fenceType = info.type;
+        // The fence owns its event: kept past the fence for the next begin.
+        if (ev.sharedEvent != nullptr) s->event = CFRetain(ev.sharedEvent);
+    }
+#else
     if (st.fenceCount > 0) {
         WGPUSharedFenceExportInfo info = WGPU_SHARED_FENCE_EXPORT_INFO_INIT;
         P().sharedFenceExportInfo(st.fences[0], &info);
@@ -404,6 +492,7 @@ bool end(Entry* e, char* err, size_t nerr) {
         int h = info.type == WGPUSharedFenceType_SyncFD ? sync.handle : sem.handle;
         if (h >= 0) s->fenceFd = fcntl(h, F_DUPFD_CLOEXEC, 0);  // the fence owns h
     }
+#endif
     P().sharedTextureMemoryEndAccessStateFreeMembers(st);
     return true;
 }
@@ -421,6 +510,9 @@ void drop(Entry* e) {
         if (s->payer != nullptr) s->payer->charge(-s->bytes);
         gTokens.erase(s->token);
         if (s->fenceFd >= 0) close(s->fenceFd);
+#if H9_SHARE_METAL
+        if (s->event != nullptr) CFRelease(s->event);
+#endif
         freeMemory(s);
         delete s;
     }
@@ -514,12 +606,20 @@ int doExport(h9gpu_conn* c, int argc, const char* const* argv, char* err, size_t
         seterr(err, nerr, "no device %u %u", did, dgen);
         return -1;
     }
+#if H9_SHARE_METAL
+    if (!P().deviceHasFeature(dev, WGPUFeatureName_SharedTextureMemoryIOSurface) ||
+        !P().deviceHasFeature(dev, WGPUFeatureName_SharedFenceMTLSharedEvent)) {
+        seterr(err, nerr, "this GPU can't share textures (it needs IOSurface textures and MTLSharedEvent)");
+        return -1;
+    }
+#else
     if (!P().deviceHasFeature(dev, WGPUFeatureName_SharedTextureMemoryOpaqueFD) ||
         !(P().deviceHasFeature(dev, WGPUFeatureName_SharedFenceVkSemaphoreOpaqueFD) ||
           P().deviceHasFeature(dev, WGPUFeatureName_SharedFenceSyncFD))) {
         seterr(err, nerr, "this GPU can't share textures (it needs external memory and semaphore FDs)");
         return -1;
     }
+#endif
     int64_t bytes = int64_t(w) * h * 4;
     if (!c->charge(bytes)) {
         seterr(err, nerr, "the shared texture is over --gpu-memory");
@@ -602,8 +702,13 @@ int h9gpu_dawn_sharing_ctl(h9gpu_conn* c, int argc, const char* const* argv, cha
 }
 
 void h9gpu_dawn_sharing_features(WGPUAdapter a, std::vector<WGPUFeatureName>& out) {
+#if H9_SHARE_METAL
+    const WGPUFeatureName mem[] = {WGPUFeatureName_SharedTextureMemoryIOSurface};
+    const WGPUFeatureName fences[] = {WGPUFeatureName_SharedFenceMTLSharedEvent};
+#else
     const WGPUFeatureName mem[] = {WGPUFeatureName_SharedTextureMemoryOpaqueFD};
     const WGPUFeatureName fences[] = {WGPUFeatureName_SharedFenceVkSemaphoreOpaqueFD, WGPUFeatureName_SharedFenceSyncFD};
+#endif
     for (WGPUFeatureName f : mem)
         if (P().adapterHasFeature(a, f)) out.push_back(f);
     for (WGPUFeatureName f : fences)
