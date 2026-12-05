@@ -26,6 +26,9 @@
 // The connection's return frames, handed to cfg.out only from inside a
 // conn call on the kproc. Dawn can serialize a callback from another
 // thread (an AllowSpontaneous callback on a worker), so it's locked.
+// H9_GPU_PROFILE=timeline's events (server.cpp).
+void h9gpu_timeline(const char* what, uint64_t n);
+
 struct Out;
 // The Out of the conn call this thread is in, if any (Scope sets it).
 inline thread_local const Out* tlsOut = nullptr;
@@ -68,7 +71,10 @@ struct Out final : dawn::wire::CommandSerializer {
                 ctx = wakectx;
             }
             // Under the lock, so a wake can't outlive clearing it.
-            if (w != nullptr) w(ctx);
+            if (w != nullptr) {
+                h9gpu_timeline("wake", ready.size());
+                w(ctx);
+            }
         }
         return true;
     }
@@ -166,6 +172,7 @@ struct h9gpu_conn {
 
     void drain() {
         for (auto& f : out.take()) {
+            h9gpu_timeline("reply", f.size());
             if (cfg.out != nullptr) cfg.out(cfg.ctx, reinterpret_cast<const uint8_t*>(f.data()), f.size());
         }
     }

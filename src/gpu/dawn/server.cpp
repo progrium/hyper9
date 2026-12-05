@@ -80,6 +80,11 @@ thread_local h9gpu_conn* tlsConn = nullptr;
 }  // namespace
 
 namespace {
+void timeline(const char* what, uint64_t n);
+}
+void h9gpu_timeline(const char* what, uint64_t n) { timeline(what, n); }
+
+namespace {
 
 struct Scope {
     h9gpu_conn* prev;
@@ -824,6 +829,7 @@ size_t h9gpu_conn_reply(h9gpu_conn* c, char* buf, size_t n) {
 int h9gpu_conn_tick(h9gpu_conn* c) {
     Scope s(c);
     uint64_t t0 = gProfile ? nowNs() : 0;
+    timeline("tick", 0);
     bool busy = dawn::native::InstanceProcessEvents(c->instance);
     if (gProfile) {
         c->prof.tick += nowNs() - t0;
