@@ -16,7 +16,8 @@
 #
 # The driver is .local/vulkan-driver/mesa/src/h9/driver/libvulkan_h9.so,
 # and its manifest for running from the build tree is
-# h9_devenv_icd.<cpu>.json beside it. Needs cmake, ninja, meson, clang,
+# h9_devenv_icd.<cpu>.json beside it. Needs cmake, ninja, meson (1.5 or
+# later, as Mesa requires; Ubuntu 24.04's is 1.3, so pip install it), clang,
 # glslang, and Mesa's build dependencies (python3-mako, libdrm,
 # wayland, and xcb). The first build takes about 30 minutes on 4 cores.
 #
@@ -50,7 +51,7 @@ cmake -S "$dawn" -B "$dout" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 	-DTINT_BUILD_GLSL_WRITER=OFF -DTINT_BUILD_HLSL_WRITER=OFF -DTINT_BUILD_GLSL_VALIDATOR=OFF \
 	-DDAWN_WERROR=OFF -DCMAKE_PROJECT_Dawn_INCLUDE="$H9_ROOT/src/gpu/vulkan/tint/dawn.cmake" >/dev/null
 ninja -C "$dout" webgpu_dawn h9_tint
-loader=$(ldconfig -p | awk '/libvulkan.so.1 /{print $NF; exit}')
+loader=$(ldconfig -p | awk '/libvulkan.so.1 / && !f {print $NF; f=1}')
 [ -n "$loader" ] && cp -L "$loader" "$dout/src/dawn/native/"
 
 cat >"$out/pc/webgpu_dawn.pc" <<PC
