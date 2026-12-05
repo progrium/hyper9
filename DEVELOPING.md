@@ -292,6 +292,25 @@ The library looks for the device at `$H9_GPU`, `/dev/gpu`, then
 the ones a program can wait on (submits, `Async` calls, `ProcessEvents`,
 and `WaitAny`).
 
+`zig-out/gpu-client/include` also has `webgpu/webgpu.h` and
+`webgpu/webgpu_cpp.h` at the pin, for building guest programs against
+the library. Programs written for native Dawn work unchanged: the
+library takes Dawn's toggle descriptors out of their instance, adapter,
+and device requests (h9's server drops a guest's toggles anyway), and
+reports `ImplicitDeviceSynchronization`, which its one lock around every
+call makes true but which Dawn Wire never passes through.
+
+`scripts/llama-gpu-demo.sh` is the device's demo: it builds llama.cpp
+(`LLAMA_CPP_REV` in `scripts/pins.sh`, `scripts/fetch.sh llama`) for the
+Alpine root with ggml's WebGPU backend over `libwebgpu_h9.so`, then runs
+`llama-bench` and a greedy completion in the guest with and without
+`--gpu`, and prints tokens per second for both. It takes a GGUF model,
+or downloads Qwen2.5-0.5B-Instruct, or, where it can't, writes one of
+the same shapes with random weights (`scripts/llama-random-gguf.py`).
+`test-backend-ops -b WebGPU`, built beside them in
+`.local/llama/<arch>/run`, checks each of ggml's operations on the
+device against the CPU's.
+
 ### Vulkan driver
 
 The guest's Vulkan driver ([vulkan-driver](design/vulkan-driver.md)),

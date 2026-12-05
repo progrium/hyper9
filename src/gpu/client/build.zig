@@ -222,6 +222,13 @@ pub fn addSteps(b: *std.Build) Built {
     const optimize: std.builtin.OptimizeMode = .ReleaseSmall;
     const g = generate(b, dawn);
     step.dependOn(&b.addInstallFileWithDir(b.path("src/gpu/client/h9gpu_client.h"), .{ .custom = "gpu-client/include" }, "h9gpu_client.h").step);
+    // webgpu.h and webgpu_cpp.h at the pin, for building guest programs
+    // against the library (scripts/llama-gpu-demo.sh): Dawn's own headers
+    // in include/webgpu, which include the generated ones in include/dawn.
+    for ([_][]const u8{ "webgpu.h", "webgpu_cpp.h", "webgpu_cpp_print.h", "webgpu_enum_class_bitmasks.h" }) |h|
+        step.dependOn(&b.addInstallFileWithDir(.{ .cwd_relative = b.pathJoin(&.{ dawn, "include/webgpu", h }) }, .{ .custom = "gpu-client/include/webgpu" }, h).step);
+    for ([_][]const u8{ "dawn/webgpu.h", "dawn/webgpu_cpp.h", "dawn/webgpu_cpp_print.h", "webgpu/webgpu_cpp_chained_struct.h" }) |h|
+        step.dependOn(&b.addInstallFileWithDir(g.gen.path(b, b.pathJoin(&.{ "include", h })), .{ .custom = "gpu-client/include" }, h).step);
     var libs: [targets.len]*std.Build.Step.Compile = undefined;
     for (targets, 0..) |t, i| {
         const lib = library(b, dawn, g, t, optimize);

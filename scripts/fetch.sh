@@ -3,14 +3,14 @@
 # image, prebuilt Unicorn libraries (zig build lockstep's oracle), and the
 # Alpine roots into .local, and on request the release's 386 or amd64 ISO,
 # one architecture's Alpine root, the web host's Linux demo root, the
-# workloads' Linux root, h9wl's Linux root, diod, ZeroFS, and Binaryen (the web build's
-# wasm-opt).
+# workloads' Linux root, h9wl's Linux root, diod, ZeroFS, Binaryen (the web build's
+# wasm-opt), and llama.cpp's source (scripts/llama-gpu-demo.sh).
 #
 #   scripts/fetch.sh [part...]   (parts: src image unicorn
 #                                 alpine alpine-arm64 alpine-amd64
 #                                 alpine-386 iso386 isoamd64
 #                                 alpinearm64web workloads gui diod zerofs
-#                                 binaryen dawn mesa;
+#                                 binaryen dawn mesa llama;
 #                                 default src, image, unicorn, and
 #                                 alpine)
 #
@@ -25,7 +25,7 @@ mkdir -p "$H9_LOCAL"/{bin,src,cache,9front,unicorn}
 
 parts=" ${*:-src image unicorn alpine} "
 for p in $parts; do
-	case $p in src|image|unicorn|alpine|alpine-arm64|alpine-amd64|alpine-386|iso386|isoamd64|alpinearm64web|workloads|gui|diod|zerofs|binaryen|dawn|mesa) ;;
+	case $p in src|image|unicorn|alpine|alpine-arm64|alpine-amd64|alpine-386|iso386|isoamd64|alpinearm64web|workloads|gui|diod|zerofs|binaryen|dawn|mesa|llama) ;;
 	*) echo "fetch: unknown part '$p'" >&2; exit 2 ;; esac
 done
 want() { [[ $parts == *" $1 "* ]]; }
@@ -294,4 +294,8 @@ fi
 # and zig build vulkan-driver apply src/gpu/vulkan/mesa.patch to it.
 if want mesa; then
 clone "$MESA_REPO" mesa "$MESA_REV"
+fi
+
+if want llama; then
+clone "$LLAMA_CPP_REPO" llama.cpp "$LLAMA_CPP_REV"
 fi
