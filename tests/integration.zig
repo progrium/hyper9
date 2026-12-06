@@ -9427,6 +9427,12 @@ test "SCM_RIGHTS passes fds over a Unix socket, one batch per message, with MSG_
     try netCase(&le, &.{ "/mnt/term/cwd/net", "scm_rights" }, "ok scm_rights\n");
 }
 
+test "fds passed with SCM_RIGHTS go with their own message while the reader waits on the socket [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/net", "scm_race" }, "ok scm_race\n");
+}
+
 test "SEQPACKET socket pairs keep message bounds, pass SCM_CREDENTIALS, and stay sockets through SCM_RIGHTS [linux-net]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);

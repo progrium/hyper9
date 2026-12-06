@@ -44,6 +44,7 @@ const real = struct {
     extern fn h9_linux_socksend(fd: c_int, buf: [*]const u8, n: c_int, dontwait: c_int, raddr: ?*const [16]u8, rport: u16) c_int;
     extern fn h9_linux_soerror(fd: c_int) c_int;
     extern fn h9_linux_pipequeued(fd: c_int) c_int;
+    extern fn h9_linux_pipepos(fd: c_int, wr: c_int) i64;
     // drawterm's long is 32 bits (include/lib.h): a c_long here would read
     // the top half of the return register as garbage.
     extern fn h9_linux_pipetryread(fd: c_int, buf: [*]u8, n: c_int) c_int;
@@ -197,6 +198,9 @@ const stub = struct {
         return -9;
     }
     fn h9_linux_pipequeued(_: c_int) c_int {
+        return -1;
+    }
+    fn h9_linux_pipepos(_: c_int, _: c_int) i64 {
         return -1;
     }
     fn h9_linux_sockctl(_: c_int, _: [*:0]const u8) c_int {
@@ -448,6 +452,14 @@ pub fn sockSend(fd: i32, buf: []const u8, dontwait: bool, to: ?*const NetAddr) i
 /// -1 if fd isn't a pipe end.
 pub fn pipeQueued(fd: i32) i64 {
     return c.h9_linux_pipequeued(fd);
+}
+
+/// Pipe end `fd`'s stream position (qio's qpos): with `write`, just past
+/// the last byte written into the queue its writes go to; otherwise the
+/// next byte its reads take. Null if fd isn't a pipe end.
+pub fn pipePos(fd: i32, write: bool) ?u64 {
+    const r = c.h9_linux_pipepos(fd, @intFromBool(write));
+    return if (r < 0) null else @intCast(r);
 }
 
 pub const PipeRead = union(enum) { n: usize, again, not_pipe };
