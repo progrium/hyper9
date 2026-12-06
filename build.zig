@@ -765,6 +765,11 @@ fn asyncifyWasm(b: *std.Build, exe: *std.Build.Step.Compile, optimize: std.lang.
     const run = b.addSystemCommand(&.{ wasmOpt(b), "--enable-exception-handling", "--asyncify", "--pass-arg=asyncify-imports@asyncify.none", "-g" });
     for (wasm_opt_features) |f| run.addArg(b.fmt("--enable-{s}", .{f}));
     if (cpus) run.addArg("--pass-arg=asyncify-removelist@" ++ asyncify_skip);
+    // A release build inlines some of those namespaces away (ha64's, in
+    // ReleaseFast), and wasm-opt warns of each pattern that then matches
+    // nothing; the build would take the warning for a failure. Its stderr
+    // is kept as an output instead, so only its exit status counts.
+    _ = run.captureStdErr(.{});
     run.addArg(switch (optimize) { .debug => "-O1", .small => "-Oz", else => "-O2" });
     run.addArtifactArg(exe);
     run.addArg("-o");
