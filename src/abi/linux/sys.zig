@@ -5713,6 +5713,13 @@ const FUTEX_REQUEUE = 3;
 const FUTEX_CMP_REQUEUE = 4;
 const FUTEX_WAIT_BITSET = 9;
 const FUTEX_WAKE_BITSET = 10;
+// Priority-inheritance futexes, which h9 doesn't have.
+const FUTEX_LOCK_PI = 6;
+const FUTEX_UNLOCK_PI = 7;
+const FUTEX_TRYLOCK_PI = 8;
+const FUTEX_WAIT_REQUEUE_PI = 11;
+const FUTEX_CMP_REQUEUE_PI = 12;
+const FUTEX_LOCK_PI2 = 13;
 const FUTEX_CLOCK_REALTIME = 256;
 const FUTEX_WAITERS: u32 = 0x80000000;
 const FUTEX_OWNER_DIED: u32 = 0x40000000;
@@ -5779,6 +5786,11 @@ fn futex(p: *Process, uaddr_in: u64, op: u32, val: u32, timeout: u64, uaddr2_in:
             return kc.futexWake(key, uaddr, val, 0xffffffff, uaddr2, nreq, .{ .word = word, .val = val3 }) orelse -E.AGAIN;
         },
         // PI futexes and FUTEX_WAKE_OP.
+        // EOPNOTSUPP, as a kernel without PI futexes on this CPU says:
+        // musl's pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT) probes
+        // with FUTEX_LOCK_PI and returns what it gets, and PulseAudio (in
+        // Chromium) asserts that it's 0 or ENOTSUP, aborting on ENOSYS.
+        FUTEX_LOCK_PI, FUTEX_UNLOCK_PI, FUTEX_TRYLOCK_PI, FUTEX_WAIT_REQUEUE_PI, FUTEX_CMP_REQUEUE_PI, FUTEX_LOCK_PI2 => return -E.OPNOTSUPP,
         else => return -E.NOSYS,
     }
 }

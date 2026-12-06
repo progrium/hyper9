@@ -632,6 +632,25 @@ static void sched_params(void) {
 	printf("ok sched_params\n");
 }
 
+/* Priority-inheritance futexes answer EOPNOTSUPP, as on a kernel without
+ * them, so a PRIO_INHERIT mutex attribute is refused with ENOTSUP (what
+ * PulseAudio checks for) and a plain mutex still works. */
+static void pi_futex(void) {
+	int word = 0;
+	errno = 0;
+	CHECK("pi_futex", syscall(SYS_futex, &word, 6 /* FUTEX_LOCK_PI */, 0, 0, 0, 0) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	CHECK("pi_futex", syscall(SYS_futex, &word, 7 /* FUTEX_UNLOCK_PI */, 0, 0, 0, 0) == -1 && errno == EOPNOTSUPP);
+	pthread_mutexattr_t a;
+	CHECK("pi_futex", pthread_mutexattr_init(&a) == 0);
+	int r = pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+	CHECK("pi_futex", r == 0 || r == ENOTSUP);
+	pthread_mutex_t mu;
+	CHECK("pi_futex", pthread_mutex_init(&mu, r == 0 ? &a : 0) == 0);
+	CHECK("pi_futex", pthread_mutex_lock(&mu) == 0 && pthread_mutex_unlock(&mu) == 0);
+	printf("ok pi_futex\n");
+}
+
 /* A SIGKILL sent to a child at once after fork, before it may have run
  * at all, kills it: on h9's executors the child waits for its first turn
  * while the parent goes on, and a kill then was dropped, leaving waitpid
@@ -781,6 +800,7 @@ int main(int argc, char **argv) {
 		if (all || !strcmp(n, "proc_threads")) proc_threads();
 		if (all || !strcmp(n, "meminfo_threads")) meminfo_threads();
 		if (all || !strcmp(n, "sched_params")) sched_params();
+		if (all || !strcmp(n, "pi_futex")) pi_futex();
 		if (all || !strcmp(n, "kill_unstarted")) kill_unstarted();
 		if (all || !strcmp(n, "pipe_intr")) pipe_intr();
 		if (all || !strcmp(n, "getdents_threads")) getdents_threads();

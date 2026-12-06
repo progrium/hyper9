@@ -9791,6 +9791,12 @@ test "a thread's scheduling parameters read back as SCHED_OTHER at priority 0 [l
     try threadCase(&le, "sched_params");
 }
 
+test "priority-inheritance futexes are EOPNOTSUPP, so a PRIO_INHERIT mutex attribute is ENOTSUP [linux-threads]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try threadCase(&le, "pi_futex");
+}
+
 test "thread-local storage, timed waits and fork from a thread [linux-threads]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
