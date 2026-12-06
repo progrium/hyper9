@@ -194,6 +194,12 @@ pub const Cache = struct {
     epoch: u64 = 0,
 
     const recent_n = 64;
+    /// Decoded pages kept before the cache starts over: each is about
+    /// 20 KiB, every vCPU has its own cache, and a big program's threads
+    /// run thousands of text pages each. On the web host, wasm32's 4 GiB
+    /// holds h9's heap and the guest's memory together, so there it's
+    /// kept small (a hundred threads of Chromium ran it out).
+    const max_pages: u32 = if (@import("builtin").cpu.arch == .wasm32) 1024 else 16384;
 
     pub fn init(gpa: std.mem.Allocator) Cache {
         return .{ .gpa = gpa };
@@ -254,9 +260,16 @@ pub const Cache = struct {
             c.last = p;
             return p;
         };
-        const gop = c.pages.getOrPut(c.gpa, vp) catch {
-            m.exit = .{ .fault = fault(va, .exec, .unmapped) };
-            return null;
+        if (c.pages.count() >= max_pages and !c.pages.contains(vp)) c.flush();
+        // Out of heap for the cache: start it over and try again, rather
+        // than report an instruction abort the guest didn't cause (it read
+        // as a SIGSEGV on a mapped, executable page).
+        var gop = c.pages.getOrPut(c.gpa, vp) catch retry: {
+            c.flush();
+            break :retry c.pages.getOrPut(c.gpa, vp) catch {
+                m.exit = .{ .fault = fault(va, .exec, .unmapped) };
+                return null;
+            };
         };
         // Code pages are tracked in the View's arena; a Space's aren't.
         const code: ?*mem.CodePages = if (m.space == null) m.view().code else null;
@@ -269,11 +282,20 @@ pub const Cache = struct {
         const g: u32 = if (apage) |ap| code.?.gen(ap) else 0;
         if (!gop.found_existing or gop.value_ptr.*.host != h or gop.value_ptr.*.gen != g) {
             if (!gop.found_existing) {
-                gop.value_ptr.* = c.gpa.create(Page) catch {
+                const pg = c.gpa.create(Page) catch retry: {
                     _ = c.pages.remove(vp);
-                    m.exit = .{ .fault = fault(va, .exec, .unmapped) };
-                    return null;
+                    c.flush();
+                    gop = c.pages.getOrPut(c.gpa, vp) catch {
+                        m.exit = .{ .fault = fault(va, .exec, .unmapped) };
+                        return null;
+                    };
+                    break :retry c.gpa.create(Page) catch {
+                        _ = c.pages.remove(vp);
+                        m.exit = .{ .fault = fault(va, .exec, .unmapped) };
+                        return null;
+                    };
                 };
+                gop.value_ptr.* = pg;
             }
             const p = gop.value_ptr.*;
             p.host = h;
