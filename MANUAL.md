@@ -2129,6 +2129,16 @@ h9 --gfx --gpu --dir ROOT:#L --cwd zig-out/h9wl/amd64-musl \
     /mnt/term/cwd/h9wl -- chromium-browser --no-sandbox --ozone-platform=wayland'
 ```
 
+Chromium shows a bar warning about `--no-sandbox` under its toolbar. A
+managed policy in the root turns it off, at the cost of "Managed by your
+organization" at the bottom of Chromium's menu:
+
+```sh
+mkdir -p ROOT/etc/chromium/policies/managed
+echo '{"CommandLineFlagSecurityWarningsEnabled": false}' \
+  >ROOT/etc/chromium/policies/managed/h9.json
+```
+
 ### 18. Building software inside h9
 
 **In Plan 9**

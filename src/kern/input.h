@@ -6,7 +6,8 @@
  * telecons proposal posts remote input here too.
  *
  * Scroll steps are buttons 8 (up) and 16 (down), as Plan 9's mouse
- * format carries them.
+ * format carries them; h9_input_absmouse and h9_input_mouse release each
+ * step right after it.
  */
 
 typedef struct H9input H9input;
@@ -35,3 +36,10 @@ void	h9_input_post(H9input*);
 void	h9_input_key(Rune, int);
 void	h9_input_absmouse(int, int, int, ulong);
 void	h9_input_mouse(int, int, int, ulong);
+
+/* A window backend's absmousetrack (gfx-gui.h): h9_input_absmouse with
+ * the buttons h9_input_hostbuttons returns, when it's set, for the
+ * buttons the backend reported. src/host/gfx-cocoa.m sets it, as Cocoa's
+ * drawterm reads the buttons held now rather than the event's. */
+void	h9_gui_absmouse(int, int, int, ulong);
+extern int	(*h9_input_hostbuttons)(int);
