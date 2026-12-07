@@ -34,7 +34,7 @@ static const struct wl_message h9_gpu_buffer_v1_requests[] = {
 };
 
 WL_PRIVATE const struct wl_interface h9_gpu_buffer_v1_interface = {
-	"h9_gpu_buffer_v1", 1,
+	"h9_gpu_buffer_v1", 2,
 	2, h9_gpu_buffer_v1_requests,
 	0, NULL,
 };

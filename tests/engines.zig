@@ -2769,7 +2769,7 @@ const GfxRun = struct {
     done: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     started: bool = false,
-    mounts: [2]h9.Machine.Mount = undefined,
+    mounts: [3]h9.Machine.Mount = undefined,
     script_buf: [512]u8 = undefined,
     script_argv: [3][]const u8 = undefined,
 
@@ -2781,6 +2781,8 @@ const GfxRun = struct {
         root: ?[]const u8 = null,
         /// A Linux root, for a Linux guest (design/epoch-0/linux-personality.md).
         linux_root: ?[]const u8 = null,
+        /// Another layer on the Linux root, unioned after it.
+        linux_layer: ?[]const u8 = null,
         cwd: ?[]const u8 = null,
         arch: engine.Arch = .arm64,
         clipboard: bool = true,
@@ -2804,6 +2806,10 @@ const GfxRun = struct {
             n += 1;
         }
         if (o.linux_root) |r| {
+            g.mounts[n] = .{ .kind = .dir, .src = r, .dst = "#L" };
+            n += 1;
+        }
+        if (o.linux_layer) |r| {
             g.mounts[n] = .{ .kind = .dir, .src = r, .dst = "#L" };
             n += 1;
         }
@@ -3036,6 +3042,11 @@ fn startH9wl(g: *GfxRun, paths: [2][]const u8, prog: []const u8) !bool {
 /// `cmd` is h9wl's command line, which may start with environment
 /// assignments.
 fn startH9wlWith(g: *GfxRun, paths: [2][]const u8, cmd: []const u8, prog: []const u8) !bool {
+    return startH9wlLayer(g, paths, null, cmd, prog);
+}
+
+/// With `layer` on the Linux root too.
+fn startH9wlLayer(g: *GfxRun, paths: [2][]const u8, layer: ?[]const u8, cmd: []const u8, prog: []const u8) !bool {
     var sb: [512]u8 = undefined;
     const script = try std.fmt.bufPrint(&sb, "export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR; cd /mnt/term/cwd && exec env {s} -- {s}", .{ cmd, prog });
     g.script_buf = sb;
@@ -3044,7 +3055,7 @@ fn startH9wlWith(g: *GfxRun, paths: [2][]const u8, cmd: []const u8, prog: []cons
     // Linux, and elsewhere (an Intel Mac) the emulator.
     const kind: engine.Choice = if (h9wl_arm64) .auto else if (builtin.os.tag == .linux) .sud else .hcpu;
     const arch: engine.Arch = if (h9wl_arm64) .arm64 else .amd64;
-    return g.start(kind, .{ .guest = "/bin/sh", .argv = &g.script_argv, .linux_root = paths[1], .cwd = paths[0], .arch = arch, .gpu = true, .timeout_s = 60 });
+    return g.start(kind, .{ .guest = "/bin/sh", .argv = &g.script_argv, .linux_root = paths[1], .linux_layer = layer, .cwd = paths[0], .arch = arch, .gpu = true, .timeout_s = 60 });
 }
 
 /// Waits up to `ms` for the screen's pixel at x, y to be `want`.
@@ -3057,6 +3068,31 @@ fn waitPixel(x: u32, y: u32, want: u32, ms: u64) !bool {
         if (gfx.headless.pixels(px) and pixelAt(px, sz.dx, x, y) == want) return true;
         sleepMs(50);
     }
+    return false;
+}
+
+/// Waits up to `ms` for the screen's pixel at x, y to be within `tol` of
+/// `want` in each channel, and prints the last one it saw if it isn't.
+fn waitPixelNear(x: u32, y: u32, want: u32, tol: u8, ms: u64) !bool {
+    const sz = gfx.headless.size() orelse return false;
+    const px = try std.testing.allocator.alloc(u8, sz.dx * sz.dy * 4);
+    defer std.testing.allocator.free(px);
+    var t: u64 = 0;
+    var last: u32 = 0;
+    while (t < ms) : (t += 50) {
+        if (gfx.headless.pixels(px)) {
+            last = pixelAt(px, sz.dx, x, y);
+            var near = true;
+            for (0..3) |i| {
+                const a: i32 = @intCast(last >> @intCast(i * 8) & 0xff);
+                const b: i32 = @intCast(want >> @intCast(i * 8) & 0xff);
+                if (@abs(a - b) > tol) near = false;
+            }
+            if (near) return true;
+        }
+        sleepMs(50);
+    }
+    std.debug.print("pixel {d},{d}: {x:0>6}, not {x:0>6}\n", .{ x, y, last, want });
     return false;
 }
 
@@ -3149,6 +3185,48 @@ test "a WebGPU client's frames reach h9wl through h9_gpu_buffer_v1, with no uplo
     // h9wl gave the first texture back, and wlgpu could take it again.
     try std.testing.expect(waitOut(&g, "wlgpu: released", 5000));
     try std.testing.expect(std.mem.indexOf(u8, g.err.written(), "h9wl: upload") == null);
+}
+
+/// zig build vulkan-driver's output, zig-out/vulkan-driver, where it has
+/// wlvk for the host's architecture and musl, or null.
+fn vulkanDriverPath(buf: *[std.fs.max_path_bytes]u8) !?[]const u8 {
+    var map = try std.testing.environ.createMap(std.testing.allocator);
+    defer map.deinit();
+    const dir = try std.fmt.bufPrint(buf, "{s}", .{map.get("H9_TEST_VULKAN_DRIVER") orelse return null});
+    var cb: [std.fs.max_path_bytes + 32]u8 = undefined;
+    std.Io.Dir.cwd().access(std.testing.io, try std.fmt.bufPrint(&cb, "{s}/{s}-musl/wlvk", .{ dir, if (h9wl_arm64) "arm64" else "amd64" }), .{}) catch return null;
+    return dir;
+}
+
+fn vulkanSwapchain(srgb: bool) !void {
+    var pb: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = try h9wlPaths(&pb) orelse return error.SkipZigTest;
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    const driver = try vulkanDriverPath(&db) orelse return error.SkipZigTest;
+    var g: GfxRun = .{};
+    defer g.deinit();
+    // zig-out/vulkan-driver is a layer on the Linux root, so wlvk is
+    // /amd64-musl/wlvk (or arm64's), with the driver and its libraries
+    // beside it. Its swapchain images are shared textures, so H9WL_DEBUG
+    // logs no wl_shm upload; it presents for 4 seconds, taking each image
+    // back from h9wl many times.
+    var pb2: [64]u8 = undefined;
+    const prog = try std.fmt.bufPrint(&pb2, "/{s}-musl/wlvk -t 4 -c 2060e0{s}", .{ if (h9wl_arm64) "arm64" else "amd64", if (srgb) " -srgb" else "" });
+    if (!try startH9wlLayer(&g, paths, driver, "H9WL_DEBUG=1 ./h9wl", prog)) return error.SkipZigTest;
+    errdefer std.debug.print("out: {s}\nerr: {s}\n", .{ g.out.written(), g.err.written() });
+    try std.testing.expect(waitOut(&g, "wlvk: shown", 30000));
+    // sRGB's encoding of the decoded color may round a step either way.
+    try std.testing.expect(try waitPixelNear(100, 100, 0x2060e0, if (srgb) 1 else 0, 5000));
+    try std.testing.expect(waitOut(&g, " frames", 15000));
+    try std.testing.expect(std.mem.indexOf(u8, g.err.written(), "h9wl: upload") == null);
+}
+
+test "a Vulkan program's swapchain reaches h9wl through h9_gpu_buffer_v1, with no upload [vulkan-driver]" {
+    try vulkanSwapchain(false);
+}
+
+test "an sRGB swapchain draws through the shared texture's sRGB view [vulkan-driver]" {
+    try vulkanSwapchain(true);
 }
 
 test "a key and a click injected by the headless hooks reach a Wayland client [wayland-compositor]" {

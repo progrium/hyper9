@@ -62,3 +62,362 @@ index c4dece9..2e3585f 100644
  if with_gallium
    subdir('mesa')
  endif
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index f40f078..c6da104 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -438,11 +438,38 @@ get_blit_type(const struct wsi_device *wsi,
+       return WSI_SWAPCHAIN_IMAGE_BLIT;
+    }
+ #endif
++   case WSI_IMAGE_TYPE_H9:
++      return WSI_SWAPCHAIN_NO_BLIT;
+    default:
+       UNREACHABLE("Invalid image type");
+    }
+ }
+ 
++static VkResult
++wsi_create_h9_image_mem(const struct wsi_swapchain *chain,
++                        const struct wsi_image_info *info,
++                        struct wsi_image *image)
++{
++   const struct wsi_device *wsi = chain->wsi;
++
++   VkMemoryRequirements reqs;
++   wsi->GetImageMemoryRequirements(chain->device, image->image, &reqs);
++
++   const VkMemoryDedicatedAllocateInfo dedicated = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++      .image = image->image,
++   };
++   const VkMemoryAllocateInfo memory_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &dedicated,
++      .allocationSize = reqs.size,
++      .memoryTypeIndex =
++         wsi_select_device_memory_type(wsi, reqs.memoryTypeBits),
++   };
++   return wsi->AllocateMemory(chain->device, &memory_info,
++                              &chain->alloc, &image->memory);
++}
++
+ static VkResult
+ configure_image(const struct wsi_swapchain *chain,
+                 const VkSwapchainCreateInfoKHR *pCreateInfo,
+@@ -479,6 +506,13 @@ configure_image(const struct wsi_swapchain *chain,
+       return wsi_metal_configure_image(chain, pCreateInfo, metal_params, info);
+    }
+ #endif
++   case WSI_IMAGE_TYPE_H9: {
++      VkResult result = wsi_configure_image(chain, pCreateInfo, 0, info);
++      if (result != VK_SUCCESS)
++         return result;
++      info->create_mem = wsi_create_h9_image_mem;
++      return VK_SUCCESS;
++   }
+    default:
+       UNREACHABLE("Invalid image type");
+    }
+@@ -2886,7 +2920,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+ #endif
+       }
+ 
+-      if (wsi->sw) {
++      /* Shared images are handed over on the GPU (wsi_device::h9). */
++      if (wsi->sw && swapchain->image_info.image_type != WSI_IMAGE_TYPE_H9) {
+          wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
+       }
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index cfb921d..8e7fa11 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -163,6 +163,26 @@ struct wsi_device {
+    } metal;
+ 
+ 
++   /* hyper9's guest driver: Wayland swapchain images shared with the
++    * compositor through h9_gpu_buffer_v1, with no copy. Set by the driver
++    * when its GPU can share textures; the Wayland WSI uses them when the
++    * compositor offers h9_gpu_buffer_v1, and wl_shm otherwise.
++    */
++   struct {
++      /* Shares image, made for a swapchain, and writes the token that
++       * names it to the compositor into token, n bytes. The image is the
++       * program's until end_access.
++       */
++      VkResult (*export_image)(VkDevice device, VkImage image,
++                               char *token, size_t n);
++      /* Hands the image to the compositor, after the work submitted so far. */
++      VkResult (*end_access)(VkDevice device, VkImage image);
++      /* Takes it back once the compositor has released it, ahead of the
++       * work submitted after.
++       */
++      VkResult (*begin_access)(VkDevice device, VkImage image);
++   } h9;
++
+    bool sw;
+ 
+    /* Set to true if the implementation is ok with linear WSI images. */
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 3d2cd7d..bb87a3f 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -49,6 +49,8 @@ enum wsi_image_type {
+    WSI_IMAGE_TYPE_DRM,
+    WSI_IMAGE_TYPE_DXGI,
+    WSI_IMAGE_TYPE_METAL,
++   /* A device-local image the driver shares (wsi_device::h9). */
++   WSI_IMAGE_TYPE_H9,
+ };
+ 
+ struct wsi_base_image_params {
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+index 8a1e86f..a6aefe6 100644
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -62,6 +62,49 @@
+ 
+ #include <loader/loader_wayland_helper.h>
+ 
++/* h9_gpu_buffer_v1, hyper9's protocol for wl_buffers of textures shared
++ * through its GPU device (src/h9wl/protocol/h9-gpu-buffer-v1.xml in
++ * hyper9), as wayland-scanner writes its client side.
++ */
++struct h9_gpu_buffer_v1;
++static const struct wl_interface *h9_gpu_buffer_v1_types[] = {
++   &wl_buffer_interface, NULL, NULL, NULL, NULL,
++};
++static const struct wl_message h9_gpu_buffer_v1_requests[] = {
++   { "destroy", "", h9_gpu_buffer_v1_types + 0 },
++   { "create_buffer", "nsiiu", h9_gpu_buffer_v1_types + 0 },
++};
++static const struct wl_interface h9_gpu_buffer_v1_interface = {
++   "h9_gpu_buffer_v1", 2,
++   2, h9_gpu_buffer_v1_requests,
++   0, NULL,
++};
++enum h9_gpu_buffer_v1_format {
++   H9_GPU_BUFFER_V1_FORMAT_BGRA8UNORM = 0,
++   H9_GPU_BUFFER_V1_FORMAT_RGBA8UNORM = 1,
++   /* Since version 2: the same, with alpha ignored. */
++   H9_GPU_BUFFER_V1_FORMAT_BGRX8UNORM = 2,
++   H9_GPU_BUFFER_V1_FORMAT_RGBX8UNORM = 3,
++};
++
++static void
++h9_gpu_buffer_v1_destroy(struct h9_gpu_buffer_v1 *m)
++{
++   wl_proxy_marshal_flags((struct wl_proxy *)m, 0, NULL,
++                          wl_proxy_get_version((struct wl_proxy *)m),
++                          WL_MARSHAL_FLAG_DESTROY);
++}
++
++static struct wl_buffer *
++h9_gpu_buffer_v1_create_buffer(struct h9_gpu_buffer_v1 *m, const char *token,
++                               int32_t width, int32_t height, uint32_t format)
++{
++   return (struct wl_buffer *)
++      wl_proxy_marshal_flags((struct wl_proxy *)m, 1, &wl_buffer_interface,
++                             wl_proxy_get_version((struct wl_proxy *)m), 0,
++                             NULL, token, width, height, format);
++}
++
+ #ifdef MAJOR_IN_MKDEV
+ #include <sys/mkdev.h>
+ #endif
+@@ -115,6 +158,9 @@ struct wsi_wl_display {
+ 
+    struct wp_color_manager_v1 *color_manager;
+ 
++   /* Where the driver shares textures (wsi_device::h9) */
++   struct h9_gpu_buffer_v1 *h9_gpu_buffer;
++
+    struct dmabuf_feedback dmabuf_feedback;
+ 
+    struct u_vector color_primaries;
+@@ -165,6 +211,9 @@ struct wsi_wl_image {
+    int shm_fd;
+    void *shm_ptr;
+    unsigned shm_size;
++   /* WSI_WL_BUFFER_H9: the program has access to the image, not the
++    * compositor (wsi_device::h9). */
++   bool h9_held;
+ 
+    struct wp_linux_drm_syncobj_timeline_v1 *wl_syncobj_timeline[WSI_ES_COUNT];
+ };
+@@ -173,6 +222,8 @@ enum wsi_wl_buffer_type {
+    WSI_WL_BUFFER_NATIVE,
+    WSI_WL_BUFFER_GPU_SHM,
+    WSI_WL_BUFFER_SHM_MEMCPY,
++   /* Textures shared with the compositor through h9_gpu_buffer_v1. */
++   WSI_WL_BUFFER_H9,
+ };
+ 
+ struct wsi_wl_surface {
+@@ -205,6 +256,7 @@ struct wsi_wl_swapchain {
+    enum wsi_wl_buffer_type buffer_type;
+    uint32_t drm_format;
+    enum wl_shm_format shm_format;
++   uint32_t h9_format;  /* enum h9_gpu_buffer_v1_format */
+ 
+    bool suboptimal;
+    bool retired;
+@@ -1507,6 +1559,11 @@ registry_handle_global(void *data, struct wl_registry *registry,
+       if (strcmp(interface, wl_shm_interface.name) == 0) {
+          display->wl_shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+          wl_shm_add_listener(display->wl_shm, &shm_listener, display);
++      } else if (strcmp(interface, h9_gpu_buffer_v1_interface.name) == 0 &&
++                 display->wsi_wl->wsi->h9.export_image) {
++         display->h9_gpu_buffer =
++            wl_registry_bind(registry, name, &h9_gpu_buffer_v1_interface,
++                             MIN2(version, 2));
+       }
+    } else {
+       if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 && version >= 3) {
+@@ -1595,6 +1652,8 @@ wsi_wl_display_finish(struct wsi_wl_display *display)
+ #endif
+    if (display->wl_shm)
+       wl_shm_destroy(display->wl_shm);
++   if (display->h9_gpu_buffer)
++      h9_gpu_buffer_v1_destroy(display->h9_gpu_buffer);
+    if (display->wl_syncobj)
+       wp_linux_drm_syncobj_manager_v1_destroy(display->wl_syncobj);
+    if (display->wl_dmabuf)
+@@ -3078,6 +3137,12 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
+       for (uint32_t i = 0; i < chain->base.image_count; i++) {
+          if (!chain->images[i].busy) {
+             /* We found a non-busy image */
++            if (chain->buffer_type == WSI_WL_BUFFER_H9 && !chain->images[i].h9_held) {
++               const struct wsi_device *wsi = chain->base.wsi;
++               if (wsi->h9.begin_access(chain->base.device, chain->images[i].base.image) != VK_SUCCESS)
++                  return VK_ERROR_SURFACE_LOST_KHR;
++               chain->images[i].h9_held = true;
++            }
+             *image_index = i;
+             chain->images[i].busy = true;
+             loader_wayland_buffer_set_flow(&chain->images[i].wayland_buffer, &flow);
+@@ -3415,6 +3480,15 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+    }
+ 
+    assert(image_index < chain->base.image_count);
++   if (chain->buffer_type == WSI_WL_BUFFER_H9) {
++      struct wsi_wl_image *image = &chain->images[image_index];
++      const struct wsi_device *wsi = chain->base.wsi;
++      if (image->h9_held) {
++         if (wsi->h9.end_access(chain->base.device, image->base.image) != VK_SUCCESS)
++            return VK_ERROR_SURFACE_LOST_KHR;
++         image->h9_held = false;
++      }
++   }
+    wl_surface_attach(wsi_wl_surface->wayland_surface.wrapper,
+                      chain->images[image_index].wayland_buffer.buffer, 0, 0);
+ 
+@@ -3658,6 +3732,24 @@ wsi_wl_image_init(struct wsi_wl_swapchain *chain,
+       break;
+    }
+ 
++   case WSI_WL_BUFFER_H9: {
++      char token[128];
++      result = chain->base.wsi->h9.export_image(chain->base.device,
++                                                image->base.image,
++                                                token, sizeof(token));
++      if (result != VK_SUCCESS)
++         goto fail_image;
++      /* Made in use by its exporter. */
++      image->h9_held = true;
++      struct wl_buffer *buffer =
++         h9_gpu_buffer_v1_create_buffer(display->h9_gpu_buffer, token,
++                                        chain->extent.width,
++                                        chain->extent.height,
++                                        chain->h9_format);
++      loader_wayland_wrap_buffer(&image->wayland_buffer, buffer);
++      break;
++   }
++
+    case WSI_WL_BUFFER_NATIVE: {
+       assert(display->wl_dmabuf);
+ 
+@@ -3826,6 +3918,41 @@ wsi_wl_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    return VK_SUCCESS;
+ }
+ 
++/* The h9_gpu_buffer_v1 format a swapchain's images are shared in, or -1
++ * where they can't be (wsi_device::h9): the compositor or the driver can't
++ * share, the format isn't one the protocol has, or the program wants
++ * usages the shared textures lack.
++ */
++static int
++wsi_wl_h9_format(struct wsi_wl_display *display,
++                 const VkSwapchainCreateInfoKHR *pCreateInfo, bool alpha)
++{
++   if (!display->h9_gpu_buffer || !display->wsi_wl->wsi->h9.export_image)
++      return -1;
++   const VkImageUsageFlags shareable =
++      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
++   if (pCreateInfo->imageUsage & ~shareable)
++      return -1;
++   if (pCreateInfo->imageArrayLayers != 1)
++      return -1;
++   bool opaque = !alpha &&
++      wl_proxy_get_version((struct wl_proxy *)display->h9_gpu_buffer) >= 2;
++   switch (pCreateInfo->imageFormat) {
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++      return opaque ? H9_GPU_BUFFER_V1_FORMAT_BGRX8UNORM :
++                      H9_GPU_BUFFER_V1_FORMAT_BGRA8UNORM;
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++      return opaque ? H9_GPU_BUFFER_V1_FORMAT_RGBX8UNORM :
++                      H9_GPU_BUFFER_V1_FORMAT_RGBA8UNORM;
++   default:
++      return -1;
++   }
++}
++
+ static VkResult
+ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+                                 VkDevice device,
+@@ -3943,7 +4070,17 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    struct wsi_drm_image_params drm_image_params;
+    uint32_t num_drm_modifiers = 0;
+    const uint64_t *drm_modifiers = NULL;
+-   if (wsi_device->sw) {
++   bool alpha = pCreateInfo->compositeAlpha ==
++                      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
++   int h9_format = wsi_wl_h9_format(wsi_wl_surface->display, pCreateInfo, alpha);
++   struct wsi_base_image_params h9_image_params = {
++      .image_type = WSI_IMAGE_TYPE_H9,
++   };
++
++   if (h9_format >= 0) {
++      buffer_type = WSI_WL_BUFFER_H9;
++      image_params = &h9_image_params;
++   } else if (wsi_device->sw) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+       };
+@@ -3995,9 +4132,6 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
+-   bool alpha = pCreateInfo->compositeAlpha ==
+-                      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+-
+    chain->base.destroy = wsi_wl_swapchain_destroy;
+    chain->base.get_wsi_image = wsi_wl_swapchain_get_wsi_image;
+    chain->base.acquire_next_image = chain->base.image_info.explicit_sync
+@@ -4025,7 +4159,9 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->extent = pCreateInfo->imageExtent;
+    chain->vk_format = pCreateInfo->imageFormat;
+    chain->buffer_type = buffer_type;
+-   if (buffer_type == WSI_WL_BUFFER_NATIVE) {
++   if (buffer_type == WSI_WL_BUFFER_H9) {
++      chain->h9_format = h9_format;
++   } else if (buffer_type == WSI_WL_BUFFER_NATIVE) {
+       chain->drm_format = wl_drm_format_for_vk_format(wsi_device,
+                                                       chain->vk_format, alpha);
+    } else {

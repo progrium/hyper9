@@ -62,7 +62,25 @@ extern const struct wl_interface h9_gpu_buffer_v1_interface;
 enum h9_gpu_buffer_v1_format {
 	H9_GPU_BUFFER_V1_FORMAT_BGRA8UNORM = 0,
 	H9_GPU_BUFFER_V1_FORMAT_RGBA8UNORM = 1,
+	/**
+	 * bgra8unorm with alpha ignored
+	 * @since 2
+	 */
+	H9_GPU_BUFFER_V1_FORMAT_BGRX8UNORM = 2,
+	/**
+	 * rgba8unorm with alpha ignored
+	 * @since 2
+	 */
+	H9_GPU_BUFFER_V1_FORMAT_RGBX8UNORM = 3,
 };
+/**
+ * @ingroup iface_h9_gpu_buffer_v1
+ */
+#define H9_GPU_BUFFER_V1_FORMAT_BGRX8UNORM_SINCE_VERSION 2
+/**
+ * @ingroup iface_h9_gpu_buffer_v1
+ */
+#define H9_GPU_BUFFER_V1_FORMAT_RGBX8UNORM_SINCE_VERSION 2
 #endif /* H9_GPU_BUFFER_V1_FORMAT_ENUM */
 
 #ifndef H9_GPU_BUFFER_V1_ERROR_ENUM
