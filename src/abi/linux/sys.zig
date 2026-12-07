@@ -990,6 +990,7 @@ fn memCall(p: *Process, s: Sys, c: Call) Err!Outcome {
             const len = pageUp(c.a[1]) orelse return ret(-E.INVAL);
             if (a >= mm.layout(p.mm).user_top or len > mm.layout(p.mm).user_top - a) return ret(-E.INVAL);
             p.mm.unmap(a, a + len) catch return ret(-E.NOMEM);
+            p.mm.padShared(a, a + len) catch return ret(-E.NOMEM);
             return ret(0);
         },
         .mprotect => {
@@ -5450,6 +5451,7 @@ fn mremap(p: *Process, old: u64, old_len_in: u64, new_len_in: u64, flags: u32, n
     const vma = v.*;
     if (new_len <= old_len) {
         p.mm.unmap(old + new_len, old + old_len) catch return -E.NOMEM;
+        p.mm.padShared(old + new_len, old + old_len) catch return -E.NOMEM;
         return @intCast(old);
     }
     // A shared mapping's pages are its chunks', which don't move or grow:
