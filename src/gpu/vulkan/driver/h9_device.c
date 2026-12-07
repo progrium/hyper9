@@ -3,6 +3,7 @@
  */
 #include "h9_private.h"
 
+#include <errno.h>
 #include <sched.h>
 #include <time.h>
 
@@ -1252,7 +1253,10 @@ h9_DestroyImage(VkDevice _device, VkImage _image, const VkAllocationCallbacks *p
       list_del(&img->host_link);
       simple_mtx_unlock(&dev->mutex);
    }
-   wgpuTextureDestroy(img->tex);
+   /* A shared texture's memory lives until the compositor releases its
+    * own texture of it too. */
+   if (!img->shared)
+      wgpuTextureDestroy(img->tex);
    wgpuTextureRelease(img->tex);
    vk_image_destroy(&dev->vk, pAllocator, &img->vk);
 }
@@ -1421,12 +1425,12 @@ h9_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
       }
       vd.nextInChain = &sw.chain;
    }
-   view->view = wgpuTextureCreateView(img->tex, &vd);
+   view->view = h9_texture_view(img, &vd);
    if (vd.dimension == WGPUTextureViewDimension_Cube ||
        vd.dimension == WGPUTextureViewDimension_CubeArray) {
       /* For shaders that read integer cubes as 2D arrays (h9_tint). */
       vd.dimension = WGPUTextureViewDimension_2DArray;
-      view->array_view = wgpuTextureCreateView(img->tex, &vd);
+      view->array_view = h9_texture_view(img, &vd);
    }
 
    if (img->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
@@ -1440,7 +1444,7 @@ h9_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
       rd.format = h9_texture_format(view->vk.view_format);
       if (vk_format_is_depth_or_stencil(img->vk.format))
          rd.format = img->wformat;
-      view->rt_view = wgpuTextureCreateView(img->tex, &rd);
+      view->rt_view = h9_texture_view(img, &rd);
    }
 
    *pView = h9_image_view_to_handle(view);
@@ -1585,6 +1589,101 @@ h9_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
    return vk_instance_get_proc_addr_unchecked(pdev->vk.instance, pName);
 }
 
+/* libwebgpu_h9's own calls (src/gpu/client/h9gpu_client.h), weak, since
+ * native Dawn, which the driver runs on outside a guest, has none. */
+extern int h9gpuCtl(WGPUInstance instance, const char *cmd, char *reply, size_t n)
+   __attribute__((weak));
+extern WGPUTexture h9gpuReserveTexture(WGPUDevice device, const WGPUTextureDescriptor *desc,
+                                       uint32_t handle[4]) __attribute__((weak));
+
+static VkResult
+h9_wsi_ctl(struct h9_device *dev, const char *cmd, char *reply, size_t n)
+{
+   if (h9gpuCtl(dev->instance->wgpu, cmd, reply, n) < 0)
+      return vk_errorf(dev, VK_ERROR_SURFACE_LOST_KHR, "the GPU device's \"%s\" failed: %s",
+                       cmd, strerror(errno));
+   return VK_SUCCESS;
+}
+
+/* Swapchains on Wayland share their images with the compositor through
+ * h9_gpu_buffer_v1 (design/vulkan-driver.md, gpu-sharing), with no copy:
+ * each image's texture is replaced, before anything uses it, by one in
+ * memory h9 shares, made with "export". */
+static VkResult
+h9_wsi_export_image(VkDevice _device, VkImage _image, char *token, size_t n)
+{
+   VK_FROM_HANDLE(h9_device, dev, _device);
+   VK_FROM_HANDLE(h9_image, img, _image);
+   WGPUTextureFormat base, srgb;
+   const char *name;
+   switch (img->wformat) {
+   case WGPUTextureFormat_BGRA8Unorm:
+   case WGPUTextureFormat_BGRA8UnormSrgb:
+      base = WGPUTextureFormat_BGRA8Unorm;
+      srgb = WGPUTextureFormat_BGRA8UnormSrgb;
+      name = "bgra8unorm";
+      break;
+   case WGPUTextureFormat_RGBA8Unorm:
+   case WGPUTextureFormat_RGBA8UnormSrgb:
+      base = WGPUTextureFormat_RGBA8Unorm;
+      srgb = WGPUTextureFormat_RGBA8UnormSrgb;
+      name = "rgba8unorm";
+      break;
+   default:
+      return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+   }
+   /* As h9 makes it: its format, the sRGB view of it, and these usages. */
+   WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+   td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc |
+              WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+   td.size = (WGPUExtent3D){ img->vk.extent.width, img->vk.extent.height, 1 };
+   td.format = base;
+   td.viewFormatCount = 1;
+   td.viewFormats = &srgb;
+   uint32_t h[4];
+   WGPUTexture tex = h9gpuReserveTexture(dev->dev, &td, h);
+   if (!tex)
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   char cmd[128];
+   snprintf(cmd, sizeof(cmd), "export %u %u %u %u %u %u %s", h[0], h[1], h[2], h[3],
+            img->vk.extent.width, img->vk.extent.height, name);
+   VkResult result = h9_wsi_ctl(dev, cmd, token, n);
+   if (result != VK_SUCCESS) {
+      wgpuTextureRelease(tex);
+      return result;
+   }
+   wgpuTextureDestroy(img->tex);
+   wgpuTextureRelease(img->tex);
+   img->tex = tex;
+   img->shared = true;
+   memcpy(img->share, h, sizeof(h));
+   return VK_SUCCESS;
+}
+
+static VkResult
+h9_wsi_access(VkDevice _device, VkImage _image, const char *what)
+{
+   VK_FROM_HANDLE(h9_device, dev, _device);
+   VK_FROM_HANDLE(h9_image, img, _image);
+   char cmd[64];
+   snprintf(cmd, sizeof(cmd), "%s %u %u", what, img->share[0], img->share[1]);
+   return h9_wsi_ctl(dev, cmd, NULL, 0);
+}
+
+/* After the work submitted so far: vkQueuePresentKHR's submit has reached
+ * the device by now, since the queue submits immediately. */
+static VkResult
+h9_wsi_end_access(VkDevice device, VkImage image)
+{
+   return h9_wsi_access(device, image, "end");
+}
+
+static VkResult
+h9_wsi_begin_access(VkDevice device, VkImage image)
+{
+   return h9_wsi_access(device, image, "begin");
+}
+
 VkResult
 h9_init_wsi(struct h9_physical_device *pdev)
 {
@@ -1593,6 +1692,12 @@ h9_init_wsi(struct h9_physical_device *pdev)
                                      &(struct wsi_device_options){ .sw_device = true });
    if (result != VK_SUCCESS)
       return result;
+   const char *no_share = getenv("H9VK_NO_SHARE");
+   if (h9gpuCtl && h9gpuReserveTexture && (!no_share || !*no_share || !strcmp(no_share, "0"))) {
+      pdev->wsi_device.h9.export_image = h9_wsi_export_image;
+      pdev->wsi_device.h9.end_access = h9_wsi_end_access;
+      pdev->wsi_device.h9.begin_access = h9_wsi_begin_access;
+   }
    pdev->vk.wsi_device = &pdev->wsi_device;
    return VK_SUCCESS;
 }

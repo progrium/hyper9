@@ -9,6 +9,9 @@
 // executor is a worker_threads Worker. The page's side is createMachine.
 
 import { openStatic, StaticTree, Session } from './statictree.js';
+import { GpuHost, gpuImports, gpuNote } from './gpu.js';
+
+export { GpuHost };
 
 /** Whether this JS engine has JSPI, which h9 needs. */
 export const haveJSPI = typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function';
@@ -267,6 +270,7 @@ export async function run({ h9, wasi, host, log = console.error, stats, credenti
     now_ms: () => Date.now(),
     mono_ms: () => performance.now(),
     ...hostImports(() => mem, str, link, conf?.serving ?? 0),
+    ...gpuImports(() => mem, link),
     ...(jit ? { jit_compile: jit.jit_compile, jit_drop: jit.jit_drop } : {}),
     ...(gfx ?? noGfx).imports(() => mem),
   };
@@ -316,6 +320,7 @@ export class HostLink {
     this.socks = new Map(); // id -> { port, open, closed, code, reason, closing, aname }
     this.ports = new Map(); // name -> 'ready', 'open', or 'done'
     this.nextSock = 1;
+    this.gpus = new Map(); // id -> the GPU connection's notes (gpu.js)
     this.onError = null;
   }
 
@@ -360,6 +365,9 @@ export class HostLink {
       }
       case 'port':
         if (m.state === null) this.ports.delete(m.name); else this.ports.set(m.name, m.state);
+        return true;
+      case 'gpu':
+        gpuNote(this.gpus, m);
         return true;
     }
     return false;
@@ -409,8 +417,10 @@ function loopback(mh) {
  * (set before start) sends the executor its notes.
  */
 export class MachineHost {
-  constructor({ host, gfx = null, credentials, ports = new Ports(), log = console.error, notify = null }) {
+  constructor({ host, gfx = null, credentials, ports = new Ports(), log = console.error, notify = null, gpuUrl = null }) {
     this.host = host;
+    // The GPU server (design/gpu-web.md), at gpuUrl, once --gpu asks.
+    this.gpu = new GpuHost({ url: gpuUrl, notify: (m, t) => this.notify(m, t), log });
     this.gfx = gfx;
     this.credentials = credentials;
     this.ports = ports;
@@ -539,6 +549,7 @@ export class MachineHost {
       case 'gfx_wait':
         if (!this.gfx) return { r: 0 };
         return this.gfx.wait(a[0]);
+      case 'gpu_info': return this.gpu.info();
     }
     throw new Error(`no op ${name}`);
   }
@@ -657,6 +668,10 @@ export class MachineHost {
       case 'gfx_paint': this.gfx?.paint(...a); return;
       case 'gfx_snarf': this.gfx?.post({ type: 'snarf', text: a[0] }); return;
       case 'gfx_cursor': this.gfx?.post({ type: 'cursor', data: a[0] }); return;
+      case 'gpu_open': this.gpu.open(a[0]); return;
+      case 'gpu_inject': this.gpu.inject(a[0], a[1], a[2]); return;
+      case 'gpu_frame': this.gpu.frame(a[0], a[1]); return;
+      case 'gpu_close': this.gpu.close(a[0]); return;
     }
     this.log(`h9: no request ${name}`);
   }
@@ -1536,6 +1551,9 @@ function attachCanvas(canvas, worker, { clipboard, scale, size, events }) {
  *   (design/epoch-0/serve.md), with no listener, origin, or token;
  *   machine.serve(port) adds one while it runs, to a machine made with
  *   serve. serveNet: true exports /net with it, as --serve-net does
+ * - gpu: true, or 'low-power': --gpu (design/gpu-web.md), so the guest's
+ *   /dev/gpu reaches the page's WebGPU through the GPU server beside
+ *   this file (gpu/h9gpu-server.mjs, from zig build gpu-web)
  * - plan: a plan's text (design/plan-format.md), which h9 runs as
  *   --plan does, in place of mounts and binds, which are then an error.
  *   An `archive` line's source is a URL, relative to the page, fetched
@@ -1567,7 +1585,7 @@ function attachCanvas(canvas, worker, { clipboard, scale, size, events }) {
  * /dev/snarf that the page's clipboard refuses fires a `snarf` event
  * whose `text` is what was written.
  */
-export async function createMachine({ mounts, binds = [], plan, memory, backend, arch, policy, terminal, tty = false, gfx, env, credentials, ports = {}, serve, serveNet = false } = {}) {
+export async function createMachine({ mounts, binds = [], plan, memory, backend, arch, policy, terminal, tty = false, gfx, gpu, env, credentials, ports = {}, serve, serveNet = false } = {}) {
   if (!haveJSPI) throw new Error('this browser lacks JavaScript Promise Integration');
   if (plan != null && (mounts || binds.length)) throw new Error('createMachine: a plan has its own mount and bind lines, so mounts and binds go in it');
   if (plan != null) {
@@ -1593,7 +1611,7 @@ export async function createMachine({ mounts, binds = [], plan, memory, backend,
       if (started) return Promise.reject(new Error('a machine runs once'));
       started = true;
       const ms = plan != null ? [] : (mounts ?? [{ archive: new URL('root.h9a', import.meta.url) }]).map((m) => mountOf(m, portMap));
-      const flags = [...(backend ? ['--engine', backend] : []), ...(arch ? ['--arch', arch] : []), ...(memory ? [`--memory=${memory}`] : []), ...policyFlags(policy)];
+      const flags = [...(backend ? ['--engine', backend] : []), ...(arch ? ['--arch', arch] : []), ...(memory ? [`--memory=${memory}`] : []), ...(gpu ? [gpu === true ? '--gpu' : `--gpu=${gpu}`] : []), ...policyFlags(policy)];
       let onGfx = () => false;
       let start = {}, transfer = [];
       if (gfx) {

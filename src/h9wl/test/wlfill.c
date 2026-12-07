@@ -8,8 +8,12 @@
 // gets, "deco client" or "deco server". -resize starts an interactive
 // resize from the bottom-right corner on a button press, and refills at
 // each size the compositor configures, reporting "size WxH".
+// -vp RRGGBB maps the window from a buffer twice its size at scale 1, with
+// a viewport whose destination is its size, as Chromium does on a scale-2
+// output; once it's shown, wlfill refills that buffer with RRGGBB, damages
+// the whole window in surface coordinates, and reports "refilled".
 //
-//   wlfill [-s WxH] [-c RRGGBB] [-t SECONDS] [-copy TEXT] [-csd] [-resize]
+//   wlfill [-s WxH] [-c RRGGBB] [-t SECONDS] [-copy TEXT] [-csd] [-resize] [-vp RRGGBB]
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -23,6 +27,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
+#include "../proto/viewporter-client-protocol.h"
 #include "../proto/xdg-decoration-unstable-v1-client-protocol.h"
 #include "../proto/xdg-shell-client-protocol.h"
 
@@ -33,6 +38,9 @@ static struct xdg_wm_base *wm;
 static struct wl_data_device_manager *ddm;
 static struct wl_data_device *ddev;
 static struct zxdg_decoration_manager_v1 *decomgr;
+static struct wp_viewporter *vporter;
+static bool vp;
+static uint32_t vp_color;
 static struct xdg_toplevel *toplevel;
 static bool csd, resize;
 static int cfg_w, cfg_h;  // the last toplevel configure's size
@@ -51,6 +59,7 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *if
 	else if (!strcmp(iface, xdg_wm_base_interface.name)) wm = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
 	else if (!strcmp(iface, wl_data_device_manager_interface.name)) ddm = wl_registry_bind(r, name, &wl_data_device_manager_interface, 3);
 	else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name)) decomgr = wl_registry_bind(r, name, &zxdg_decoration_manager_v1_interface, 1);
+	else if (!strcmp(iface, wp_viewporter_interface.name)) vporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
 }
 static void global_remove(void *d, struct wl_registry *r, uint32_t name) {}
 static const struct wl_registry_listener registry_l = {global, global_remove};
@@ -59,6 +68,7 @@ static void ping(void *d, struct xdg_wm_base *w, uint32_t serial) { xdg_wm_base_
 static const struct xdg_wm_base_listener wm_l = {ping};
 
 static struct wl_buffer *make_buffer(void);
+static struct wl_buffer *fill_buffer(int w, int h, uint32_t c);
 
 static void xs_configure(void *d, struct xdg_surface *xs, uint32_t serial) {
 	xdg_surface_ack_configure(xs, serial);
@@ -89,12 +99,20 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
 		shown = true;
 		printf("wlfill: shown\n");
 		fflush(stdout);
+		if (vp) {
+			wl_surface_attach(surface, fill_buffer(2 * W, 2 * H, vp_color), 0, 0);
+			wl_surface_damage(surface, 0, 0, W, H);
+			wl_surface_commit(surface);
+			printf("refilled\n");
+		}
 	}
 }
 static const struct wl_callback_listener frame_l = {frame_done};
 
-static struct wl_buffer *make_buffer(void) {
-	int stride = W * 4, size = stride * H;
+static struct wl_buffer *make_buffer(void) { return fill_buffer(W, H, color); }
+
+static struct wl_buffer *fill_buffer(int w, int h, uint32_t c) {
+	int stride = w * 4, size = stride * h;
 	int fd = memfd_create("wlfill", MFD_CLOEXEC);
 	if (fd < 0 || ftruncate(fd, size) < 0) {
 		perror("wlfill: memfd");
@@ -105,10 +123,10 @@ static struct wl_buffer *make_buffer(void) {
 		perror("wlfill: mmap");
 		exit(1);
 	}
-	for (int i = 0; i < W * H; i++) p[i] = 0xff000000 | color;
+	for (int i = 0; i < w * h; i++) p[i] = 0xff000000 | c;
 	munmap(p, size);
 	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
-	struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, W, H, stride, WL_SHM_FORMAT_XRGB8888);
+	struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
 	wl_shm_pool_destroy(pool);
 	close(fd);
 	return b;
@@ -223,8 +241,9 @@ int main(int argc, char **argv) {
 		else if (!strcmp(argv[i], "-copy") && i + 1 < argc) copy = argv[++i];
 		else if (!strcmp(argv[i], "-csd")) csd = true;
 		else if (!strcmp(argv[i], "-resize")) resize = true;
+		else if (!strcmp(argv[i], "-vp") && i + 1 < argc) vp = true, vp_color = strtoul(argv[++i], NULL, 16);
 		else {
-			fprintf(stderr, "usage: wlfill [-s WxH] [-c RRGGBB] [-t SECONDS] [-copy TEXT] [-csd] [-resize]\n");
+			fprintf(stderr, "usage: wlfill [-s WxH] [-c RRGGBB] [-t SECONDS] [-copy TEXT] [-csd] [-resize] [-vp RRGGBB]\n");
 			return 2;
 		}
 	}
@@ -237,8 +256,8 @@ int main(int argc, char **argv) {
 	struct wl_registry *reg = wl_display_get_registry(display);
 	wl_registry_add_listener(reg, &registry_l, NULL);
 	wl_display_roundtrip(display);
-	if (!compositor || !shm || !wm) {
-		fprintf(stderr, "wlfill: the compositor lacks wl_compositor, wl_shm, or xdg_wm_base\n");
+	if (!compositor || !shm || !wm || (vp && !vporter)) {
+		fprintf(stderr, "wlfill: the compositor lacks wl_compositor, wl_shm, xdg_wm_base, or wp_viewporter\n");
 		return 1;
 	}
 	xdg_wm_base_add_listener(wm, &wm_l, NULL);
@@ -265,8 +284,14 @@ int main(int argc, char **argv) {
 	wl_surface_commit(surface);
 	while (!configured)
 		if (wl_display_dispatch(display) < 0) return 1;
-	wl_surface_attach(surface, make_buffer(), 0, 0);
-	wl_surface_damage_buffer(surface, 0, 0, W, H);
+	if (vp) {
+		wp_viewport_set_destination(wp_viewporter_get_viewport(vporter, surface), W, H);
+		wl_surface_attach(surface, fill_buffer(2 * W, 2 * H, color), 0, 0);
+		wl_surface_damage_buffer(surface, 0, 0, 2 * W, 2 * H);
+	} else {
+		wl_surface_attach(surface, make_buffer(), 0, 0);
+		wl_surface_damage_buffer(surface, 0, 0, W, H);
+	}
 	struct wl_callback *cb = wl_surface_frame(surface);
 	wl_callback_add_listener(cb, &frame_l, NULL);
 	wl_surface_commit(surface);

@@ -2062,7 +2062,15 @@ says so on standard error.
   and their `status` says why; a new `clone` makes a fresh device.
 - An h9 built without a GPU backend (`-Dgpu=none`) exits 125 with `--gpu`,
   as it does when the backend can't start, with its reason. `h9 --version`
-  says which backend is built in. The web host has no GPU device.
+  says which backend is built in.
+- On the web host ([gpu-web](design/gpu-web.md)), `--gpu` (or
+  `createMachine({ gpu: true })`) gives the machine the page's WebGPU: the
+  same `/dev/gpu`, served by Dawn's wire server in the machine's host
+  Worker on `navigator.gpu`, so the same Linux programs run. It needs the
+  GPU server beside `h9-web.js` (`gpu/h9gpu-server.mjs`, from `zig build
+  gpu-web`) and a browser with WebGPU, or `--gpu` exits 125 saying which is
+  missing. The browser caps the GPU memory, so `--gpu-memory` has no effect
+  there, and scanout isn't built there yet.
 
 **Linux windows.** h9wl, a small Wayland compositor that runs in a Linux
 guest ([wayland-compositor](design/wayland-compositor.md)), gives Linux
@@ -2119,6 +2127,16 @@ in the root:
 h9 --gfx --gpu --dir ROOT:#L --cwd zig-out/h9wl/amd64-musl \
   /bin/sh -c 'export XDG_RUNTIME_DIR=/tmp/xdg HOME=/tmp/home; mkdir -p $XDG_RUNTIME_DIR $HOME;
     /mnt/term/cwd/h9wl -- chromium-browser --no-sandbox --ozone-platform=wayland'
+```
+
+Chromium shows a bar warning about `--no-sandbox` under its toolbar. A
+managed policy in the root turns it off, at the cost of "Managed by your
+organization" at the bottom of Chromium's menu:
+
+```sh
+mkdir -p ROOT/etc/chromium/policies/managed
+echo '{"CommandLineFlagSecurityWarningsEnabled": false}' \
+  >ROOT/etc/chromium/policies/managed/h9.json
 ```
 
 ### 18. Building software inside h9

@@ -125,8 +125,9 @@ community npm-11.6.4-r0.apk d99a0e253f190f513fb80c1dfb7032dbb0a423f37c43b1e7fc33
 "
 # h9wl's Linux root (design/wayland-compositor.md): Wayland's and
 # xkbcommon's libraries and headers, Xwayland, and xterm with a font, over
-# the amd64 Alpine root. Resolved against v3.22's indexes, leaving out what
-# the base root has.
+# the amd64 Alpine root, with the X11 headers that the musl builds of the
+# Vulkan driver (design/vulkan-driver.md) compile their X11 WSI against.
+# Resolved against v3.22's indexes, leaving out what the base root has.
 GUI_AMD64_PKGS="
 main wayland-libs-server-1.23.1-r3.apk 4e799eaec00a74f5a268e36b8985353fbb6be17442d5fecf825b2e7fb0ac2e4a
 main libffi-3.8.2-r0.apk 182529c1b7bac25527fcc1ac2f74209ededa60c37b508328426a9f746faebcfe
@@ -190,6 +191,12 @@ main encodings-1.0.7-r1.apk 1a408c852aad9058d0f51be7fca11dafe09f2579a5ecf1c92a8a
 main mkfontscale-1.2.3-r1.apk 04ed90a420ea1ce77fc2ea0c7f883c8b33128c4dbcac3a0aece0e69b018ff1f5
 main wayland-dev-1.23.1-r3.apk f1c36a2b5293f9cfac82e43b7f8379b26bec3261b97b34796e35be82832d45a0
 main libxkbcommon-dev-1.8.1-r2.apk 568648d7f0a85203a1e963e3351d9d044e4b2a1ed38d2e4d1e48fc2a69a26782
+main libxcb-dev-1.17.0-r0.apk af6b372f28fa01b22e49f3e2eeda903b12958a8a57bb8b3010f07ca06e1405bd
+main libx11-dev-1.8.11-r0.apk e3a665c0f698f6f983141a9a2437279e403f1efcf2271269a48907a4d1a0de11
+main libxshmfence-dev-1.3.3-r0.apk c13c45a77f079bd88d79f451c19dda363b5d6084560dbc987d3875edc0ed5b25
+main xorgproto-2024.1-r0.apk a2867ed1f059055ca06e97a3254a38658624137469d87cbbca8b591502f14655
+main libxau-dev-1.0.12-r0.apk 357674c932d4be9a9d7a31065f5ffba1f8acd402b855ef661af681aec68bfeb7
+main libxdmcp-dev-1.1.5-r1.apk ba70021d0c95ab727a61382491160cd1b8d7d902d5b21e4c891c4e6362a15de2
 "
 # The same packages for the arm64 Alpine root, from v3.22's aarch64
 # indexes, for h9wl on arm64 hosts (HVF and arm64 KVM).
@@ -256,6 +263,12 @@ main encodings-1.0.7-r1.apk 0a69f41369127085569be0e5fdc0d71453e70b8164fd79d98b69
 main mkfontscale-1.2.3-r1.apk dd87a99312a7c5ab8c66f8e7148e2ddf199fb120869e94c8f53fdb7070c7da1e
 main wayland-dev-1.23.1-r3.apk 4b22b29fe001b51d0524467fbecd0610ebefe00e1902da2170834d29c40f1d32
 main libxkbcommon-dev-1.8.1-r2.apk 9d31d4c91ed851af2c400d1de6c4e19e5a0064b33d6e6fb80ca674ee561fe056
+main libxcb-dev-1.17.0-r0.apk 5e1ea3af957f708666a6b357f481fee495954c8bcfca3ab7a35d3daae560b2e4
+main libx11-dev-1.8.11-r0.apk 95638f775f815b0589c699ed91aab8ec2f9903144cf8feccbaac695485f27c14
+main libxshmfence-dev-1.3.3-r0.apk 9dc1d4033f22cb5e19e59aca473f452ffbc46874a6917cb8e0a18ba7db2e7dc6
+main xorgproto-2024.1-r0.apk 0fc0bd548f73f5036d50d650ef35c410e20f9b4f7a1649a1f0ba48aad84627fb
+main libxau-dev-1.0.12-r0.apk 849119d0b835fa1800e2c8e6992fb2743c7939f6435ad945da78fd149ff73e92
+main libxdmcp-dev-1.1.5-r1.apk d1fd95867780e8aacdb4b55c73064d04ad5000adab28e52f158ae3d9312ac176
 "
 
 # diod, the 9P2000.L server the [dotl] cases run against (design/epoch-0/dotl.md),

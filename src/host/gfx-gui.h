@@ -36,7 +36,7 @@
 #define clipread h9_gui_clipread
 #define clipwrite h9_gui_clipwrite
 #define kbdkey h9_input_key
-#define absmousetrack h9_input_absmouse
+#define absmousetrack h9_gui_absmouse
 #define mousetrack h9_input_mouse
 
 #ifdef H9_GUI_EXIT

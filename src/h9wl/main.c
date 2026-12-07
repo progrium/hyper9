@@ -1,6 +1,7 @@
 // h9wl's display, surfaces, shells, and outputs (design/wayland-compositor.md).
 #define _GNU_SOURCE
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -130,6 +131,29 @@ static void surface_offset(struct wl_client *c, struct wl_resource *r, int32_t x
 static void xdg_commit(struct xdgsurf *x);
 static void subsurf_commit(struct subsurf *ss);
 
+// damage_in_buffer is surface damage d in the coordinates of the w by h
+// buffer being committed: through the viewport's source and destination
+// when it has them, as well as the buffer's scale. Chromium on a scale-2
+// output attaches a buffer twice the window's size at scale 1, with a
+// viewport's destination the window's size, so its damage, in the
+// window's coordinates, used to cover only part of the buffer.
+static struct box damage_in_buffer(struct surface *s, struct box d, int w, int h) {
+	int sc = s->pscale;
+	double sx = 0, sy = 0, sw = (double)w / sc, sh = (double)h / sc;
+	if (s->pvp_src_set) {
+		sx = s->pvp_src[0];
+		sy = s->pvp_src[1];
+		sw = s->pvp_src[2];
+		sh = s->pvp_src[3];
+	}
+	double dw = s->pvp_dst_set ? s->pvp_dst[0] : sw, dh = s->pvp_dst_set ? s->pvp_dst[1] : sh;
+	if (dw <= 0 || dh <= 0) return (struct box){0, 0, w, h};
+	double fx = sw / dw * sc, fy = sh / dh * sc;
+	int x0 = (int)floor(sx * sc + d.x * fx), y0 = (int)floor(sy * sc + d.y * fy);
+	int x1 = (int)ceil(sx * sc + ((double)d.x + d.w) * fx), y1 = (int)ceil(sy * sc + ((double)d.y + d.h) * fy);
+	return (struct box){x0, y0, x1 - x0, y1 - y0};
+}
+
 // upload copies a committed wl_shm buffer's damaged rows into the surface's
 // texture, then releases the buffer: h9wl keeps no reference to client memory.
 static void upload(struct surface *s, struct wl_resource *buf) {
@@ -144,9 +168,7 @@ static void upload(struct surface *s, struct wl_resource *buf) {
 	bool rgba = fmt == WL_SHM_FORMAT_ABGR8888 || fmt == WL_SHM_FORMAT_XBGR8888;
 	s->opaque_alpha = fmt == WL_SHM_FORMAT_XRGB8888 || fmt == WL_SHM_FORMAT_XBGR8888;
 	struct box dmg = s->pbdamage;
-	int sc = s->pscale;
-	if (!box_empty(s->pdamage))
-		dmg = box_union(dmg, (struct box){s->pdamage.x * sc, s->pdamage.y * sc, s->pdamage.w * sc, s->pdamage.h * sc});
+	if (!box_empty(s->pdamage)) dmg = box_union(dmg, damage_in_buffer(s, s->pdamage, w, h));
 	if (!s->tex || rtex_w(s->tex) != w || rtex_h(s->tex) != h || rtex_rgba(s->tex) != rgba) {
 		if (s->tex) rtex_free(s->tex);
 		s->tex = rtex_new(w, h, rgba);
@@ -178,7 +200,7 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
 				s->tex = NULL;
 				s->bw = rtex_w(gpubuf_tex(gb));
 				s->bh = rtex_h(gpubuf_tex(gb));
-				s->opaque_alpha = false;
+				s->opaque_alpha = gpubuf_opaque(gb);
 				s->mapped = true;
 			} else {
 				fprintf(stderr, "h9wl: a client committed a GPU buffer without ending its access\n");

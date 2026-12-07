@@ -199,8 +199,24 @@ struct h9_image {
    uint64_t offset;
    struct list_head host_link;
    bool on_host_list;
+   /* A swapchain image shared with the compositor (gpu-sharing): tex is
+    * the texture h9 injected behind this wire handle (h9_wsi_export_image). */
+   bool shared;
+   uint32_t share[4];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(h9_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+
+/* A view of img's texture. A shared image's texture has the base format of
+ * its sRGB one (h9_wsi_export_image), so a view of the image's own format
+ * names it. */
+static inline WGPUTextureView
+h9_texture_view(const struct h9_image *img, const WGPUTextureViewDescriptor *desc)
+{
+   WGPUTextureViewDescriptor vd = *desc;
+   if (img->shared && vd.format == WGPUTextureFormat_Undefined)
+      vd.format = img->wformat;
+   return wgpuTextureCreateView(img->tex, &vd);
+}
 
 struct h9_image_view {
    struct vk_image_view vk;

@@ -286,6 +286,24 @@ VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json \
   zig build integration -Dgpu=dawn -Dtarget=x86_64-linux-gnu.2.31 -Dpending -Dfilter=gpu-device
 ```
 
+On the web host ([gpu-web](design/gpu-web.md)), `#G`'s backend is
+`src/gpu/web/backend.c`, which hands frames to Dawn's wire server built
+with Emscripten against emdawnwebgpu (`src/gpu/web/server.cpp`), running in
+the machine's host Worker (`src/web/gpu.js`). `zig build gpu-web` builds it
+into `zig-out/web/gpu/` with `src/gpu/web/build.sh`, from Dawn's source at
+the pin; it needs an Emscripten SDK (`em++` on `PATH`, or `EMSDK`), and
+caches Dawn's generated code and emdawnwebgpu's build in
+`.local/cache/gpu-web`. `zig build web-gpu-test` runs `tests/web/gpu.mjs`,
+`clear`, `compute`, and `bigwrite` from gpu-client's arm64 musl build in the
+arm64 Alpine root on ha64, in headless Chromium with SwiftShader's WebGPU
+(`H9_TEST_GPU` sets other Chromium flags), and skips without its parts:
+
+```sh
+scripts/fetch.sh dawn alpine-arm64
+zig build web gpu-web gpu-client
+zig build web-gpu-test
+```
+
 The library looks for the device at `$H9_GPU`, `/dev/gpu`, then
 `/9/dev/gpu`. `H9_GPU_DEBUG=1` logs each frame to standard error, and
 `H9_GPU_FLUSH=all` sends commands after every call instead of only after
@@ -395,10 +413,20 @@ builds from Mesa at the pin (`scripts/fetch.sh mesa`, or `-Dmesa-src`),
 with `mesa.patch` applied, by Meson with zig cc as its cross compiler
 (`src/gpu/vulkan/mesa-cross.sh` and `zigcc.sh`), without libdrm, in
 `.local/vulkan-driver/cross/<arch>-<libc>` so rebuilds are incremental.
-The musl builds have Wayland WSI (`VK_KHR_wayland_surface`, presenting
-through `wl_shm`) when h9wl's Alpine roots are there (`scripts/fetch.sh
-gui`), built against their libwayland-client, and are headless
-otherwise, as the glibc builds are. It needs meson, ninja, pkg-config,
+The musl builds have Wayland and X11 WSI (`VK_KHR_wayland_surface`, and
+`VK_KHR_xcb_surface` and `VK_KHR_xlib_surface`, presenting with
+`xcb_put_image`, through Xwayland under h9wl) when h9wl's Alpine roots are
+there (`scripts/fetch.sh gui`), built against their libwayland-client,
+libxcb, and libX11, and are headless otherwise, as the glibc builds are.
+`mesa.patch` gives Mesa's Wayland WSI a path for `h9_gpu_buffer_v1`: where
+the compositor offers it, each swapchain image is a texture exported with
+gpu-sharing's `export`, handed to h9wl with `end` at present and taken
+back with `begin` at acquire, so frames reach the screen with no copy.
+Elsewhere, or with `H9VK_NO_SHARE=1`, Wayland swapchains present through
+`wl_shm`. The musl builds also have `wlvk`, a Vulkan Wayland client
+(`src/gpu/vulkan/test/wlvk.c`) linked to the driver beside it with no
+loader, which `zig build present` runs on h9wl with that directory as a
+layer on the root, when it's built. It needs meson, ninja, pkg-config,
 glslang, and Python 3 with Mako on the build machine, and for Wayland a
 wayland-scanner of the roots' version (or a Linux build machine that can
 run the root's own):
@@ -420,6 +448,15 @@ VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json zig-out/bin/h9 --engine sud --gfx=he
   --dir root:#L /bin/sh -c 'export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; \
   chmod 700 $XDG_RUNTIME_DIR; cd /opt/h9wl && ./h9wl -- vkcube --wsi wayland'
 ```
+
+Chromium composites on the GPU through the driver only on X11, through
+Xwayland (`h9wl --xwayland`, with `DISPLAY=:0`): with
+`--ozone-platform=x11 --use-gl=angle --use-angle=vulkan
+--ignore-gpu-blocklist --disable-gpu-sandbox`, `chrome://gpu` shows
+compositing as hardware accelerated. On Wayland, Chromium's GPU process
+has no Wayland connection and draws its window only into buffers from a
+GBM device, which needs a DRM render node the guest doesn't have, so it
+composites on the CPU and uses the driver only for WebGL.
 
 ### Wayland
 
