@@ -1528,6 +1528,48 @@ static void scm_rights(void) {
 	printf("ok scm_rights\n");
 }
 
+/* A reader blocked on a SEQPACKET socket takes messages with and without
+ * fds as they come, from a sender that alternates them, as Chromium's
+ * zygote reads its browser's requests: each fd goes with its own message.
+ * The fds were counted against the bytes queued ahead of a message, so a
+ * read that took its bytes just before a batch was queued, and was
+ * counted just after, got the next message's fds. */
+static int race_sock;
+static int race_bad;
+static void *race_reader(void *a) {
+	(void)a;
+	char b[8];
+	for (int i = 0; i < 400; i++) {
+		int fd = -1;
+		if (recv_fd(race_sock, b, sizeof b, &fd) != 1) {
+			race_bad++;
+			return 0;
+		}
+		if ((b[0] == 'f') != (fd >= 0)) race_bad++;
+		if (fd >= 0) close(fd);
+	}
+	return 0;
+}
+
+static void scm_race(void) {
+	int sv[2], p[2];
+	CHECK("scm_race", socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0 && pipe(p) == 0);
+	race_sock = sv[1];
+	pthread_t t;
+	CHECK("scm_race", pthread_create(&t, 0, race_reader, 0) == 0);
+	for (int i = 0; i < 200; i++) {
+		CHECK("scm_race", write(sv[0], "p", 1) == 1);
+		CHECK("scm_race", send_fd(sv[0], 'f', p[1]) == 1);
+		if (i % 16 == 0) usleep(1000);
+	}
+	CHECK("scm_race", pthread_join(t, 0) == 0);
+	if (race_bad) {
+		printf("FAIL scm_race: %d messages with the wrong fds\n", race_bad);
+		return;
+	}
+	printf("ok scm_race\n");
+}
+
 /* WebKit's IPC: a SOCK_SEQPACKET socket pair sends each message as a
  * gathered iovec and reads it back whole, one message per read; the
  * ends are sockets (fstat, SO_TYPE); SO_PASSCRED on the reader gets
@@ -1668,6 +1710,7 @@ int main(int argc, char **argv) {
 
 		if (all || !strcmp(n, "unix_sock")) unix_sock();
 		if (all || !strcmp(n, "scm_rights")) scm_rights();
+		if (all || !strcmp(n, "scm_race")) scm_race();
 		if (all || !strcmp(n, "seqpacket")) seqpacket();
 		if (!strcmp(n, "tcp_echo") || !strcmp(n, "net")) tcp_echo();
 		if (!strcmp(n, "nb_connect") || !strcmp(n, "net")) nb_connect();

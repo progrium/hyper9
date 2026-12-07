@@ -235,6 +235,7 @@ pub const Queue = extern struct {
     err: [port.ERRMAX]u8,
 
     watch: ?*rd.Watchers, // h9: notified at each change (qsetwatch)
+    added: u64, // h9: data bytes ever added, for qpos
 };
 
 const Maxatomic = 64 * 1024;
@@ -726,6 +727,7 @@ pub fn qaddlist(q: *Queue, b_: *Block) c_int {
         q.wp +%= BALLOC(b);
     }
     q.dlen += len;
+    q.added +%= @intCast(len);
     q.blast = b;
     return len;
 }
@@ -1276,6 +1278,18 @@ pub fn qreopen(q: *Queue) void {
     q.eof = 0;
     q.limit = q.inilim;
     c.iunlock(&q.lk);
+}
+
+/// Where the queue's stream is: the position just past the last byte
+/// written to it, and the position of the next byte a read will take
+/// (bytes flushed or discarded count as taken). Both only grow, so a
+/// reader and a writer can tell where a write landed relative to a read
+/// even when the read finishes after the write began (SCM_RIGHTS in
+/// src/abi/linux/sys.zig).
+pub fn qpos(q: *Queue) struct { written: u64, read: u64 } {
+    c.ilock(&q.lk);
+    defer c.iunlock(&q.lk);
+    return .{ .written = q.added, .read = q.added -% @as(u64, @intCast(q.dlen)) };
 }
 
 /// Return the bytes queued.

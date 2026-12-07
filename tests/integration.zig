@@ -9427,6 +9427,12 @@ test "SCM_RIGHTS passes fds over a Unix socket, one batch per message, with MSG_
     try netCase(&le, &.{ "/mnt/term/cwd/net", "scm_rights" }, "ok scm_rights\n");
 }
 
+test "fds passed with SCM_RIGHTS go with their own message while the reader waits on the socket [linux-net]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try netCase(&le, &.{ "/mnt/term/cwd/net", "scm_race" }, "ok scm_race\n");
+}
+
 test "SEQPACKET socket pairs keep message bounds, pass SCM_CREDENTIALS, and stay sockets through SCM_RIGHTS [linux-net]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
@@ -9789,6 +9795,12 @@ test "a thread's scheduling parameters read back as SCHED_OTHER at priority 0 [l
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);
     try threadCase(&le, "sched_params");
+}
+
+test "priority-inheritance futexes are EOPNOTSUPP, so a PRIO_INHERIT mutex attribute is ENOTSUP [linux-threads]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try threadCase(&le, "pi_futex");
 }
 
 test "thread-local storage, timed waits and fork from a thread [linux-threads]" {

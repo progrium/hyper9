@@ -698,6 +698,20 @@ fn h9_linux_pipequeued(fd: c_int) callconv(.c) c_int {
     return n;
 }
 
+/// A pipe end's stream position, for SCM_RIGHTS (src/abi/linux/sys.zig):
+/// with wr != 0, the position just past the last byte written into the
+/// queue a write on fd goes into; otherwise the position of the next byte
+/// a read on fd takes. -1 if fd isn't a pipe's data file.
+fn h9_linux_pipepos(fd: c_int, wr: c_int) callconv(.c) i64 {
+    const ch = sysfile.fdtochan(fd, -1, false, true) catch return -1;
+    defer chan.cclose(ch);
+    if (dev.of(ch).dc != '|' or (ch.qid.type & c.QTDIR) != 0)
+        return -1;
+    const q = devpipe.h9_pipeq(ch, if (wr != 0) 1 else 0) orelse return -1;
+    const pos = qio.qpos(q);
+    return @intCast((if (wr != 0) pos.written else pos.read) & 0x7fffffffffffffff);
+}
+
 /// Takes what's queued on pipe end fd's read side now, without waiting,
 /// for O_NONBLOCK reads and for gathering more after a read
 /// (src/abi/linux/sys.zig): the bytes read, 0 at end of file, -2 when
@@ -851,6 +865,7 @@ pub fn exportC() void {
     @export(&h9_linux_sockrecv, .{ .name = "h9_linux_sockrecv" });
     @export(&h9_linux_socksend, .{ .name = "h9_linux_socksend" });
     @export(&h9_linux_pipequeued, .{ .name = "h9_linux_pipequeued" });
+    @export(&h9_linux_pipepos, .{ .name = "h9_linux_pipepos" });
     @export(&h9_linux_pipetryread, .{ .name = "h9_linux_pipetryread" });
     @export(&h9_linux_pipetrywrite, .{ .name = "h9_linux_pipetrywrite" });
     @export(&h9_linux_piperoom, .{ .name = "h9_linux_piperoom" });

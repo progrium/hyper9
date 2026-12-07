@@ -2444,9 +2444,9 @@ fn rw(p: *Process, fd: i32, buf: u64, len_in: u64, off: i64, comptime dir: Dir) 
     // A read that was already waiting when the fds were sent still takes
     // them, so the count is kept whenever a batch is waiting at the end.
     if (dir == .read and off == -1 and fd >= 0) if (scmReadKey(fd)) |key| {
-        const len = if (scm_live.load(.monotonic) > 0) scmClamp(key, len_in) else len_in;
+        const len = if (scm_live.load(.monotonic) > 0) scmClamp(key, fd, len_in) else len_in;
         const r = try rwOne(p, fd, buf, len, off, dir);
-        if (r > 0 and scm_live.load(.monotonic) > 0) scmConsumed(p, key, @intCast(r));
+        if (r > 0 and scm_live.load(.monotonic) > 0) scmConsumed(p, key, fd, @intCast(r));
         if (r > 0 and nlq_live.load(.monotonic) > 0) nlqConsumed(key, @intCast(r));
         return r;
     };
@@ -2858,9 +2858,9 @@ fn msgSockRwv(p: *Process, fd: i32, iov: u64, cnt: u64, comptime dir: Dir) Err!?
         },
         .read => {
             const key = scmKey(info.qpath, false);
-            const len = if (scm_live.load(.monotonic) > 0) scmClamp(key, total) else total;
+            const len = if (scm_live.load(.monotonic) > 0) scmClamp(key, fd, total) else total;
             const n = kern.pread(@intCast(fd), tmp[0..@intCast(len)], -1) catch return kerr();
-            if (n > 0 and scm_live.load(.monotonic) > 0) scmConsumed(p, key, n);
+            if (n > 0 and scm_live.load(.monotonic) > 0) scmConsumed(p, key, fd, n);
             var o: usize = 0;
             var i: u64 = 0;
             while (i < cnt and o < n) : (i += 1) {
@@ -3036,7 +3036,7 @@ fn xfer(p: *Process, in: XferEnd, out: XferEnd, count: u64) i64 {
         if (n == 0) break;
         if (in.off) |o| o.* += @intCast(n);
         if (in_stream and scm_live.load(.monotonic) + nlq_live.load(.monotonic) > 0) if (scmReadKey(in.fd)) |key| {
-            if (scm_live.load(.monotonic) > 0) scmConsumed(p, key, n);
+            if (scm_live.load(.monotonic) > 0) scmConsumed(p, key, in.fd, n);
             if (nlq_live.load(.monotonic) > 0) nlqConsumed(key, n);
         };
         // What was read is written in full: a pipe has room for it, and
@@ -5713,6 +5713,13 @@ const FUTEX_REQUEUE = 3;
 const FUTEX_CMP_REQUEUE = 4;
 const FUTEX_WAIT_BITSET = 9;
 const FUTEX_WAKE_BITSET = 10;
+// Priority-inheritance futexes, which h9 doesn't have.
+const FUTEX_LOCK_PI = 6;
+const FUTEX_UNLOCK_PI = 7;
+const FUTEX_TRYLOCK_PI = 8;
+const FUTEX_WAIT_REQUEUE_PI = 11;
+const FUTEX_CMP_REQUEUE_PI = 12;
+const FUTEX_LOCK_PI2 = 13;
 const FUTEX_CLOCK_REALTIME = 256;
 const FUTEX_WAITERS: u32 = 0x80000000;
 const FUTEX_OWNER_DIED: u32 = 0x40000000;
@@ -5779,6 +5786,11 @@ fn futex(p: *Process, uaddr_in: u64, op: u32, val: u32, timeout: u64, uaddr2_in:
             return kc.futexWake(key, uaddr, val, 0xffffffff, uaddr2, nreq, .{ .word = word, .val = val3 }) orelse -E.AGAIN;
         },
         // PI futexes and FUTEX_WAKE_OP.
+        // EOPNOTSUPP, as a kernel without PI futexes on this CPU says:
+        // musl's pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT) probes
+        // with FUTEX_LOCK_PI and returns what it gets, and PulseAudio (in
+        // Chromium) asserts that it's 0 or ENOTSUP, aborting on ENOSYS.
+        FUTEX_LOCK_PI, FUTEX_UNLOCK_PI, FUTEX_TRYLOCK_PI, FUTEX_WAIT_REQUEUE_PI, FUTEX_CMP_REQUEUE_PI, FUTEX_LOCK_PI2 => return -E.OPNOTSUPP,
         else => return -E.NOSYS,
     }
 }
@@ -6868,7 +6880,7 @@ fn recvmsg(p: *Process, fd: i32, msg_va: u64, flags: u32) Err!i64 {
             // The kernel sends netlink answers: its pid and ids are 0.
             // GLib's network monitor ignores a message without them.
             if (got == null and r > 0 and passcred_live.load(.monotonic) > 0) if (unixOf(p, fd)) |u| if (u.netlink) if (scmReadKey(fd)) |key| if (passcredHas(key)) {
-                got = .{ .key = key, .ahead = 0, .len = 0, .base = 0, .n = 0, .modes = undefined, .cred = .{ 0, 0, 0 } };
+                got = .{ .key = key, .pos = 0, .len = 0, .base = 0, .n = 0, .modes = undefined, .cred = .{ 0, 0, 0 } };
             };
             try scmRecv(p, m, flags, got);
             if (r >= 0 and m.name != 0) if (unixOf(p, fd)) |u| if (u.netlink) try writeNlAddr(p, m.name, m.namelen_va, 0);
@@ -6907,19 +6919,24 @@ fn recvmsg(p: *Process, fd: i32, msg_va: u64, flags: u32) Err!i64 {
 // SCM_RIGHTS on Unix sockets, which are pipe ends. The kernel's pipes
 // can't carry fds, so sendmsg posts each passed fd in #s as `lxf.N`
 // before it writes the data, and queues a batch naming the posts under
-// the pipe end that will read it, with the bytes already queued ahead
-// of the message. Reads on that end count down those bytes and stop at
+// the pipe end that will read it, at the pipe's write position then
+// (qio's qpos), where the message will start. Reads on that end stop at
 // a batch's message, as Linux's stop at a message with control data;
-// the read that starts at it takes the batch: recvmsg opens the posts
-// as new fds and removes them, and any other read closes them, as
-// Linux discards fds that a read without room for them would get.
+// the read whose bytes hold that position takes the batch: recvmsg opens
+// the posts as new fds and removes them, and any other read closes them,
+// as Linux discards fds that a read without room for them would get.
+// Positions only grow, so a read that took its bytes just before a batch
+// was queued, and is counted just after, can't take that batch: a count
+// of bytes ahead, counted down by each read, gave such a read the next
+// message's fds (Chromium's zygote then read a fork request's fds with a
+// message that had none, and exited).
 // Batches wait in one list for every machine in the process, keyed by
 // the pipe (pipe ids are the kernel's), and are few: a receiver takes
 // them as it reads.
 pub const ScmBatch = struct {
     key: u64,
-    /// Bytes queued in the pipe ahead of the message, counted down by reads.
-    ahead: u64,
+    /// The pipe's stream position where the message starts.
+    pos: u64,
     /// The message's length: the read that takes the fds ends with it.
     len: u64,
     base: u32,
@@ -6986,47 +7003,60 @@ fn scmReadKey(fd: i32) ?u64 {
     return scmKey(info.qpath, false);
 }
 
-/// How much of `len` a read on `key` may take: up to the next message
-/// with fds, or that message alone if the read starts at it.
-fn scmClamp(key: u64, len: u64) u64 {
+/// How much of `len` a read of pipe end `fd` (on `key`) may take: up to
+/// the next message with fds, or that message alone if the read starts
+/// at it.
+fn scmClamp(key: u64, fd: i32, len: u64) u64 {
+    const here = kc.pipePos(fd, false) orelse return len;
     scmLock();
     defer scm_mutex.unlock();
+    var next: ?ScmBatch = null;
     for (scm_list.items) |b| {
-        if (b.key != key) continue;
-        // A read that starts at the message ends with it, as Linux's do.
-        if (b.ahead == 0) return @max(1, @min(len, b.len));
-        return @min(len, b.ahead);
+        if (b.key != key or b.pos < here) continue;
+        if (next == null or b.pos < next.?.pos) next = b;
     }
-    return len;
+    const b = next orelse return len;
+    // A read that starts at the message ends with it, as Linux's do.
+    if (b.pos == here) return @max(1, @min(len, b.len));
+    return @min(len, b.pos - here);
 }
 
-/// After a read of n bytes on `key`: the first batch whose message
-/// starts within them goes to recvmsg (`scm_want`) or is closed, and the
-/// rest count the bytes down.
-fn scmConsumed(p: *Process, key: u64, n: u64) void {
+/// After a read of n bytes from pipe end `fd` (on `key`): the batch whose
+/// message starts within them goes to recvmsg (`scm_want`) or is closed,
+/// and so do any whose messages were read before without being seen.
+fn scmConsumed(p: *Process, key: u64, fd: i32, n: u64) void {
+    const end = kc.pipePos(fd, false) orelse return;
+    const start = end -| n;
     var taken: ?ScmBatch = null;
+    var stale: [8]ScmBatch = undefined;
+    var nstale: usize = 0;
     {
         scmLock();
         defer scm_mutex.unlock();
         var i: usize = 0;
-        var first = true;
         while (i < scm_list.items.len) {
-            const b = &scm_list.items[i];
-            if (b.key != key) {
+            const b = scm_list.items[i];
+            if (b.key != key or b.pos >= end) {
                 i += 1;
                 continue;
             }
-            if (first and b.ahead < n) {
+            if (b.pos >= start and (taken == null or b.pos < taken.?.pos)) {
+                if (taken) |t| if (nstale < stale.len) {
+                    stale[nstale] = t;
+                    nstale += 1;
+                };
                 taken = scm_list.orderedRemove(i);
-                _ = scm_live.fetchSub(1, .monotonic);
-                first = false;
+            } else if (nstale < stale.len) {
+                stale[nstale] = scm_list.orderedRemove(i);
+                nstale += 1;
+            } else {
+                i += 1;
                 continue;
             }
-            first = false;
-            b.ahead -|= n;
-            i += 1;
+            _ = scm_live.fetchSub(1, .monotonic);
         }
     }
+    for (stale[0..nstale]) |b| scmDiscard(b);
     const t = taken orelse return;
     if (p.scm_want and p.scm_got == null) p.scm_got = t else scmDiscard(t);
 }
@@ -7106,7 +7136,7 @@ fn scmSend(p: *Process, fd: i32, qpath: u64, ctl: u64, ctllen: u64, msg_len: u64
     const key = scmKey(qpath, true);
     const cred: ?[3]u32 = if (passcredHas(key)) .{ p.tgid(), p.cred.uid[1], p.cred.gid[1] } else null;
     if (n == 0 and cred == null) return 0;
-    var b: ScmBatch = .{ .key = key, .ahead = 0, .len = msg_len, .base = scm_seq.fetchAdd(n, .monotonic), .n = 0, .modes = undefined, .cred = cred };
+    var b: ScmBatch = .{ .key = key, .pos = 0, .len = msg_len, .base = scm_seq.fetchAdd(n, .monotonic), .n = 0, .modes = undefined, .cred = cred };
     while (b.n < n) : (b.n += 1) {
         const info = kc.fdInfo(fds[b.n]) catch {
             scmDiscard(b);
@@ -7123,7 +7153,7 @@ fn scmSend(p: *Process, fd: i32, qpath: u64, ctl: u64, ctllen: u64, msg_len: u64
     }
     scmLock();
     defer scm_mutex.unlock();
-    b.ahead = @intCast(@max(0, kc.pipeQueued(fd)));
+    b.pos = kc.pipePos(fd, true) orelse 0;
     scm_list.append(scm_gpa, b) catch {
         scmDiscard(b);
         return -E.NOMEM;
