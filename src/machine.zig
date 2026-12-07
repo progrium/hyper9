@@ -976,7 +976,7 @@ pub const Machine = struct {
     /// without one, or GpuUnavailable with the backend's reason in
     /// `conflict`.
     fn gpuInit(g: Gpu, conflict: ?*[]const u8) InitError!void {
-        if (!gpu_built or web.enabled) return error.GpuNotBuilt;
+        if (!gpu_built) return error.GpuNotBuilt;
         const S = struct {
             var why: [128]u8 = @splat(0);
         };

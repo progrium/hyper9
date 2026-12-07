@@ -286,6 +286,24 @@ VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json \
   zig build integration -Dgpu=dawn -Dtarget=x86_64-linux-gnu.2.31 -Dpending -Dfilter=gpu-device
 ```
 
+On the web host ([gpu-web](design/gpu-web.md)), `#G`'s backend is
+`src/gpu/web/backend.c`, which hands frames to Dawn's wire server built
+with Emscripten against emdawnwebgpu (`src/gpu/web/server.cpp`), running in
+the machine's host Worker (`src/web/gpu.js`). `zig build gpu-web` builds it
+into `zig-out/web/gpu/` with `src/gpu/web/build.sh`, from Dawn's source at
+the pin; it needs an Emscripten SDK (`em++` on `PATH`, or `EMSDK`), and
+caches Dawn's generated code and emdawnwebgpu's build in
+`.local/cache/gpu-web`. `zig build web-gpu-test` runs `tests/web/gpu.mjs`,
+`clear`, `compute`, and `bigwrite` from gpu-client's arm64 musl build in the
+arm64 Alpine root on ha64, in headless Chromium with SwiftShader's WebGPU
+(`H9_TEST_GPU` sets other Chromium flags), and skips without its parts:
+
+```sh
+scripts/fetch.sh dawn alpine-arm64
+zig build web gpu-web gpu-client
+zig build web-gpu-test
+```
+
 The library looks for the device at `$H9_GPU`, `/dev/gpu`, then
 `/9/dev/gpu`. `H9_GPU_DEBUG=1` logs each frame to standard error, and
 `H9_GPU_FLUSH=all` sends commands after every call instead of only after
