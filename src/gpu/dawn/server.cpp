@@ -620,6 +620,14 @@ WGPUFuture wBufferMapAsync(WGPUBuffer b, WGPUMapMode mode, size_t off, size_t n,
     return g.native.bufferMapAsync(b, mode, off, n, w);
 }
 
+const void* wBufferGetConstMappedRange(WGPUBuffer b, size_t off, size_t n) {
+    if (!gTimeline) return g.native.bufferGetConstMappedRange(b, off, n);
+    timeline("getrange", n);
+    const void* r = g.native.bufferGetConstMappedRange(b, off, n);
+    timeline("gotrange", n);
+    return r;
+}
+
 void wQueueWriteBuffer(WGPUQueue q, WGPUBuffer b, uint64_t off, const void* data, size_t n) {
     timeline("write", n);
     Timed t(&h9gpu_conn::Profile::write, &h9gpu_conn::Profile::writes);
@@ -661,6 +669,7 @@ void initProcs() {
     p.queueWriteBuffer = wQueueWriteBuffer;
     p.queueOnSubmittedWorkDone = wQueueOnSubmittedWorkDone;
     p.bufferMapAsync = wBufferMapAsync;
+    p.bufferGetConstMappedRange = wBufferGetConstMappedRange;
 }
 
 const char* const kInstanceDisabledToggles[] = {

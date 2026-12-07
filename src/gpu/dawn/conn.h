@@ -50,7 +50,9 @@ struct Out final : dawn::wire::CommandSerializer {
         if (size > H9GPU_FRAME_MAX) return std::nullopt;
         if (cur.size() + size > H9GPU_FRAME_MAX) flushLocked();
         size_t off = cur.size();
+        if (size >= 65536) h9gpu_timeline("space", size);
         cur.resize(off + size);
+        if (size >= 65536) h9gpu_timeline("spaced", size);
         return std::span<volatile std::byte>(cur.data() + off, size);
     }
 
@@ -81,7 +83,9 @@ struct Out final : dawn::wire::CommandSerializer {
 
     void flushLocked() {
         if (cur.empty()) return;
+        if (cur.size() >= 65536) h9gpu_timeline("flush", cur.size());
         ready.emplace_back(cur.begin(), cur.end());
+        if (cur.size() >= 65536) h9gpu_timeline("flushed", cur.size());
         cur.clear();
     }
 
