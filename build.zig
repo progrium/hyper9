@@ -747,7 +747,7 @@ fn webTarget(b: *std.Build, eh: bool) std.Build.ResolvedTarget {
 /// What Asyncify leaves alone (asyncifyWasm): the emulator's CPUs, from
 /// the engine's run (which yields before it calls them) down, and its
 /// JIT's compilers. Patterns match functions' names.
-const asyncify_skip = "interp.*,jit.*,engine.hcpu.h86.*,engine.hcpu.ha64.*,engine.hcpu.hx64.*";
+const asyncify_skip = "interp.*,jit.*,engine.hcpu.h*";
 
 /// A web build's module after Binaryen's Asyncify pass, which the web
 /// host's executor switches its tasks with (src/kern/sched/cont.zig,
