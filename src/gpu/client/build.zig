@@ -19,7 +19,7 @@ const dawn_srcs = [_][]const u8{
     "src/dawn/wire/SupportedFeatures.cpp",
     "src/dawn/wire/Wire.cpp",
     "src/dawn/wire/WireClient.cpp",
-    "src/dawn/wire/WireDeserializeAllocator.cpp",
+    // src/gpu/client/wire_deserialize_allocator.cpp in its place.
     "src/dawn/wire/client/Adapter.cpp",
     "src/dawn/wire/client/Buffer.cpp",
     "src/dawn/wire/client/Client.cpp",
@@ -190,7 +190,7 @@ pub fn library(b: *std.Build, dawn: []const u8, g: Gen, t: Target, optimize: std
     m.addCSourceFiles(.{ .root = .{ .cwd_relative = dawn }, .files = &dawn_srcs, .flags = &flags });
     m.addCSourceFiles(.{ .root = g.gen, .files = &gen_srcs, .flags = &flags });
     m.addCSourceFiles(.{ .root = .{ .cwd_relative = absl }, .files = &absl_srcs, .flags = &flags });
-    m.addCSourceFiles(.{ .root = b.path("src/gpu/client"), .files = &.{"h9gpu_client.cpp"}, .flags = &flags });
+    m.addCSourceFiles(.{ .root = b.path("src/gpu/client"), .files = &.{ "h9gpu_client.cpp", "wire_deserialize_allocator.cpp" }, .flags = &flags });
     const lib = b.addLibrary(.{ .name = "webgpu_h9", .root_module = m, .linkage = .dynamic });
     lib.setVersionScript(b.path("src/gpu/client/exports.map"));
     lib.link_gc_sections = true;

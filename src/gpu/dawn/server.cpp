@@ -634,6 +634,53 @@ void wQueueWriteBuffer(WGPUQueue q, WGPUBuffer b, uint64_t off, const void* data
     g.native.queueWriteBuffer(q, b, off, data, n);
 }
 
+// The wire's map data, copied with memcpy. Dawn's own inline transfer
+// service copies a readback into the return frame a byte at a time
+// (std::ranges::copy into volatile bytes): for llama.cpp's 600 KB of logits a
+// token. The format is the inline service's, raw bytes, so the client's
+// inline service reads it. H9_GPU_COPY=dawn uses Dawn's.
+class CopyTransfer final : public dawn::wire::server::MemoryTransferService {
+  public:
+    class Handle final : public MemoryHandle {
+      public:
+        size_t GetSerializeDataUpdateSize(size_t, size_t size) const override { return size; }
+        void SerializeDataUpdate(std::span<volatile std::byte> out, size_t, size_t size,
+                                 std::span<const std::byte> data) const override {
+            if (size > out.size() || size > data.size()) return;
+            timeline("copy", size);
+            // The frame's own memory, which only this thread writes now.
+            memcpy(const_cast<std::byte*>(out.data()), data.data(), size);
+            timeline("copied", size);
+        }
+        bool DeserializeDataUpdate(std::span<const std::byte> in, size_t, size_t size,
+                                   std::span<std::byte> target) override {
+            if (size > in.size() || size > target.size()) return false;
+            memcpy(target.data(), in.data(), size);
+            return true;
+        }
+    };
+    // The inline service's handle is a 64-bit shared memory id, 0 for none;
+    // h9 has no shared memory manager, so every handle is inline.
+    std::unique_ptr<MemoryHandle> DeserializeMemoryHandle(std::span<const std::byte> creation) override {
+        if (creation.size() != sizeof(uint64_t)) return nullptr;
+        return std::make_unique<Handle>();
+    }
+};
+
+bool useCopyTransfer() {
+    const char* e = getenv("H9_GPU_COPY");
+    return e == nullptr || strcmp(e, "dawn") != 0;
+}
+
+bool useSpontaneous() {
+#if defined(__APPLE__)
+    const char* e = getenv("H9_GPU_SPONTANEOUS");
+    return e == nullptr || strcmp(e, "0") != 0;
+#else
+    return false;
+#endif
+}
+
 void initProcs() {
     const char* pe = getenv("H9_GPU_PROFILE");
     gProfile = pe != nullptr && *pe != 0 && strcmp(pe, "0") != 0;
@@ -809,11 +856,12 @@ h9gpu_conn* h9gpu_conn_new(const h9gpu_conn_config* cfg, char* err, size_t nerr)
     // next tick; out wakes the kproc to send their frames. Vulkan
     // completes work only in ProcessEvents, where spontaneous callbacks
     // only cost each one a flush of its own.
-#if defined(__APPLE__)
-    d.useSpontaneousCallbacks = true;
-#else
-    d.useSpontaneousCallbacks = false;
-#endif
+    // H9_GPU_SPONTANEOUS=0 turns them off, for comparing.
+    d.useSpontaneousCallbacks = useSpontaneous();
+    if (useCopyTransfer()) {
+        c->transfer = std::make_unique<CopyTransfer>();
+        d.memoryTransferService = c->transfer.get();
+    }
     c->out.wake = c->cfg.wake;
     c->out.wakectx = c->cfg.ctx;
     c->server = std::make_unique<dawn::wire::WireServer>(d);

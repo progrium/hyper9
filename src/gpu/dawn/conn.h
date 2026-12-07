@@ -71,13 +71,12 @@ struct Out final : dawn::wire::CommandSerializer {
             if (!ready.empty() && tlsOut != this) {
                 w = wake;
                 ctx = wakectx;
-            }
-            // Under the lock, so a wake can't outlive clearing it.
-            if (w != nullptr) {
                 h9gpu_timeline("wake", ready.size());
-                w(ctx);
             }
         }
+        // Outside the lock, so the kproc never waits on a wake in progress.
+        // #G's wake only touches its Conv, which outlives the connection.
+        if (w != nullptr) w(ctx);
         return true;
     }
 
@@ -101,6 +100,8 @@ struct h9gpu_conn {
     h9gpu_conn_config cfg{};
     WGPUInstance instance = nullptr;
     Out out;
+    // Before server, which uses it until it's gone.
+    std::unique_ptr<dawn::wire::server::MemoryTransferService> transfer;
     std::unique_ptr<dawn::wire::WireServer> server;
     bool injected = false;
 

@@ -290,7 +290,13 @@ void Bump() {
 void Connection::Reader() {
     std::vector<std::byte> in;
     size_t off = 0;
-    std::vector<std::byte> chunk(1u << 20);
+    // One h9 memory chunk (64 KiB), aligned to it: a read into a buffer
+    // within one chunk is h9's fast path, a slice of the chunk's own
+    // memory, where a 1 MiB buffer across chunks takes the long way on
+    // every read, small or not. A big frame takes several reads.
+    constexpr size_t kChunk = 64u << 10;
+    std::unique_ptr<std::byte, decltype(&free)> chunkMem(static_cast<std::byte*>(aligned_alloc(kChunk, kChunk)), &free);
+    std::span<std::byte> chunk(chunkMem.get(), chunkMem ? kChunk : 0);
     std::vector<std::byte> aligned;
     const char* why = "end of file";
     for (;;) {
@@ -323,7 +329,9 @@ void Connection::Reader() {
             bool ok;
             {
                 Api g(true);
+                if (len >= 65536) Timeline("handle", len);
                 ok = client->HandleCommands(std::span<const volatile std::byte>(p, len));
+                if (len >= 65536) Timeline("handled", len);
             }
             off += kHeader + len;
             Bump();

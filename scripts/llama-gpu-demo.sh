@@ -18,7 +18,8 @@
 # (scripts/llama-random-gguf.py, which needs numpy): its text is
 # gibberish, but its speed is a 0.5B model's.
 #
-# Needs: h9 built with -Dgpu=dawn (on Linux, -Dtarget=x86_64-linux-gnu.2.31
+# Needs: h9 built with -Dgpu=dawn and, for honest speeds,
+# -Doptimize=ReleaseSafe (on Linux, also -Dtarget=x86_64-linux-gnu.2.31
 # or aarch64-linux-gnu.2.31), `zig build gpu-client`, the Alpine root for
 # the host's architecture (scripts/fetch.sh alpine-<arch>), and cmake,
 # ninja, and python3. Without a GPU, Dawn on Linux runs on lavapipe or

@@ -314,6 +314,16 @@ gives devices the toggles llama.cpp asks for natively
 (`disable_robustness`, `disable_workgroup_init`, and
 `disable_polyfills_on_integer_div_and_mod`), which let a guest's shaders
 read outside their own buffers.
+Time the GPU path with a release h9 (`-Doptimize=ReleaseSafe` or
+`ReleaseFast`): a Debug h9 takes about four times as long to hand a guest
+a 600 KB readback.
+Two more switches in h9's environment are for comparing against the
+default. `H9_GPU_COPY=dawn` copies mapped buffers with Dawn's own
+transfer service, which copies through volatile memory a byte at a time,
+instead of h9's, which uses `memcpy`. On the Mac,
+`H9_GPU_SPONTANEOUS=0` turns off Metal's spontaneous callbacks, so a
+finished submit or map waits for the device's next tick. Elsewhere
+they're always off, because they cost the device more ticks.
 
 `zig-out/gpu-client/include` also has `webgpu/webgpu.h` and
 `webgpu/webgpu_cpp.h` at the pin, for building guest programs against
