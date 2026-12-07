@@ -385,7 +385,13 @@ root or `NAME.rc` for rc on the 9front root, with `# expect:`,
 `.local/linux/workloads-amd64`, from the amd64 Alpine root and the
 packages pinned in `scripts/pins.sh`, and the 9front root is
 `.local/9front/rootamd64` (from `scripts/fetch.sh isoamd64` and
-`zig build isoroot`, as above) or `.local/9front/root`:
+`zig build isoroot`, as above) or `.local/9front/root`. Each pinned
+package, like diod's .debs, is tried at several mirrors, then at the
+project's own copy in the `pins` release, which the pins workflow
+(`.github/workflows/pins.yml`, or `scripts/pins-archive.sh` by hand)
+fills from the pins on main. Alpine's mirrors keep only each package's
+newest build, so when one is rebuilt, bump its pin to the new file and
+hash; the release keeps the old one working until then:
 
 ```sh
 zig build workloads -Darch=amd64 -Dengines=sud

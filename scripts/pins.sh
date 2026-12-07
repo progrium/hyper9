@@ -54,13 +54,21 @@ amd64 2d35ebdb57d9971fea0cac1582aa78935adf8058b2cc32db163c98822e5dfa1b
 386 13c6e95c06ae06f126f5e940d6d88c2fec0da715c80878ad225c76ad48d0a31e
 "
 
+# Where the pinned Alpine packages below come from, tried in order until
+# one serves a file with the pinned hash. Alpine's mirrors keep only each
+# package's newest build, so a pinned build vanishes from all of them at
+# once when it's rebuilt; H9_PINS_ARCHIVE (below) keeps every pinned
+# file, so CI doesn't break until the pin is bumped. The mirrors are
+# laid out as <mirror>/<branch>/<repository>/<arch>/<file>.
+ALPINE_BRANCH=v3.22
+ALPINE_MIRRORS="https://dl-cdn.alpinelinux.org/alpine https://dl-2.alpinelinux.org/alpine https://mirrors.edge.kernel.org/alpine https://mirror.leaseweb.com/alpine"
+
 # Alpine 3.22's aarch64 packages for the web host's Linux demo
 # (src/web/linux.list), which runs on ha64, h9's own arm64 CPU. They're
 # added to a copy of the arm64 root as .local/linux/alpine-arm64-web by
-# `scripts/fetch.sh alpinearm64web`. Alpine's mirrors keep only each
-# package's newest build, so a bump there means a bump here.
-ALPINE_PKG_URL=https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64
+# `scripts/fetch.sh alpinearm64web`, from the mirrors below.
 # package-file  sha256
+# package-file  sha256, all in main
 ALPINE_ARM64_WEB_PKGS="
 jq-1.8.2-r0.apk 20e3b54393eecb2ee3c41a2f54e2401fadadf493b4de58a69fa09fa654c37ab5
 oniguruma-6.9.10-r0.apk 486a30ba898571f8f391958494ef3982494dffbc56d368d477293c5159c5c192
@@ -73,17 +81,15 @@ libncursesw-6.5_p20250503-r0.apk 419b375e8a4345e7172b1f0f3a3c57db61374f5408cdb87
 # Python with pip, Node.js with npm, git, sqlite3, jq, xz, and bash, with
 # the dependencies the base image doesn't have. They're added to a copy
 # of the amd64 root as .local/linux/workloads-amd64 by `scripts/fetch.sh
-# workloads`. Like the web demo's, a bump on the mirror means a bump
-# here.
-ALPINE_PKG_BASE=https://dl-cdn.alpinelinux.org/alpine/v3.22
+# workloads`, from the mirrors above.
 # repository  package-file  sha256
 WORKLOADS_AMD64_PKGS="
 main python3-3.12.16-r0.apk 4bd1bf5b980cdf906c04a507258cfae8b44b3070d82b7c4cbf77ef2552bbdb06
-main libexpat-2.10.0-r0.apk 8ff83a897b5393832edbd2a7500c37bab685a17d7821925d95460f01747dbac2
+main libexpat-2.11.0-r0.apk 58198ddd87e8689edb21ebae5ac4d11034b2ad0bf032befea9740be13c61d872
 main libbz2-1.0.8-r6.apk 0c98810f9332bf1bb1b0acc64eaac4b101036689bffba9ea621416b4b3c190cd
-main libffi-3.4.8-r0.apk 9a75cb9024693c1e52c3d8d7c9afb7c79e6e20f6c08df28effdb8dd816095083
+main libffi-3.8.2-r0.apk 182529c1b7bac25527fcc1ac2f74209ededa60c37b508328426a9f746faebcfe
 main gdbm-1.24-r0.apk cb524a457ffbd9c79c6711d9ee883a64a5a9bc6aec4f4b4d047ee67527ac6e6d
-main xz-libs-5.8.4-r0.apk 37e169b7b400304fa7027cab79f9c1c7a280e83acf6c95463384b8abb7ebb254
+main xz-libs-5.8.5-r0.apk 5d71e61b1c413f0395126e77ff78a4fac36751def17f6feb6aba6ac6f76d8d51
 main mpdecimal-4.0.1-r0.apk 28f3d868efbc1e9093b95f4a3f6e74393acd4a37292fcb5c0e0e0612fe83fff3
 main libgcc-14.2.0-r6.apk 04f3467bc967e705221a843fe4d3de5850db826e571686e0c0ed453d38cb5c59
 main libstdc++-14.2.0-r6.apk 939f7c99898f3e8154207a17f4acbe8bc40437e1bb1b43f5525620ca9e452a2e
@@ -103,12 +109,12 @@ main libidn2-2.3.7-r0.apk 515cfe061176c7456ea3548651d0014084d77dd3774b78e2c94440
 main libunistring-1.3-r0.apk 989640e58f7646c0495c3950df36eb7b4df152d8150c2c888f8ab954fed8c908
 main nghttp2-libs-1.69.0-r0.apk d6ee515d30d703e94b55ef9c0a02aea053313f654acbd2c655d18e3907ecb66a
 main libpsl-0.21.5-r3.apk 1e79da4fa1364b7153b8950a363a6de0bef1d1b48d46fcb3b850cd4f233727b2
-main zstd-libs-1.5.7-r0.apk 1bdd6e57cfbfbfd6e8481cad37ddd5d199950715bec1879b3afb600272dbb09e
+main zstd-libs-1.6.0-r1.apk 104620bbdad7095d3849b79c6b3acdff656c4699b83a6fba79adbe26e1cc65b6
 main pcre2-10.46-r1.apk e0e0e3c5f3b4a37a77799a7367bb40dd38596be55f56f3bc60f2cb4b584f842c
 main sqlite-3.49.2-r1.apk 7a2b13ff89bc350b2a04f6977054dbbf48a258eb7c240900028a1ab5b674f010
 main jq-1.8.2-r0.apk dc73a46f8a2b0827fb6b0590f07d8f456a41f3fae44e34fe7e3a09b4329325e3
 main oniguruma-6.9.10-r0.apk 52f7f6f99840f252d611ded9d72c8ecfdc99888391d6cbc33a7ba6703c271dfe
-main xz-5.8.4-r0.apk 3d76841fc8d03c1226969f44f248363acefc13d51e243c34dfbb4b16b35bd2d5
+main xz-5.8.5-r0.apk 3814f95ae6538a007bde22a394ba7112c490755ac92e8b848b54117057810799
 main bash-5.2.37-r0.apk 8218982214f1b51f520d282b0c81d654846e974ce009e758acc6187bd64fe228
 community py3-pip-25.1.1-r0.apk 9b17d8a160a41a93ebdd79bb24174788e310d31d07b4642d8416487696053979
 main py3-setuptools-80.9.0-r0.apk 53d35a4530371f61481fc800f18f226f68b3600140b851f902764bc91a7273db
@@ -129,8 +135,11 @@ community npm-11.6.4-r0.apk d99a0e253f190f513fb80c1dfb7032dbb0a423f37c43b1e7fc33
 # is needed: `scripts/fetch.sh diod` unpacks them into .local/diod, with
 # .local/bin/diod running it. x86_64 Linux only; elsewhere those cases
 # are skipped. GPLv2: dev and CI only.
-DIOD_DEB_URL=http://archive.ubuntu.com/ubuntu/pool
-# path  sha256
+# Ubuntu's archive and two of its mirrors, tried in order, then
+# old-releases.ubuntu.com, where the pool moves when 24.04 reaches its
+# end of life, and H9_PINS_ARCHIVE.
+DIOD_DEB_MIRRORS="http://archive.ubuntu.com/ubuntu http://azure.archive.ubuntu.com/ubuntu https://mirrors.edge.kernel.org/ubuntu http://old-releases.ubuntu.com/ubuntu"
+# path under pool/  sha256
 DIOD_DEBS="
 universe/d/diod/diod_1.0.24-5.1_amd64.deb afeca7f1839d5ed0a133aa5b0151b12742faabe516c5ffc3633e73afe0f3a9a0
 universe/l/lua5.1/liblua5.1-0_5.1.5-9build2_amd64.deb 2faa6821017f587d016afac1a30e092cc33fcc4ca0afac3349b6523aa8ade5bd
@@ -149,3 +158,13 @@ ZEROFS_REV=9e5497ff22641531bafcb6b0d3072cf0df636f85
 # Binaryen for the web build's Asyncify pass (scripts/fetch.sh binaryen):
 # 133 can't read the DWARF in a Debug build's module.
 BINARYEN_VERSION=132.0.0
+
+# The project's own copy of every pinned Alpine package and diod .deb
+# above, as assets of the "pins" release on GitHub, the last place
+# scripts/fetch.sh looks. An Alpine package is <arch>-<file> there (the
+# same file name can be in more than one architecture) and a .deb is its
+# file name. `scripts/pins-archive.sh` uploads the ones it's missing:
+# run it after bumping a pin.
+H9_PINS_REPO=progrium/hyper9
+H9_PINS_TAG=pins
+H9_PINS_ARCHIVE=https://github.com/$H9_PINS_REPO/releases/download/$H9_PINS_TAG
