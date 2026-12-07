@@ -19,6 +19,7 @@
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 . "$H9_ROOT/scripts/pins.sh"
+. "$H9_ROOT/scripts/pinned.sh"
 
 mkdir -p "$H9_LOCAL"/{bin,src,cache,9front,unicorn}
 
@@ -140,8 +141,7 @@ if [ "$(cat "$dir/.h9-stamp" 2>/dev/null || true)" != "$stamp" ]; then
 	echo "$ALPINE_ARM64_WEB_PKGS" | while read -r f sha; do
 		[ -n "$f" ] || continue
 		apk="$H9_LOCAL/cache/$f"
-		curl -fsSL -o "$apk" "$ALPINE_PKG_URL/$f"
-		echo "$sha  $apk" | shasum -a 256 -c --quiet
+		fetch_pinned "$apk" "$sha" $(alpine_urls main aarch64 "$f")
 		# An .apk is gzipped tars one after another, which tar reads as
 		# one; the signature and .PKGINFO are left out.
 		tar -xzf "$apk" -C "$dir.tmp" --exclude='.SIGN.*' --exclude=.PKGINFO
@@ -164,8 +164,7 @@ if [ "$(cat "$dir/.h9-stamp" 2>/dev/null || true)" != "$stamp" ]; then
 	echo "$WORKLOADS_AMD64_PKGS" | while read -r repo f sha; do
 		[ -n "$f" ] || continue
 		apk="$H9_LOCAL/cache/$f"
-		curl -fsSL --retry 3 -o "$apk" "$ALPINE_PKG_BASE/$repo/x86_64/$f"
-		echo "$sha  $apk" | shasum -a 256 -c --quiet
+		fetch_pinned "$apk" "$sha" $(alpine_urls "$repo" x86_64 "$f")
 		# GNU tar warns about apk's own pax keywords; they don't matter.
 		tar -xzf "$apk" -C "$dir.tmp" --exclude='.SIGN.*' --exclude=.PKGINFO 2>&1 |
 			{ grep -v 'unknown extended header keyword' >&2 || true; }
@@ -192,8 +191,7 @@ if [ "$(cat "$dir/.h9-stamp" 2>/dev/null || true)" != "$stamp" ]; then
 	echo "$DIOD_DEBS" | while read -r path sha; do
 		[ -n "$path" ] || continue
 		deb="$H9_LOCAL/cache/${path##*/}"
-		curl -fsSL --retry 3 -o "$deb" "$DIOD_DEB_URL/$path"
-		echo "$sha  $deb" | shasum -a 256 -c --quiet
+		fetch_pinned "$deb" "$sha" $(deb_urls "$path")
 		(cd "$H9_LOCAL/cache" && ar x "$deb" data.tar.zst && tar --zstd -xf data.tar.zst -C "$dir.tmp" && rm data.tar.zst)
 		rm -f "$deb"
 	done

@@ -1,0 +1,22 @@
+# Keeps the "pins" release's copies of the pinned Alpine packages and
+# diod .debs (scripts/pins.sh) in step with the pins, so scripts/fetch.sh
+# can fall back on them once the upstream mirrors drop a pinned build.
+# It uploads only the files the release is missing, and runs when the
+# pins change on main, or by hand: `gh workflow run pins`.
+name: pins
+on:
+  push:
+    branches: [main]
+    paths: [scripts/pins.sh, scripts/pinned.sh, scripts/pins-archive.sh]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: pins
+jobs:
+  archive:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/pins-archive.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
