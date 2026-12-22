@@ -1099,6 +1099,12 @@ pub const Mm = struct {
                 if (x.shared and !x.pad) break x;
             } else null;
             var pad = left orelse continue;
+            // A chunk made for a shared mapping (`insertShared`) belongs
+            // to it whole. One that also has a private VMA, as vvar's
+            // clock page has vdso beside it, keeps its freed pages free:
+            // a pad there would make mincore see an unmapped page as
+            // mapped.
+            if (!m.allShared(ci)) continue;
             pad.start = @max(start, cs);
             pad.end = @min(end, ce);
             if (!m.isFree(pad.start, pad.end)) continue;
@@ -2471,6 +2477,23 @@ test "an unmap of part of a shared mapping pads the pages it frees in the chunks
     // A free range of a chunk's size is found below the mapping, not
     // ending in chunk 2.
     try testing.expectEqual(@as(?u64, cs), m.findFree(cs, 0, 4 * cs));
+}
+
+test "an unmap beside a shared page doesn't pad a chunk with private pages in it" {
+    const gpa = testing.allocator;
+    var m: Mm = undefined;
+    m.gpa = gpa;
+    m.vmas = .empty;
+    defer m.vmas.deinit(gpa);
+    m.lock = .unlocked;
+    const cs = chunk_size;
+    // exec.zig maps vvar's shared clock page beside the private vdso:
+    // neither the chunk nor the pages freed before them are the shared
+    // page's to pad.
+    try m.vmas.append(gpa, .{ .start = 2 * cs + 0xb000, .end = 2 * cs + 0xc000, .prot = .{ .read = true }, .kind = .file, .shared = true, .name = .init("[vvar]") });
+    try m.vmas.append(gpa, .{ .start = 2 * cs + 0xc000, .end = 2 * cs + 0xd000, .prot = .{ .read = true, .exec = true }, .kind = .vdso });
+    try m.padShared(2 * cs, 2 * cs + 0xb000);
+    try testing.expect(m.isFree(2 * cs, 2 * cs + 0xb000));
 }
 
 test "a walk over a range finds its allocated chunks in order, one index at a time or by the chunks a huge range holds" {
