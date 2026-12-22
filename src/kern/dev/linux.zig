@@ -12,10 +12,11 @@
 //!
 //! The tree is a fixed table; /proc adds a directory for each of the
 //! machine's processes, with the same entries for each, and /proc/n/fd
-//! lists the process's open fds. A qid path holds the table index in its
-//! low byte, the fd above it and the pid above that; devices under /dev
-//! also set Qchr, so stat reports them as character devices
-//! (src/abi/linux/sys.zig).
+//! lists the process's open fds. /proc/n/task lists the threads of n's
+//! group, each a directory with a process's entries but task. A qid path
+//! holds the table index in its low byte, the fd above it and the pid
+//! above that; devices under /dev also set Qchr, so stat reports them as
+//! character devices (src/abi/linux/sys.zig).
 //!
 //! Text files are made when they're opened, by h9_linux_gen (Zig) or
 //! here, and read from that copy.
@@ -111,6 +112,7 @@ const Q = enum(u8) {
     task,
     oomadj,
     fdent,
+    tid, // /proc/n/task/n
 };
 
 const Nq: c_int = @typeInfo(Q).@"enum".field_names.len;
@@ -217,6 +219,7 @@ const tab: [Nq]Lent = blk: {
     e(&t, .task, "task", .pid, D | 0o555, false);
     e(&t, .oomadj, "oom_score_adj", .pid, 0o644, false);
     e(&t, .fdent, "", .pfd, 0o777, false);
+    e(&t, .tid, "", .task, D | 0o555, false);
     break :blk t;
 };
 
@@ -256,7 +259,7 @@ fn mkentry(ch: *Chan, q: c_int, pid: c_uint, fd: c_int, dp: *Dir) void {
     var qid: Qid = undefined;
     dev.mkqid(&qid, @bitCast(mkpath(q, pid, fd)), 0, if (mode & D != 0) c.QTDIR else c.QTFILE);
     var name: [*:0]const u8 = tab[@intCast(q)].name;
-    if (q == q_(.pid)) {
+    if (q == q_(.pid) or q == q_(.tid)) {
         name = (std.fmt.bufPrintSentinel(genbuf(), "{d}", .{pid}, 0) catch unreachable).ptr;
     } else if (q == q_(.fdent)) {
         name = (std.fmt.bufPrintSentinel(genbuf(), "{d}", .{fd}, 0) catch unreachable).ptr;
@@ -359,15 +362,22 @@ fn linuxgen(ch: *Chan, name: ?[*:0]const u8, dt: ?[*]Dirtab, ntab: c_int, s_: c_
     if (s == c.DEVDOTDOT) {
         if (q == q_(.pid))
             mkentry(ch, q_(.proc), 0, 0, dp)
+        else if (q == q_(.tid))
+            mkentry(ch, q_(.task), try tgidof(pid), 0, dp)
         else if (q == q_(.pfd) or q == q_(.task))
             mkentry(ch, q_(.pid), pid, 0, dp)
         else
             mkentry(ch, q_(tab[@intCast(q)].parent), 0, 0, dp);
         return 1;
     }
-    if (q == q_(.pid)) {
+    if (q == q_(.pid) or q == q_(.tid)) {
         var i = Qfirstpid;
         while (i < q_(.fdent)) : (i += 1) {
+            // A thread's directory has no task, as on Linux. With one,
+            // task/n/task/n has no end, and find / walks it until the
+            // path is too long.
+            if (q == q_(.tid) and i == q_(.task))
+                continue;
             const hit = if (name) |n| dev.streq(tab[@intCast(i)].name, n) else blk: {
                 s -= 1;
                 break :blk s + 1 == 0;
@@ -401,18 +411,18 @@ fn linuxgen(ch: *Chan, name: ?[*:0]const u8, dt: ?[*]Dirtab, ntab: c_int, s_: c_
     }
     var pids: [Npids]c_uint = undefined;
     if (q == q_(.task)) {
-        // task/n is /proc/n, for each thread n of the group.
+        // task/n has /proc/n's files, for each thread n of the group.
         if (name) |nm| {
             const k = number(nm) orelse return -1;
             if (!try pidok(k) or try tgidof(k) != pid)
                 return -1;
-            mkentry(ch, q_(.pid), k, 0, dp);
+            mkentry(ch, q_(.tid), k, 0, dp);
             return 1;
         }
         const k = try procpids(pid, &pids);
         if (s >= k)
             return -1;
-        mkentry(ch, q_(.pid), pids[@intCast(s)], 0, dp);
+        mkentry(ch, q_(.tid), pids[@intCast(s)], 0, dp);
         return 1;
     }
     if (q == q_(.proc)) if (name) |nm| {
@@ -626,7 +636,7 @@ fn linuxopen(ch: *Chan, omode: c_int) Error!*Chan {
         return port.kerror(&port.Eisdir);
     if ((omode & 3) != c.OREAD and (tab[@intCast(q)].mode & 0o222) == 0)
         return port.kerror(&port.Eperm);
-    if (q == q_(.pid) or q == q_(.pfd) or q == q_(.task))
+    if (q == q_(.pid) or q == q_(.tid) or q == q_(.pfd) or q == q_(.task))
         if (!try pidok(pid))
             return port.kerror(&port.Eprocdied);
     dev.aux(ch).* = null;
