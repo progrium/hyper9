@@ -9897,6 +9897,12 @@ test "/proc lists a thread group once, with its threads under task, and statm re
     try threadCase(&le, "proc_threads");
 }
 
+test "a thread's directory under /proc/n/task has no task of its own, and its parent is the group's task [linux-threads]" {
+    var le: LinuxEnv = undefined;
+    try linuxEnv(@src(), &le);
+    try threadCase(&le, "task_dir");
+}
+
 test "/proc/meminfo counts a process's memory once however many threads it has [linux-threads]" {
     var le: LinuxEnv = undefined;
     try linuxEnv(@src(), &le);

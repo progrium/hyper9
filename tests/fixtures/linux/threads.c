@@ -477,6 +477,68 @@ static void proc_threads(void) {
 	printf("ok proc_threads\n");
 }
 
+/* A thread's directory under task has a process's files and no task of
+ * its own, and its parent is the group's task. With a task there,
+ * task/N/task/N has no end, and find / walks it until the path is too
+ * long. */
+static pthread_mutex_t td_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t td_cv = PTHREAD_COND_INITIALIZER;
+static pid_t td_tid;
+static int td_done;
+
+static void *td_thread(void *a) {
+	pthread_mutex_lock(&td_mu);
+	td_tid = gettid();
+	pthread_cond_broadcast(&td_cv);
+	while (!td_done) pthread_cond_wait(&td_cv, &td_mu);
+	pthread_mutex_unlock(&td_mu);
+	return a;
+}
+
+static int named(const char *dir, const char *name) {
+	DIR *d = opendir(dir);
+	struct dirent *e;
+	int n = 0;
+	if (d == NULL) return -1;
+	while ((e = readdir(d)) != NULL)
+		if (!strcmp(e->d_name, name)) n++;
+	closedir(d);
+	return n;
+}
+
+static int task_dir_of(pid_t tid) {
+	char task[64], dir[96], path[128];
+	struct stat up, want;
+	snprintf(task, sizeof task, "/proc/%d/task", getpid());
+	snprintf(dir, sizeof dir, "%s/%d", task, tid);
+	if (named(dir, "stat") != 1 || named(dir, "fd") != 1 || named(dir, "task") != 0) return 0;
+	snprintf(path, sizeof path, "%s/stat", dir);
+	if (access(path, R_OK) != 0) return 0;
+	snprintf(path, sizeof path, "%s/task", dir);
+	if (access(path, F_OK) == 0 || errno != ENOENT) return 0;
+	snprintf(path, sizeof path, "%s/..", dir);
+	if (stat(path, &up) != 0 || stat(task, &want) != 0) return 0;
+	return up.st_dev == want.st_dev && up.st_ino == want.st_ino;
+}
+
+static void task_dir(void) {
+	pthread_t t;
+	td_tid = td_done = 0;
+	pthread_create(&t, 0, td_thread, 0);
+	pthread_mutex_lock(&td_mu);
+	while (td_tid == 0) pthread_cond_wait(&td_cv, &td_mu);
+	pthread_mutex_unlock(&td_mu);
+	int leader = task_dir_of(getpid()), thread = task_dir_of(td_tid);
+	pthread_mutex_lock(&td_mu);
+	td_done = 1;
+	pthread_cond_broadcast(&td_cv);
+	pthread_mutex_unlock(&td_mu);
+	pthread_join(t, 0);
+	CHECK("task_dir", leader);
+	CHECK("task_dir", thread);
+	printf("ok task_dir\n");
+}
+
 /* /proc/meminfo counts a process's memory once, not once per thread:
  * WebKit's memory monitor reads MemAvailable, and a count per thread
  * makes a few threads look like memory pressure. */
@@ -798,6 +860,7 @@ int main(int argc, char **argv) {
 		if (all || !strcmp(n, "remap_race")) remap_race();
 		if (all || !strcmp(n, "fault_race")) fault_race();
 		if (all || !strcmp(n, "proc_threads")) proc_threads();
+		if (all || !strcmp(n, "task_dir")) task_dir();
 		if (all || !strcmp(n, "meminfo_threads")) meminfo_threads();
 		if (all || !strcmp(n, "sched_params")) sched_params();
 		if (all || !strcmp(n, "pi_futex")) pi_futex();
