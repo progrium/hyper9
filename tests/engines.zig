@@ -2290,8 +2290,11 @@ test "two machines on one host FIFO share it [linux-fifo]" {
     };
     var rb: [std.fs.max_path_bytes]u8 = undefined;
     const root = try std.fmt.bufPrint(&rb, "{s}/alpine-{s}", .{ lr, arch_name });
+    var rb2: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = std.Io.Dir.cwd().realPathFile(std.testing.io, root, &rb2) catch return error.SkipZigTest;
+    const root_real = rb2[0..resolved];
     var ob: [std.fs.max_path_bytes + 16]u8 = undefined;
-    std.Io.Dir.cwd().access(std.testing.io, try std.fmt.bufPrint(&ob, "{s}/etc/os-release", .{root}), .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(std.testing.io, try std.fmt.bufPrint(&ob, "{s}/etc/os-release", .{root_real}), .{}) catch return error.SkipZigTest;
     var ran: usize = 0;
     // HVF allows one VM per host process, so its second machine is the
     // emulator. KVM allows several.
@@ -2308,10 +2311,10 @@ test "two machines on one host FIFO share it [linux-fifo]" {
         const script_b = "while [ ! -p f ]; do sleep 0.05; done; cat f";
         var a: LinuxSh = .{};
         defer a.deinit();
-        const th = try std.Thread.spawn(.{}, LinuxSh.run, .{ &a, kinds[0], root, dir, script_a });
+        const th = try std.Thread.spawn(.{}, LinuxSh.run, .{ &a, kinds[0], root_real, dir, script_a });
         var b: LinuxSh = .{};
         defer b.deinit();
-        b.run(kinds[1], root, dir, script_b);
+        b.run(kinds[1], root_real, dir, script_b);
         th.join();
         errdefer std.debug.print("engines {t} and {t}\nA: {s}\nB: {s}\n", .{ kinds[0], kinds[1], a.err.written(), b.err.written() });
         const got_a = try a.got orelse continue;
